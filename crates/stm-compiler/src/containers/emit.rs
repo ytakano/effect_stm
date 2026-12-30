@@ -2,6 +2,7 @@
 mod dispatch;
 #[cfg(feature = "version-groups")]
 mod groups;
+mod local;
 mod storage;
 use super::{
     Api, Binary, CheckedModule, Kind, Method, Module, Operation, Step, Store, Transaction, Ty,
@@ -119,7 +120,7 @@ pub(crate) fn codec_methods(i: usize, defs: &Definitions, words: usize) -> Token
     }
 }
 
-pub(super) fn module(checked: CheckedModule, rt: TokenStream, api: Api) -> TokenStream {
+pub(super) fn module(mut checked: CheckedModule, rt: TokenStream, api: Api) -> TokenStream {
     let m = &checked.module;
     let name = &m.name;
     let defs = m.store.definitions();
@@ -128,11 +129,19 @@ pub(super) fn module(checked: CheckedModule, rt: TokenStream, api: Api) -> Token
     let (p, n, d) = m.store.layout();
     let (p, n, d) = (p as usize, n as usize, d as usize);
     let shared = m.shared.is_some();
+    let local_words = m
+        .transactions
+        .iter()
+        .map(|tx| tx.local_words as usize)
+        .max()
+        .unwrap_or(0);
     let txs = m
         .transactions
         .iter()
         .zip(checked.arithmetic)
-        .map(|(tx, arithmetic)| transaction(tx, &m.store, &rt, arithmetic, shared))
+        .map(|(tx, arithmetic)| {
+            transaction(tx, &m.store, &rt, arithmetic, shared, local_words != 0)
+        })
         .collect::<TokenStream>();
     let controls = crate::generate::waiter_controls(&rt, quote!(self.1));
     let rebase = crate::generate::rebase_method(
@@ -203,7 +212,16 @@ pub(super) fn module(checked: CheckedModule, rt: TokenStream, api: Api) -> Token
         };
         #[cfg(not(feature = "version-groups"))]
         let (groups, grouping) = (TokenStream::new(), None);
-        let api = storage::emit(m, &rt, api, &checked.parameter_names, grouping);
+        // A parameter pattern named LOCAL_WORDS would match the generated
+        // constant. Keep existing worker signatures when it is absent.
+        if local_words != 0 {
+            for arg in checked.parameter_names.iter_mut().flatten() {
+                if arg == "LOCAL_WORDS" {
+                    *arg = ident("__local_words");
+                }
+            }
+        }
+        let api = storage::emit(m, &rt, api, &checked.parameter_names, grouping, local_words);
         let dispatch = dispatch::store(m, &rt);
         return quote! {
             pub mod #name {
@@ -494,6 +512,22 @@ fn step(
             let a = arg(i);
             return quote!(let #dst=self.#a;);
         }
+        Step::LocalDecl(ref locals) => return local::declare(locals),
+        Step::LocalSet {
+            local,
+            index,
+            value,
+        } => {
+            let name = local::view(local);
+            let index = reg(index);
+            let value = reg(value);
+            quote!(#name.set(#index, #value)?)
+        }
+        Step::LocalOp {
+            local,
+            method,
+            operand,
+        } => local::operation(local, method, operand),
         Step::Literal(v) => crate::generate::literal(v, quote!(__p)),
         Step::Call(op, ref operands) => {
             let ordinary = call(store, op, operands, WordAccess::Ordinary);
@@ -573,22 +607,49 @@ fn step(
             count,
             limit,
             ref body,
+        }
+        | Step::RepeatCarry {
+            count,
+            limit,
+            ref body,
+            ..
         } => {
             let end = reg(count);
+            let carry = s.carry();
+            let index_pc = pc + usize::from(carry.is_some());
+            let index = reg(index_pc);
+            let (init, update) = match carry {
+                Some((initial, next)) => {
+                    let initial = reg(initial);
+                    if next == pc {
+                        (quote!(let #dst = #initial;), TokenStream::new())
+                    } else {
+                        let next = reg(next);
+                        (quote!(let mut #dst = #initial;), quote!(#dst = #next;))
+                    }
+                }
+                None => Default::default(),
+            };
             let inner = body
                 .iter()
                 .enumerate()
-                .map(|(i, s)| step(store, pc + 1 + i, s, rt, targets, metadata));
+                .map(|(i, s)| step(store, index_pc + 1 + i, s, rt, targets, metadata));
             return quote! {
                 tx.tick()?;
                 if #end > #limit {
                     return __r::Err(__exit::Failure(__c::Failure::Stm(#rt::Fault::OutOfBounds)));
                 }
-                for #dst in 0..#end {
+                #init
+                for #index in 0..#end {
                     tx.tick()?;
                     #(#inner)*
+                    #update
                 }
             };
+        }
+        Step::BreakIf(condition) => {
+            let test = reg(condition);
+            return quote!(tx.tick()?; if #test { break; });
         }
         Step::Inline { ref body, output } => {
             let label = syn::Lifetime::new(&format!("'_helper{level}"), Span::call_site());
@@ -773,9 +834,10 @@ fn direct_words(store: &Store, op: Operation) -> Option<core::ops::Range<usize>>
 
 fn unique_write(store: &Store, code: &[Step], slot: &mut Option<usize>) -> bool {
     code.iter().all(|step| match step {
-        Step::If { body, .. } | Step::Repeat { body, .. } | Step::Inline { body, .. } => {
-            unique_write(store, body, slot)
-        }
+        Step::If { body, .. }
+        | Step::Repeat { body, .. }
+        | Step::RepeatCarry { body, .. }
+        | Step::Inline { body, .. } => unique_write(store, body, slot),
         Step::OrElse { left, right, .. } => {
             unique_write(store, left, slot) && unique_write(store, right, slot)
         }
@@ -920,6 +982,7 @@ fn transaction(
     rt: &TokenStream,
     arithmetic: Vec<Ty>,
     shared: bool,
+    local_context: bool,
 ) -> TokenStream {
     let name = &tx.name;
     let args = (0..tx.args.len()).map(arg).collect::<Vec<_>>();
@@ -978,7 +1041,12 @@ fn transaction(
     let temp = tx.bounds.temp_words;
     let hash = tx.program_hash(store);
     let (hints, finish) = attempt_hooks(tx, store, rt);
-    let context = quote!(__c::Context<<S::Storage as __c::Storage>::Backend,R,W>);
+    let local_words = tx.local_words as usize;
+    let local_bound = local_context.then(|| quote!(pub const LOCAL_WORDS:__p::usize=#local_words;));
+    let parts = local_context.then(|| quote!(let super::Context { __cx: cx, __words } = cx;));
+    let words = (local_words != 0).then(|| quote!(, __words: &mut [__p::u32]));
+    let invoke = local::invoke(tx);
+    let context = quote!(super::Context<<S::Storage as __c::Storage>::Backend,R,W>);
     let report = quote!(__c::Report<#output>);
     let attempt = quote!(<S::Storage as __c::Storage>::Tx<'t, R, W>);
     let choice = !tx.branch_writes.is_empty();
@@ -988,7 +1056,7 @@ fn transaction(
     let watch = quote!(where for<'t> S::Hook:#rt::retry::Watch<#attempt> #run_bound);
     let poll = crate::generate::poll_method(
         rt,
-        quote!(__c::Context<S::Backend,R,W>),
+        quote!(super::Context<S::Backend,R,W>),
         report.clone(),
         quote!(S::Tx<'t, R, W>),
         branch.clone(),
@@ -1013,6 +1081,7 @@ fn transaction(
             pub const READ_BOUND:__p::u32=#reads;
             pub const WRITE_BOUND:__p::u32=#writes;
             pub const TEMP_WORDS:__p::u32=#temp;
+            #local_bound
             pub const PROGRAM_HASH:__p::u64=#hash;
             pub struct Call<'a,S:super::__View>{
                 #scope db:&'a super::__Database<S>,#(#scope #args:#types),*
@@ -1026,11 +1095,12 @@ fn transaction(
             }
             impl<S:super::__View> Call<'_,S> {
                 #[allow(unreachable_code, reason="an inlined DSL helper may abort or retry on every path")]
-                fn body<A:#rt::Attempt #branch,const M:__p::bool>(&self,tx:&mut __c::Tx<'_,A,M>)->__r<#output,__exit<__c::Failure>>{#body}
+                fn body<A:#rt::Attempt #branch,const M:__p::bool>(&self,tx:&mut __c::Tx<'_,A,M> #words)->__r<#output,__exit<__c::Failure>>{#body}
                 fn run_inner<const R:__p::usize,const W:__p::usize,const M:__p::bool>(
                     &self,cx:&mut #context,policy:#rt::Policy
                 )->#rt::retry::Request<#report, <S::Hook as #rt::retry::Admission>::Dependency> #watch {
                     use #rt::__core::option::Option::{None,Some};
+                    #parts
                     let db=&self.db.0;
                     let mut retries=<__c::Retries as #rt::__core::default::Default>::default();
                     loop {
@@ -1043,7 +1113,7 @@ fn transaction(
                                 #begin_read_only
                                 #hints
                                 let mut tx=__c::Tx::<_,M>::begin(&mut attempt,db,policy);
-                                match self.body(&mut tx){
+                                match #invoke {
                                     __r::Ok(value)=>#commit.map(|()|value).map_err(__c::Failure::Stm),
                                     __r::Err(exit)=>{
                                         if exit==__exit::Failure(__c::Failure::PoolExhausted){shortage=tx.shortage(db.owner_id());}
@@ -1084,26 +1154,26 @@ fn transaction(
             }
             impl<'a,S:__c::Storage+#rt::segmented::Grow,
                 const R:__p::usize,const W:__p::usize,const MR:__p::usize,const MW:__p::usize>
-                #rt::segmented::GrowthCall<__c::Context<S::Backend,R,W>,MR,MW> for Call<'a,S>
+                #rt::segmented::GrowthCall<super::Context<S::Backend,R,W>,MR,MW> for Call<'a,S>
             #growth_bound
             {
                 type Manager=S::Manager<MR,MW>;
                 type Output=S::Output<'a,__c::Report<#output>>;
-                fn submit(self,cx:&mut __c::Context<S::Backend,R,W>,policy:#rt::Policy,
+                fn submit(self,cx:&mut super::Context<S::Backend,R,W>,policy:#rt::Policy,
                     manager:&mut Self::Manager,growth:#rt::segmented::GrowthPolicy)->Self::Output{
                     self.db.0.grow::<_,MR,MW>(||self.run(cx,policy),manager,growth)
                 }
             }
             impl<'a,S:__c::Storage,const __Q:__p::usize,__Port:#rt::spi::WaitPort<{__Q}>,
                 const R:__p::usize,const W:__p::usize,const MR:__p::usize,const MW:__p::usize>
-                #rt::segmented::GrowthCall<__c::Context<S::Backend,R,W>,MR,MW>
+                #rt::segmented::GrowthCall<super::Context<S::Backend,R,W>,MR,MW>
                 for Call<'a,super::__Waiting<S,__Port,{__Q}>>
             where S:#rt::segmented::WaitGrow<#rt::WaitRegistry<__Port,{__Q}>>,
                 for<'t> S::Tx<'t,R,W>:#rt::AttemptLog #branch
             {
                 type Manager=S::Manager<MR,MW>;
                 type Output=S::Output<'a,__c::Report<#output>>;
-                fn submit(self,cx:&mut __c::Context<S::Backend,R,W>,policy:#rt::Policy,
+                fn submit(self,cx:&mut super::Context<S::Backend,R,W>,policy:#rt::Policy,
                     manager:&mut Self::Manager,growth:#rt::segmented::GrowthPolicy)->Self::Output{
                     self.db.0.wait_grow::<_,MR,MW>(&self.db.1,||self.run(cx,policy),manager,growth)
                 }

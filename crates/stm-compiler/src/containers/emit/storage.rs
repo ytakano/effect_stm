@@ -70,7 +70,9 @@ pub(super) fn emit(
     api: Api,
     parameters: &[Vec<Ident>],
     grouping: Option<bool>,
+    local_words: usize,
 ) -> TokenStream {
+    let context = local::context(rt, local_words);
     let store = &m.store;
     let shape = store.shared_layout().unwrap();
     let hosted = shape.growable.is_some();
@@ -251,8 +253,7 @@ pub(super) fn emit(
         pub const PER_SEGMENT:__p::u32 = #per_segment;
         pub const READ_BOUND:__p::usize = #reads;
         pub const WRITE_BOUND:__p::usize = #writes;
-        pub type Context<B,const R:__p::usize=READ_BOUND,const W:__p::usize=WRITE_BOUND>
-            = __c::Context<B,R,W>;
+        #context
         pub struct Initial { #(#fields,)* }
         #default_impl
         #encoder

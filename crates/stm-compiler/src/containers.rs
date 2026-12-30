@@ -1,6 +1,7 @@
 //! Store-bound transactions with scoped SSA registers and exhaustive matches.
 mod control;
 mod emit;
+mod local;
 mod shared;
 use crate::{
     check_nesting, enums, integer, integer_literal, kw::transaction, name, parse_fields,
@@ -25,6 +26,7 @@ use syn::{
 mod kw {
     syn::custom_keyword!(store);
     syn::custom_keyword!(shared);
+    syn::custom_keyword!(local);
 }
 
 #[derive(Debug)]
@@ -42,6 +44,8 @@ pub struct Transaction {
     pub output: Ty,
     pub code: Vec<Step>,
     pub bounds: Bounds,
+    /// Worker-private storage in 32-bit words, independent of the shared logs.
+    pub local_words: u32,
     /// Maximum live writes at each or_else entry, in preorder.
     pub branch_writes: Vec<u32>,
 }
@@ -378,10 +382,12 @@ struct Builder<'a> {
     helpers: Option<&'a HashMap<Ident, control::Function>>,
     active: Vec<Ident>,
     constants: Vec<ConstantValue>,
-    in_loop: bool,
+    loop_depth: usize,
+    can_break: bool,
     in_alternative: bool,
     fields: &'a HashMap<Ident, usize>,
     locals: HashMap<Ident, usize>,
+    scratch: HashMap<Ident, (usize, stm_ir::containers::Local)>,
     bindings: Vec<Ident>,
     types: Vec<Ty>,
     code: Vec<Step>,
@@ -408,11 +414,13 @@ impl<'a> Builder<'a> {
             helpers,
             active: Vec::new(),
             constants: Vec::new(),
-            in_loop: false,
+            loop_depth: 0,
+            can_break: false,
             in_alternative: false,
             store,
             fields,
             locals: HashMap::new(),
+            scratch: HashMap::new(),
             bindings: Vec::new(),
             types: vec![],
             code: vec![],
@@ -496,6 +504,7 @@ impl<'a> Builder<'a> {
                 output: self.output,
                 code: self.code,
                 bounds,
+                local_words: verified.local_words,
                 branch_writes: verified.branch_writes,
             },
             verified.arithmetic,
@@ -512,6 +521,7 @@ impl<'a> Builder<'a> {
                     || id.to_string().starts_with("__")
                     || stm_ir::reserved_type(&id.to_string())))
             || self.fields.contains_key(&id)
+            || (self.active.len() == 1 && self.scratch.contains_key(&id))
             || self.locals.insert(id.clone(), r).is_some()
         {
             return Err(Error::new(id.span(), "duplicate or reserved binding"));
@@ -872,6 +882,9 @@ impl<'a> Builder<'a> {
         }
         if let Some(&r) = self.locals.get(&id) {
             return Ok(r);
+        }
+        if self.active.len() == 1 && self.scratch.contains_key(&id) {
+            return self.local_op(id, input, depth);
         }
         if let Some(helpers) = self.helpers {
             if id == "read" || id == "write" {

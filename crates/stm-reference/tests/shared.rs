@@ -385,9 +385,42 @@ fn bounded_loop_charges_each_index_and_rejects_forged_nesting() {
         );
         assert_eq!(meter.0, ticks);
     }
-    let nested = [Param(0), repeat(vec![repeat(vec![])]), Return(0)];
+    let nested = [
+        Param(0),
+        repeat(vec![repeat(vec![repeat(vec![])])]),
+        Return(0),
+    ];
     assert_eq!(
         model.run(&[WORD], &nested, &[U32(1)]),
+        Err(Failure::Invalid)
+    );
+    let program = [
+        Param(0),
+        Param(1),
+        word(9),
+        Step::RepeatCarry {
+            count: 0,
+            limit: 3,
+            initial: 2,
+            next: 6,
+            body: vec![Step::BreakIf(1), Step::Binary(Binary::Add, 3, 4)],
+        },
+        Return(3),
+    ];
+    for (n, stop, expected, ticks) in [(0, false, 9, 3), (3, true, 9, 5), (3, false, 12, 12)] {
+        let mut meter = Meter(0);
+        assert_eq!(
+            model.run_observed(&[WORD, BOOL], &program, &[U32(n), Bool(stop)], &mut meter),
+            Ok(U32(expected))
+        );
+        assert_eq!(meter.0, ticks);
+    }
+    assert_eq!(
+        model.run(
+            &[BOOL],
+            &[Param(0), Step::BreakIf(0), Return(0)],
+            &[Bool(false)]
+        ),
         Err(Failure::Invalid)
     );
 }

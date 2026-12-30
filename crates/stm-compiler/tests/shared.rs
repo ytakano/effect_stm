@@ -129,7 +129,7 @@ fn only_lexical_and_type_checked_operations_enter_shared_programs() {
         "if true {let secret=i;} secret",
         "for j in 0..0 {write(a[0],j);} 0",
         "for j in 0..33 {write(a[0],j);} 0",
-        "for j in 0..2 { for k in 0..2 {write(a[k],j);} } 0",
+        "for j in 0..2 { for k in 0..2 {for l in 0..2 {write(a[k],j);}} } 0",
         "let mut n=0; for j in 0..2 {write(a[j],n);} n",
         "let mut n=0; for j in 0..2 {n=j; write(a[j],n);} n",
         "cast::<bool>(i)",
@@ -184,9 +184,10 @@ fn helpers_and_branches_contribute_only_their_reachable_path_costs() {
     let nested = "pub mod nesting {
         pub shared { x:u32 }
         fn f()->u32 {for i in 0..2 {write(x,i);} read(x)}
-        pub transaction bad()->u32 {for j in 0..2 { f(); } 0}
+        pub transaction run()->u32 {for j in 0..2 { f(); } 0}
     }";
-    reject(nested);
+    parsed(nested);
+    reject(&nested.replace("f();", "for k in 0..bounded(2,2) { f(); }"));
 }
 
 #[test]
@@ -313,6 +314,7 @@ fn bounded_loops_are_retained_and_hash_their_limits_and_bodies() {
         t.program_hash(&m.store)
     };
     let hash = build(216, "j");
+    assert_eq!(hash, 11_977_821_299_902_520_621);
     assert_ne!(hash, build(32768, "j"));
     assert_ne!(hash, build(216, "i"));
     for body in [
@@ -322,10 +324,69 @@ fn bounded_loops_are_retained_and_hash_their_limits_and_bodies() {
         "for j in 0..bounded(true,4) {} i",
         "for j in 0..bounded(i,4) { let x=j; } x",
         "for j in 0..bounded(i,4) {} j",
-        "for j in 0..bounded(i,4) { for k in 0..2 {} } i",
-        "let mut x=0; for j in 0..bounded(i,4) { x=j; } x",
+        "for j in 0..bounded(i,4) { for k in 0..2 {for l in 0..2 {}} } i",
+        "let mut x=0; for j in 0..bounded(i,4) { x=j; } j",
         "for j in 0..bounded(i,4) { return j; } i",
     ] {
         reject(&module("a:u32", body));
     }
+}
+
+#[test]
+fn bounded_carries_are_lexical_and_require_one_final_assignment() {
+    for body in [
+        "if true { break; } i",
+        "break; i",
+        "for j in 0..bounded(i,4) {break;} i",
+        "for j in 0..bounded(i,4) {if true {break; return j;}} i",
+        "for j in 0..bounded(i,4) {if i {break;}} i",
+        "for j in 0..bounded(i,4) {for k in 0..2 {if true {break;}}} i",
+        "for j in 0..bounded(i,4) {or_else({if true {break;} 1}, {2});} i",
+        "let mut x=true; for j in 0..bounded(i,4) {x=false;} i",
+        "let mut x=0; for j in 0..bounded(i,4) {x=true;} i",
+        "let mut x=0; for j in 0..bounded(i,4) {i=j;} x",
+        "let mut x=0; for j in 0..bounded(i,4) {if true {x=j;}} x",
+        "let mut x=0; for j in 0..bounded(i,4) {if true {break;}} x",
+        "let mut x=0; for j in 0..bounded(i,4) {x=i; x=j;} x",
+        "let mut x=0; for j in 0..bounded(i,4) {x=i; write(a,j);} x",
+        "let mut x=0; for j in 0..bounded(i,4) {x=i;} x=i; x",
+        "let mut x=0; for j in 0..bounded(i,4) {for k in 0..bounded(i,2) {x=k;} x=j;} x",
+        "let mut x=0; for j in 0..bounded(i,4) {let mut y=x; for k in 0..bounded(i,2) {y=k;} x=k;} x",
+        "for j in 0..bounded(i,4) {let mut y=i; for k in 0..bounded(i,2) {y=k;}} y",
+        "for j in 0..bounded(i,4) {for k in 0..bounded(i,2) {for l in 0..bounded(i,2) {}}} i",
+        "for j in 0..bounded(i,32768) {for k in 0..bounded(i,32768) {write(a,i+j);}} i",
+    ] {
+        reject(&module("a:u32", body));
+    }
+}
+
+#[test]
+fn retained_carry_storage_and_generated_body_do_not_scale_with_the_limit() {
+    let source = module(
+        "a:[u32;4]",
+        "let mut x=i; for j in 0..bounded(i,1) {
+        if x==0 {break;} x=read(a[x]); } x",
+    );
+    let build = |source: &str| {
+        let m = parsed(source);
+        let tx = &m.transactions[0];
+        let code = generated_source(source.parse().unwrap()).unwrap();
+        (tx.bounds, tx.program_hash(&m.store), code.to_string().len())
+    };
+    let (small, hash, size) = build(&source);
+    let (large, other, larger) = build(&source.replace("i,1)", "i,32768)"));
+    assert_eq!(small.temp_words, large.temp_words);
+    assert_eq!((small.reads, large.reads), (1, 4));
+    assert_eq!((small.ticks, large.ticks), (9, 2 + 7 * 32768));
+    assert!(larger.abs_diff(size) < 128);
+    assert_ne!(hash, other);
+    assert_ne!(hash, build(&source.replace("x==0", "j==0")).1);
+    assert_ne!(
+        hash,
+        build(&source.replace("x=read(a[x]);", "read(a[x]); x=j;")).1
+    );
+    assert_ne!(
+        hash,
+        build(&source.replace("if x==0 {break;}", "if x==0 {}")).1
+    );
 }

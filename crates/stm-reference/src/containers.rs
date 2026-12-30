@@ -3,7 +3,9 @@
 //! models logical limits and shared pool capacity, not backend conflicts,
 //! generation counters, log sizes or the cost of accessing physical words.
 
+mod local;
 use super::FloatOp;
+use local::Scratch;
 use std::collections::{BTreeMap, VecDeque};
 use stm_ir::{
     CompareOp, Comparison, Definitions, StructDef, Type, Value as Literal,
@@ -645,11 +647,14 @@ impl Observer for () {}
 #[derive(Default, Clone, Copy)]
 struct Scope {
     depth: usize,
-    in_loop: bool,
+    loop_depth: usize,
+    can_break: bool,
+    in_helper: bool,
 }
 
 enum Exit {
     Continue,
+    Break,
     Return(Ty, Value),
     Yield(Ty, Value),
 }
@@ -660,6 +665,8 @@ enum Exit {
 pub struct Model<'a> {
     schema: &'a Store,
     fields: Vec<Field>,
+    // Only the unpublished copy holds local state.
+    scratch: Vec<Scratch>,
     symbols: u64,
     published: u32,
 }
@@ -686,6 +693,7 @@ impl<'a> Model<'a> {
             schema,
             fields,
             symbols: 0,
+            scratch: Vec::new(),
             published: schema
                 .shared_layout()
                 .map_or(0, |layout| layout.initial_segments),
@@ -895,6 +903,9 @@ impl<'a> Model<'a> {
         else {
             return Err(Failure::Invalid.into());
         };
+        if pending.scratch.iter().any(Scratch::pending) {
+            return Err(Failure::Limit.into());
+        }
         self.fields = pending.fields;
         Ok(value)
     }
@@ -917,7 +928,7 @@ impl<'a> Model<'a> {
         };
         let defs = self.schema.definitions();
         for step in code {
-            if !matches!(step, Step::Param(_)) {
+            if !matches!(step, Step::Param(_) | Step::LocalDecl(_)) {
                 observer.tick()?;
             }
             let reg = |i: usize| regs.get(i).ok_or(Failure::Invalid);
@@ -927,6 +938,53 @@ impl<'a> Model<'a> {
                     *signature.get(*i).ok_or(Failure::Invalid)?,
                     inputs[*i].clone(),
                 ),
+                Step::LocalDecl(locals) => {
+                    if scope.depth != 0
+                        || self.schema.shared_layout().is_none()
+                        || regs.len() != signature.len()
+                        || !code[..regs.len()]
+                            .iter()
+                            .enumerate()
+                            .all(|(i, step)| matches!(step, Step::Param(p) if *p == i))
+                    {
+                        return Err(Failure::Invalid.into());
+                    }
+                    let layout =
+                        stm_ir::containers::LocalLayout::checked(locals).ok_or(Failure::Invalid)?;
+                    for _ in 0..layout.ticks {
+                        observer.tick()?;
+                    }
+                    self.scratch = locals.iter().map(Scratch::new).collect();
+                    unit
+                }
+                Step::LocalSet {
+                    local,
+                    index,
+                    value,
+                } => {
+                    if scope.in_helper {
+                        return Err(Failure::Invalid.into());
+                    }
+                    self.scratch
+                        .get_mut(*local)
+                        .ok_or(Failure::Invalid)?
+                        .set(reg(*index)?.1.word()?, reg(*value)?.1.word()?)?;
+                    unit
+                }
+                Step::LocalOp {
+                    local,
+                    method,
+                    operand,
+                } => {
+                    if scope.in_helper {
+                        return Err(Failure::Invalid.into());
+                    }
+                    let arg = operand.map(|i| reg(i)?.1.word()).transpose()?;
+                    self.scratch
+                        .get_mut(*local)
+                        .ok_or(Failure::Invalid)?
+                        .apply(*method, arg)?
+                }
                 Step::Literal(lit) => match *lit {
                     Literal::Constant(n) => (WORD, Value::U32(n)),
                     Literal::Bool(b) => (BOOL, Value::Bool(b)),
@@ -1051,8 +1109,11 @@ impl<'a> Model<'a> {
                     }
                     unit
                 }
-                Step::Repeat { count, limit, body } => {
-                    if scope.in_loop
+                Step::Repeat { count, limit, body }
+                | Step::RepeatCarry {
+                    count, limit, body, ..
+                } => {
+                    if scope.loop_depth >= stm_ir::repeat::MAX_DEPTH
                         || self.schema.shared_layout().is_none()
                         || !(1..=stm_ir::repeat::MAX_ITERATIONS).contains(limit)
                     {
@@ -1063,23 +1124,50 @@ impl<'a> Model<'a> {
                         return Err(Failure::Stm(Fault::OutOfBounds).into());
                     }
                     let base = regs.len();
+                    let mut carry = match step.carry() {
+                        Some((initial, next)) => Some((reg(initial)?.1.word()?, next)),
+                        None => None,
+                    };
                     let nested = Scope {
-                        in_loop: true,
+                        loop_depth: scope.loop_depth + 1,
+                        can_break: true,
                         ..nested
                     };
                     for i in 0..count {
                         observer.tick()?;
+                        if let Some((current, _)) = carry {
+                            regs.push((WORD, Value::U32(current)));
+                        }
                         regs.push((WORD, Value::U32(i)));
                         let exit = self.block(signature, body, inputs, observer, regs, nested)?;
-                        regs.truncate(base);
-                        if !matches!(exit, Exit::Continue) {
-                            return Ok(exit);
+                        if let (Exit::Continue, Some((current, next))) = (&exit, &mut carry) {
+                            *current = regs.get(*next).ok_or(Failure::Invalid)?.1.word()?;
                         }
+                        regs.truncate(base);
+                        match exit {
+                            Exit::Continue => {}
+                            Exit::Break => break,
+                            _ => return Ok(exit),
+                        }
+                    }
+                    carry.map_or(unit, |(value, _)| (WORD, Value::U32(value)))
+                }
+                Step::BreakIf(condition) => {
+                    if !scope.can_break {
+                        return Err(Failure::Invalid.into());
+                    }
+                    if reg(*condition)?.1.boolean()? {
+                        return Ok(Exit::Break);
                     }
                     unit
                 }
                 Step::Inline { body, output } => {
                     let base = regs.len();
+                    let nested = Scope {
+                        in_helper: true,
+                        can_break: false,
+                        ..nested
+                    };
                     let exit = self.block(signature, body, inputs, observer, regs, nested)?;
                     regs.truncate(base);
                     match exit {
@@ -1092,11 +1180,15 @@ impl<'a> Model<'a> {
                     right,
                     output,
                 } => {
-                    if self.schema.shared_layout().is_none() {
+                    if self.schema.shared_layout().is_none() || !self.scratch.is_empty() {
                         return Err(Failure::Invalid.into());
                     }
                     let base = regs.len();
                     let entry = self.fields.clone();
+                    let nested = Scope {
+                        can_break: false,
+                        ..nested
+                    };
                     observer.branch(BranchEvent::Enter);
                     let mut result = self.block(signature, left, inputs, observer, regs, nested);
                     regs.truncate(base);
@@ -1163,7 +1255,7 @@ impl<'a> Model<'a> {
                     let exit = self.block(signature, arm, inputs, observer, regs, nested)?;
                     regs.truncate(base);
                     match exit {
-                        Exit::Return(..) => return Ok(exit),
+                        Exit::Return(..) | Exit::Break => return Ok(exit),
                         Exit::Yield(t, v) if *output == Some(t) && t != Ty::Unit => (t, v),
                         _ => return Err(Failure::Invalid.into()),
                     }

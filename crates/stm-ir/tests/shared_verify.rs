@@ -512,7 +512,108 @@ fn retained_loops_confine_the_index_and_reject_invalid_operands() {
     assert!(verify(U, repeat(3, copy()), 1).is_none());
     assert!(verify(U, repeat(3, copy()), 2).is_none());
     assert!(verify(U, repeat(3, vec![Return(1)]), 0).is_none());
+    // In a nested loop the inner index occupies slot 2, so the array
+    // call cannot use it as an already checked address.
     assert!(verify(U, repeat(3, vec![repeat(1, copy())]), 0).is_none());
+    assert!(verify(U, repeat(3, vec![repeat(1, vec![repeat(1, vec![])])]), 0).is_none());
     assert!(verify(U, repeat(3, vec![index(0, 1)]), 0).is_none());
     assert!(verify(U, repeat(3, vec![index(0, 2)]), 0).is_none());
+}
+
+#[test]
+fn repeated_carries_verify_the_initial_value_back_edge_and_break_target() {
+    let s = store();
+    let carry = |initial, next, body| RepeatCarry {
+        count: 0,
+        limit: 3,
+        initial,
+        next,
+        body,
+    };
+    let verify =
+        |step, result| s.verify_shared(&[U, B], U, &[Param(0), Param(1), step, Return(result)]);
+    // Outer carry and index are 2,3. Inner carry and index are 4,5.
+    let nested = |limit| {
+        carry(
+            0,
+            4,
+            vec![RepeatCarry {
+                count: 2,
+                limit,
+                initial: 3,
+                next: 7,
+                body: vec![
+                    BreakIf(1),
+                    call(3, Method::Read, &[]),
+                    call(3, Method::Write, &[7]),
+                ],
+            }],
+        )
+    };
+    let bound = verify(nested(2), 2).unwrap();
+    assert_eq!((bound.ticks, bound.reads, bound.writes), (44, 6, 6));
+    assert_eq!(
+        bound.temp_words,
+        verify(nested(32768), 2).unwrap().temp_words
+    );
+    for invalid in [
+        BreakIf(1),
+        carry(1, 2, vec![]),
+        carry(2, 2, vec![]),
+        carry(0, 1, vec![]),
+        carry(0, usize::MAX, vec![]),
+        carry(0, 4, vec![BreakIf(1)]),
+        carry(0, 4, vec![index(0, 3), call(0, Method::Read, &[4])]),
+        carry(0, 2, vec![BreakIf(2)]),
+        carry(0, 2, vec![BreakIf(4)]),
+        carry(
+            0,
+            2,
+            vec![Inline {
+                body: vec![BreakIf(1), Return(2)],
+                output: U,
+            }],
+        ),
+        carry(
+            0,
+            2,
+            vec![OrElse {
+                left: vec![BreakIf(1), Yield(2)],
+                right: vec![Retry],
+                output: Some(U),
+            }],
+        ),
+        carry(0, 2, vec![nested(2)]),
+    ] {
+        assert!(verify(invalid, 0).is_none());
+    }
+    for leaked in 3..=7 {
+        assert!(verify(nested(1), leaked).is_none());
+    }
+}
+
+#[test]
+fn a_break_reaches_the_suffix_even_if_the_back_edge_is_unreachable() {
+    let code = [
+        Param(0),
+        Param(1),
+        RepeatCarry {
+            count: 0,
+            limit: 32768,
+            initial: 0,
+            next: 6,
+            body: vec![
+                call(3, Method::Write, &[2]),
+                BreakIf(1),
+                Inline {
+                    body: vec![Retry],
+                    output: U,
+                },
+            ],
+        },
+        call(3, Method::Write, &[2]),
+        Return(2),
+    ];
+    let cost = store().verify_shared(&[U, B], U, &code).unwrap();
+    assert_eq!((cost.ticks, cost.writes), (8, 2));
 }

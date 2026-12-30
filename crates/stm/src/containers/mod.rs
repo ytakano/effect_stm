@@ -8,9 +8,12 @@ pub use branch::Branch;
 mod codec;
 pub use codec::{Codec, FixedStr, SymbolId, Symbols};
 mod linear;
+mod local;
 mod recovery;
 mod tree;
 pub use linear::{Deque, List, Ring};
+#[doc(hidden)]
+pub use local::{LocalArray, LocalBitSet, LocalQueue, LocalVec};
 pub use recovery::{Image, Sequence, entries, sequence};
 pub use tree::Tree;
 
@@ -119,8 +122,14 @@ impl<'a, A: Attempt, const M: bool> Tx<'a, A, M> {
     }
     #[inline]
     pub fn tick(&mut self) -> Result<()> {
+        self.ticks(1)
+    }
+    /// Charge a block of work before performing any of it.
+    #[doc(hidden)]
+    #[inline]
+    pub fn ticks(&mut self, n: u32) -> Result<()> {
         if M {
-            self.remaining = self.remaining.checked_sub(1).ok_or(Fault::Budget)?;
+            self.remaining = self.remaining.checked_sub(n).ok_or(Fault::Budget)?;
         }
         Ok(())
     }
