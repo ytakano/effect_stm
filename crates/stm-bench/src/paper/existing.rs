@@ -1,1 +1,1 @@
-apps!(intruder, kmeans);
+apps!(intruder, kmeans, labyrinth);
