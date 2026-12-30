@@ -1,0 +1,43 @@
+\documentclass[uplatex,dvipdfmx,a4paper,10pt,oneside]{jsarticle}
+\usepackage{amsmath,amssymb,booktabs,graphicx,tabularx,array,caption,xcolor,fancyhdr}
+\usepackage[left=20mm,right=20mm,top=23mm,bottom=23mm,headheight=15pt]{geometry}
+\usepackage{hyperref}
+\usepackage{pxjahyper}
+\definecolor{ink}{HTML}{163855}
+\definecolor{accent}{HTML}{176583}
+\hypersetup{colorlinks=true,linkcolor=ink,urlcolor=accent,citecolor=ink,
+  pdftitle={EffectSTM の評価：STAMP 8アプリでの取引時間と完了時間}}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\sffamily\small\color{ink}\textbf{EffectSTM}\quad STAMP による評価}
+\fancyhead[R]{\sffamily\small 評価論文草稿}
+\fancyfoot[C]{\sffamily\small\thepage}
+\renewcommand{\headrulewidth}{0.35pt}
+\captionsetup{font=small,labelfont=bf,labelsep=quad,skip=5pt}
+\captionsetup[table]{position=top}
+\setlength{\textfloatsep}{12pt plus 2pt minus 2pt}
+\setlength{\floatsep}{10pt plus 2pt minus 2pt}
+\renewcommand{\topfraction}{.94}
+\renewcommand{\bottomfraction}{.9}
+\renewcommand{\textfraction}{.06}
+\renewcommand{\floatpagefraction}{.76}
+\renewcommand{\arraystretch}{1.18}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\newcommand{\ssstm}{SS-STM}
+\newcommand{\figdata}[2]{%
+  \begin{figure}[htbp]\centering
+    \includegraphics[width=\linewidth]{figures/figure#1.pdf}
+    \caption{#2}\label{fig:#1}
+  \end{figure}}
+\newcommand{\unitns}{\,ns}
+\newcommand{\unitus}{\,$\mu$s}
+\newcommand{\na}{\textemdash}
+\newcommand{\code}[1]{\texttt{\detokenize{#1}}}
+\newcommand{\papersection}[1]{\section{#1}}
+\newcommand{\resulttable}[3]{%
+  \begin{table}[htbp]\centering\small
+  \caption{#2}\label{tab:#1}
+  \setlength{\tabcolsep}{#3}\input{tables/#1.tex}
+  \end{table}}
+\emergencystretch=1em
+\raggedbottom
