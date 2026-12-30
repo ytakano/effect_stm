@@ -1,5 +1,7 @@
+import contextlib
 import csv
 import gzip
+import io
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -112,8 +114,6 @@ class StudyJournal:
         self.binary.write_bytes(b"fixture")
         self.enterContext(patch.object(report, "executable", return_value=self.binary))
         self.replay = self.enterContext(patch.object(archive.subprocess, "run"))
-        self.enterContext(patch.object(report, "environment", return_value={
-            "environment.json": dict(stage="study"), "clocks.csv": []}))
         plan = schedule("study")[:2]
         for module in (archive, report):
             self.enterContext(patch.object(module, "schedule", return_value=plan))
@@ -128,6 +128,8 @@ class StudyJournal:
                       freeze=sha(packed(self.decision)), timeouts={})
         save(self.root/"manifest.gz", self.m)
         self.series = sha(packed(self.m))
+        self.enterContext(patch.object(report, "environment", return_value={
+            "environment.json": dict(stage="study", manifest_sha256=self.series), "clocks.csv": []}))
         clock = dict(hz=10**9, config=dict(max_width_ns=10, tolerance_ppm=100, fixed_error_ns=500))
         calibration = [dict(clock, cpu=i, capabilities=dict(resolution_ns=1)) for i in range(8)]
         session = dict(series=self.series, calibration=calibration)
@@ -161,6 +163,57 @@ class StudyJournal:
 
 
 class InterruptedStudy(StudyJournal, unittest.TestCase):
+    def test_partial_publication_only_resumes_identical_files(self):
+        self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        self.append(0)
+        out = self.base/"retired"
+        tables = self.reconstruct()
+
+        def stop(path, data):
+            if path.name == "quality.csv.gz":
+                (out/".partial-fixture").write_bytes(b"unfinished")
+                raise InterruptedError()
+            archive.publish(path, data)
+
+        with patch.object(report, "publish", side_effect=stop), self.assertRaises(InterruptedError):
+            export(tables, out)
+        env = out/"environment.json"
+        obs = out/"observations.csv.gz"
+        self.assertTrue(env.exists() and obs.exists())
+        with patch.object(report, "publish", wraps=archive.publish) as write:
+            export(tables, out)
+            self.assertEqual({c.args[0].name for c in write.call_args_list},
+                             {"quality.csv.gz", "clocks.csv", "decision.json"})
+        self.assertEqual(export(tables, out), export(tables, out, check=True))
+        obs.unlink()
+        (out/"decision.json").write_bytes(b"other")
+        with self.assertRaisesRegex(ValueError, "mismatch .*decision.json"):
+            export(tables, out)
+        self.assertFalse(obs.exists())
+        self.assertEqual((out/"decision.json").read_bytes(), b"other")
+        env.unlink()
+        with self.assertRaisesRegex(ValueError, "missing interrupted study identity"):
+            export(tables, out)
+
+    def test_distinct_series_and_normal_output_cannot_overwrite_each_other(self):
+        self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        self.append(0)
+        out = self.base/"retired"
+        tables = self.reconstruct()
+        other = tables | {"environment.json": tables["environment.json"] | dict(manifest_sha256="b"*64)}
+        normal = tables | {"environment.json": tables["environment.json"] | dict(stage="study")}
+        saved = export(tables, out)
+        with self.assertRaisesRegex(ValueError, "mismatch .*environment.json"):
+            export(other, out)
+        with self.assertRaisesRegex(ValueError, "cannot overwrite"):
+            export(normal | {"summary.csv": []}, out)
+        self.assertEqual(export(tables, out, check=True), saved)
+        regular = self.base/"regular"
+        saved = export(normal, regular)
+        with self.assertRaisesRegex(ValueError, "mismatch .*environment.json"):
+            export(tables, regular)
+        self.assertEqual(export(normal, regular, check=True), saved)
+
     def test_strict_prefix_only_and_no_aggregates(self):
         with self.assertRaisesRegex(ValueError, "nonempty"):
             self.reconstruct()
@@ -169,7 +222,8 @@ class InterruptedStudy(StudyJournal, unittest.TestCase):
         self.assertEqual(self.replay.call_args.args[0], [self.binary, "replay"])
         self.assertEqual(set(out), {"observations.csv.gz", "quality.csv.gz", "environment.json",
                                     "decision.json", "clocks.csv"})
-        self.assertEqual(out["environment.json"], dict(stage="interrupted", decided=1, planned=2))
+        self.assertEqual(out["environment.json"], dict(stage="interrupted", decided=1, planned=2,
+                                                       manifest_sha256=self.series))
         self.assertEqual(out["decision.json"], self.decision)
         self.assertEqual(out["observations.csv.gz"][0]["clock_points"], 16)
         self.assertEqual(out["quality.csv.gz"][0]["units"], 65536)

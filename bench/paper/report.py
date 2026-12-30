@@ -12,7 +12,7 @@ import re
 from statistics import median
 import tomllib
 
-from .archive import inspect, journal_files, packed, read, sha
+from .archive import inspect, journal_files, packed, publish, read, sha
 from .audit import executable
 from .inputs import digest
 from .schedule import APPS, FIGURES, mode, schedule
@@ -264,17 +264,35 @@ def reconstruct(base, stage, *, feasibility=False, interrupted=False):
 
 def check_interrupted_directory(directory, files):
     """Do not mix a retired prefix with stale aggregates or other reports."""
-    require(all(path.name in files or path.name == "README.md" for path in directory.iterdir()),
-            "unexpected files in interrupted study directory")
+    for path in directory.iterdir():
+        # A crash in publish() can leave an uncommitted temporary file.
+        require(path.is_file() and not path.is_symlink()
+                and (path.name in files or path.name == "README.md"
+                     or re.fullmatch(r"\.partial-[\w-]+", path.name)),
+                "unexpected files in interrupted study directory")
 
 
 def export(tables, directory, check=False):
     checked = {}
     if not check:
         directory.mkdir(parents=True, exist_ok=True)
-    if tables.get("environment.json", {}).get("stage") == "interrupted":
+    env = "environment.json"
+    interrupted = tables.get(env, {}).get("stage") == "interrupted"
+    existing = set()
+    names = list(tables)
+    if interrupted:
+        require(tables[env].get("manifest_sha256"), "missing interrupted study identity")
         check_interrupted_directory(directory, tables)
-    for name, table in tables.items():
+        existing = {name for name in names if (directory/name).exists()}
+        require(not existing or env in existing, "missing interrupted study identity")
+        # Compare the entire environment (including stage and manifest SHA-256)
+        # and every existing file before publishing any missing ones.
+        names.sort(key=lambda name: (name not in existing, name != env))
+    elif not check and (directory/env).exists():
+        require(json.loads((directory/env).read_bytes()).get("stage") != "interrupted",
+                "cannot overwrite an interrupted study")
+    for name in names:
+        table = tables[name]
         path = directory/name
         if name.endswith(".json"):
             data = (json.dumps(table, sort_keys=True, indent=2, allow_nan=False)+"\n").encode()
@@ -282,8 +300,10 @@ def export(tables, directory, check=False):
             data = encode(table)
         if name.endswith(".gz"):
             data = gzip.compress(data, compresslevel=6, mtime=0)
-        if check:
+        if check or name in existing:
             require(data == path.read_bytes(), f"recomputation mismatch {path}")
+        elif interrupted:
+            publish(path, data)
         else:
             temp = path.with_suffix(path.suffix+".partial")
             with temp.open("wb") as stream:

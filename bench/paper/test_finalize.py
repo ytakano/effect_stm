@@ -113,6 +113,9 @@ class InterruptedFinalization(StudyJournal, unittest.TestCase):
             finalize.finish(self.base, "study", out, interrupted=True)
         self.assertEqual(bins.read_bytes(), original)
         self.assertFalse((self.root/"seal.gz").exists())
+        with self.assertRaisesRegex(ValueError, "recomputation mismatch"):
+            export(tables, out)
+        (out/"quality.csv.gz").unlink()
         export(tables, out)
         finalize.finish(self.base, "study", out, interrupted=True)
         self.assertFalse(bins.exists())
