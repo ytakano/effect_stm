@@ -154,7 +154,7 @@ impl App {
     }
     fn local(&self, id: usize) -> Local {
         Local {
-            result: vec![0; if id == 0 { self.gene.len() } else { 0 }],
+            result: prefault(vec![0; if id == 0 { self.gene.len() } else { 0 }]),
             ..Local::default()
         }
     }

@@ -202,8 +202,8 @@ impl App {
         let range = self.range(id);
         let cap = self.offsets[range.end] - self.offsets[range.start];
         Local {
-            outgoing: vec![Edge::default(); cap],
-            offsets: vec![0; range.len() + 1],
+            outgoing: prefault(vec![Edge::default(); cap]),
+            offsets: prefault(vec![0; range.len() + 1]),
             directed: 0,
             implied: 0,
         }

@@ -205,8 +205,8 @@ impl App {
 
     fn local(&self, _id: usize) -> Local {
         Local {
-            decoded: vec![[0; LENGTH]; self.flows.len()],
-            detected: vec![0; self.flows.len()],
+            decoded: prefault(vec![[0; LENGTH]; self.flows.len()]),
+            detected: prefault(vec![0; self.flows.len()]),
             ready: 0,
             processed: 0,
         }

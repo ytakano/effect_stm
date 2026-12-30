@@ -148,8 +148,8 @@ impl App {
             .map(|n| (n as f64) * (n.max(1) as f64).ln())
             .collect();
         Ok(Self {
-            records,
-            xlogx,
+            records: prefault(records),
+            xlogx: prefault(xlogx),
             penalty,
             limit: if case.smoke { 2 } else { 8 },
         })
@@ -173,7 +173,7 @@ impl App {
 
     fn local(&self, _id: usize) -> Local {
         Local {
-            cache: [[(None, 0.); 33]; 32],
+            cache: std::hint::black_box([[(None, 0.); 33]; 32]),
             rounds: 0,
             scored: 0,
             edits: [0; 3],

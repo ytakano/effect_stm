@@ -259,7 +259,9 @@ fn load(smoke: bool) -> Result<App> {
         hash: hex(hash.finalize()),
         mesh,
         bad: Vec::new(),
-        created: (0..capacity).map(|_| OnceLock::new()).collect(),
+        created: (0..capacity)
+            .map(|_| std::hint::black_box(OnceLock::new()))
+            .collect(),
         area2,
         nodes: n,
     };

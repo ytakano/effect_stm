@@ -130,7 +130,7 @@ enum Request {
     },
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, Default)]
 struct Index {
     first: usize,
     count: usize,
@@ -317,9 +317,9 @@ impl App {
         );
         Ok(Self {
             stock,
-            requests,
-            accounts,
-            keys,
+            requests: prefault(requests),
+            accounts: prefault(accounts),
+            keys: prefault(keys),
             cancel_keys,
             workers: case.workers,
             hash: hex(digest.finalize()),

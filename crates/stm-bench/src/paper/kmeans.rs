@@ -244,9 +244,11 @@ impl App {
     }
 
     fn local(&self, _id: usize) -> Local {
+        let mut changes = prefault(vec![0; ITERATIONS]);
+        changes.clear();
         Local {
             centers: self.centers,
-            changes: Vec::with_capacity(ITERATIONS),
+            changes,
             contributions: 0,
         }
     }

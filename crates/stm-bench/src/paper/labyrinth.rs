@@ -128,9 +128,8 @@ fn bit(index: usize) -> u32 {
     1 << (index % 32)
 }
 
-fn workspace<T: Clone>(size: usize, value: T) -> Vec<T> {
-    let mut data = vec![value; size];
-    std::hint::black_box(&mut data);
+fn workspace<T: Copy>(size: usize, value: T) -> Vec<T> {
+    let mut data = prefault(vec![value; size]);
     data.clear();
     data
 }
@@ -153,7 +152,7 @@ impl App {
     fn parse(source: &str) -> Result<Self> {
         let mut app = Self {
             dims: [0; 3],
-            blocked: vec![0; WORDS],
+            blocked: prefault(vec![0; WORDS]),
             hash: hex(Sha256::digest(source)),
             jobs: Vec::new(),
         };
@@ -231,14 +230,20 @@ impl App {
     }
     fn local(&self, _id: usize) -> Local {
         let size: usize = self.dims.iter().product();
+        // Range is not Copy, so touch each result slot before clearing it.
+        let mut results: Vec<_> = (0..self.jobs.len())
+            .map(|_| std::hint::black_box((usize::MAX, 0..0)))
+            .collect();
+        std::hint::black_box(&mut results[..]);
+        results.clear();
         Local {
-            grid: vec![0; WORDS],
-            costs: vec![BLOCKED; self.dims.map(|d| d + 2).iter().product()],
+            grid: prefault(vec![0; WORDS]),
+            costs: prefault(vec![BLOCKED; self.dims.map(|d| d + 2).iter().product()]),
             frontier: VecDeque::from(workspace(size.min(262144), usize::MAX)),
             path: workspace(size, usize::MAX),
-            pairs: [0; STAGE],
+            pairs: std::hint::black_box([0; STAGE]),
             points: workspace(size + 2 * self.jobs.len(), usize::MAX),
-            results: workspace(self.jobs.len(), (usize::MAX, 0..0)),
+            results,
             searches: 0,
             reroutes: 0,
             largest: 0,
