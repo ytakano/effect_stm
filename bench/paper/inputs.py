@@ -10,6 +10,9 @@ ROOT = Path("target/paper-stamp")
 ARCHIVE = Path("target/paper-stamp.tar.gz")
 SHA256 = "544b4ac54a14de6bd6be18e7ebfa06f13b47d89a7ee36c39563f611ef7f9df8a"
 FILES = {
+    "yada/inputs/ttimeu10000.2.poly": "6b52990713cf0ea58e499b59adc0734a06b2061b47ae10a86ff7e80650c8de33",
+    "yada/inputs/ttimeu10000.2.node": "65b56821810591b8875a636ad7e400888e8b3df1e3f1d40d2c07d22d0d3d2acf",
+    "yada/inputs/ttimeu10000.2.ele": "dbd423fbd164c2137f0d14fd2bf9a02541add5562183e80eeedcae0c07111e15",
     "kmeans/inputs/random-n65536-d32-c16.txt": "977b0132992122a1bc61abeac649b58a210cfe1dcc32be744b3cd0b168b0a302",
     "labyrinth/inputs/random-x512-y512-z7-n512.txt": "95b975b90ff7790bcfa46c38c6cd0bf5380407451a385016837ffbf842f1c3e7",
     "yada/inputs/ttimeu1000000.2.ele": "3e8befca496fb3b59ff7c858c4ca88cb769fdb102579a69008c405b5d0911292",

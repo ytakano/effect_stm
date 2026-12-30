@@ -1,0 +1,258 @@
+//! One checked fixed-input round per process. See bench/paper/README.md.
+#![forbid(unsafe_code)]
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{sync::Mutex, thread};
+use stm::{
+    Backend,
+    dispatch::{BoundCall, SharedError, Store},
+};
+use stm_bench_clock::{Calibration, Monitor, Trace};
+use stm_delegation::{MultiKeyDelegation, Role, Runtime, RuntimeWorker, SingleKeyDelegation};
+#[path = "../stamp/mt.rs"]
+mod mt;
+use mt::Mt;
+mod clock;
+mod measure;
+use measure::{Meter, measure};
+
+fn hex(hash: impl IntoIterator<Item = u8>) -> String {
+    use std::fmt::Write;
+    let mut result = String::with_capacity(64);
+    for b in hash {
+        write!(result, "{b:02x}").unwrap();
+    }
+    result
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Case {
+    app: String,
+    engine: String,
+    workers: usize,
+    mode: String,
+    #[serde(default)]
+    smoke: bool,
+    #[serde(default)]
+    audit: bool,
+    #[serde(default)]
+    calibration: Vec<Calibration>,
+    #[serde(default = "pilot_timeout")]
+    timeout: u64,
+}
+fn pilot_timeout() -> u64 {
+    3600
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    Invalid,
+    Capacity,
+    Starved,
+    Stopped,
+    Bind(stm::containers::Failure),
+    Tx(SharedError),
+}
+type Step<T> = std::result::Result<T, Fault>;
+const LIMIT: u32 = 1024;
+
+enum Engine<'a, S: Store<Failure = SharedError>> {
+    Direct(S::Context),
+    Single(RuntimeWorker<'a, S, SingleKeyDelegation>),
+    Multi(RuntimeWorker<'a, S, MultiKeyDelegation>),
+}
+impl<S: Store<Failure = SharedError> + Copy> Engine<'_, S> {
+    #[inline]
+    fn issue<C: BoundCall<S>>(&mut self, db: S, call: C, m: &mut Meter) -> Step<C::Output> {
+        macro_rules! delegate {
+            ($w:ident) => {{
+                let before = $w.delegation_enabled();
+                let (report, role) = $w.run_report(call).map_err(|e| Fault::Tx(e.into()))?;
+                m.delegation(
+                    before,
+                    $w.delegation_enabled(),
+                    role,
+                    $w.last_alternate_join(),
+                    $w.last_reply_wait(),
+                );
+                report
+            }};
+        }
+        let r = match self {
+            Self::Single(w) => delegate!(w),
+            Self::Multi(w) => delegate!(w),
+            Self::Direct(cx) => {
+                let p = call.prepare(&db).map_err(|e| Fault::Tx(e.into()))?;
+                db.run(
+                    cx,
+                    p.request,
+                    stm::Policy::max_attempts(LIMIT)
+                        .unwrap()
+                        .with_instruction_budget(u32::MAX),
+                )
+                .map(C::decode)
+            }
+        };
+        m.call(r.attempts, r.conflicts);
+        r.result.map_err(Fault::Tx)
+    }
+}
+
+macro_rules! transact {
+    ($client:expr,$meter:expr,|$db:ident| $bind:expr,|$cells:ident| $body:expr $(,)?) => {{
+        let meter = &mut *$meter;
+        let issuer = &mut *$client;
+        if let Some(lock) = issuer.lock {
+            let start = meter.begin()?;
+            let mut guard = lock.lock().map_err(|_| Fault::Invalid)?;
+            let $cells: &mut tx::Initial = &mut guard;
+            let value = $body;
+            drop(guard);
+            meter.finish(start);
+            Step::Ok(value)
+        } else {
+            let ($db, engine) = issuer.stm.as_mut().ok_or(Fault::Invalid)?;
+            let $db = *$db;
+            meter.request(|m| engine.issue($db, $bind.map_err(Fault::Bind)?, m))
+        }
+    }};
+}
+
+macro_rules! paper_app {
+    ($($field:ident),+ $(,)?)=>{
+        struct Client<'a,'db,B: Backend> {
+            lock:Option<&'a Mutex<tx::Initial>>,
+            stm:Option<(&'db tx::Stm<B>,Engine<'a,&'db tx::Stm<B>>)>,
+        }
+        pub(super) fn run(case:&Case)->Result<Value> {
+            use stm_backends::*;
+            match case.engine.as_str() {
+                "mutex"|"gl"=>run_with::<GlobalLock>(case),
+                "tl2"=>run_with::<Tl2>(case),
+                "ss"|"single"|"multi"=>run_with::<SsStm>(case),
+                "norec"=>run_with::<Norec>(case),
+                "dctl"=>run_with::<Dctl>(case),
+                "dcotl"=>run_with::<Dcotl>(case),
+                "2plsf"=>run_with::<TwoPlsf>(case),
+                "mv"=>run_with::<Multiverse>(case),
+                _=>bail!("unknown engine")
+            }
+        }
+        #[inline(never)]
+        fn run_with<B:Backend>(case:&Case)->Result<Value>{
+            let app=App::new(case)?;
+            let hash=app.input_sha256();
+            let mutex=case.engine=="mutex";
+            let (db,lock)=if mutex {
+                (None,Some(Mutex::new(app.initial())))
+            } else {
+                (Some(tx::Stm::<B>::with_initial(app.initial())?),None)
+            };
+            let (mut row,locals)={
+                let builder=||Runtime::builder(db.as_ref().unwrap()).max_attempts(LIMIT).max_delegates(7)
+                    .instruction_budget(u32::MAX).yield_hook(thread::yield_now);
+                let single=(case.engine=="single").then(||builder().delegation(SingleKeyDelegation).build())
+                    .transpose().map_err(|e|anyhow::anyhow!("{e:?}"))?;
+                let multi=(case.engine=="multi").then(||builder().build())
+                    .transpose().map_err(|e|anyhow::anyhow!("{e:?}"))?;
+                measure(case,|id|{
+                    let stm=if let Some(db)=db.as_ref(){
+                        let engine=if let Some(rt)=&single {
+                            let mut w=rt.worker().map_err(|_|Fault::Capacity)?;
+                            w.set_reply_timing(case.mode=="tx");
+                            Engine::Single(w)
+                        } else if let Some(rt)=&multi {
+                            let mut w=rt.worker().map_err(|_|Fault::Capacity)?;
+                            w.set_reply_timing(case.mode=="tx");
+                            Engine::Multi(w)
+                        } else { Engine::Direct(Store::context(&db)) };
+                        Some((db,engine))
+                    }else{None};
+                    Ok((Client::<B>{lock:lock.as_ref(),stm},app.local(id)))
+                },|id,l,c,m|app.work(id,l,c,m))?
+            };
+            if row["status"]=="complete" {
+                row["details"]=if let Some(db)=db{
+                    let values=db.into_values();
+                    app.verify(&tx::Initial{$($field:values.$field),+},&locals)?
+                }else{app.verify(&lock.unwrap().into_inner().unwrap(),&locals)?};
+            }
+            row["input_sha256"]=json!(hash);
+            row["layout"]=json!({"cells":tx::FIXED_CELLS,"reads":tx::READ_BOUND,"writes":tx::WRITE_BOUND,
+            "store_bytes":if mutex{size_of::<Mutex<tx::Initial>>()}else{size_of::<tx::Stm<B>>()},
+            "context_bytes":if mutex{0}else{size_of::<tx::Context<B>>()},
+            "backend":std::any::type_name::<B>()});
+            Ok(row)
+        }
+    };
+}
+macro_rules! apps {
+    ($($app:ident),+ $(,)?)=>{
+        use super::*;
+        $(mod $app;)+
+        pub(super) fn select(case:&Case)->Option<Result<Value>>{
+            match case.app.as_str(){
+                $(stringify!($app)=>Some($app::run(case)),)+
+                _=>None
+            }
+        }
+    };
+}
+#[path = "existing.rs"]
+mod existing;
+#[path = "new_apps.rs"]
+mod new_apps;
+
+fn main() -> Result<()> {
+    match std::env::args().nth(1).as_deref() {
+        Some("calibrate") => return clock::calibrate(),
+        Some("replay") => return clock::replay(),
+        None => (),
+        Some(_) => bail!("unknown command"),
+    }
+    let case: Case = serde_json::from_reader(std::io::stdin().lock())?;
+    ensure!(
+        matches!(case.workers, 1 | 3 | 5 | 7) && matches!(case.mode.as_str(), "tx" | "task"),
+        "invalid case"
+    );
+    ensure!((1..=6500).contains(&case.timeout), "invalid timeout");
+    if !case.calibration.is_empty() || !case.smoke {
+        measure::pin(0)?;
+        ensure!(case.calibration.len() == 8, "missing calibration");
+        stm_bench_clock::check_cores(&case.calibration)?;
+        for (i, cal) in case.calibration.iter().enumerate() {
+            ensure!(
+                cal.cpu == 2 * i && cal.config == Default::default(),
+                "incorrect clock"
+            );
+        }
+    }
+    let stack = if cfg!(debug_assertions) {
+        12usize << 30
+    } else {
+        match case.app.as_str() {
+            "vacation" => 3usize << 30,
+            "intruder" | "ssca2" => 768 << 20,
+            _ => 256 << 20,
+        }
+    };
+    let spec = json!({"app":case.app,"mode":case.mode,"engine":case.engine,"workers":case.workers,
+        "smoke":case.smoke,"audit":case.audit,"timeout":case.timeout});
+    let mut row = thread::Builder::new()
+        .stack_size(stack)
+        .spawn(move || -> Result<Value> {
+            existing::select(&case)
+                .or_else(|| new_apps::select(&case))
+                .context("unsupported app")?
+        })?
+        .join()
+        .map_err(|_| anyhow::anyhow!("round panicked"))??;
+    row["case"] = spec;
+    row["control_stack_bytes"] = json!(stack);
+    println!("{row}");
+    Ok(())
+}
