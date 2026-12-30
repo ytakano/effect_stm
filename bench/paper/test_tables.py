@@ -44,7 +44,10 @@ class Tables(unittest.TestCase):
                           "decision.json": decision}
             export(diagnostic, base/"diagnostic")
             out = render(base)
-            self.assertEqual(len(out), 12)
+            self.assertEqual(len(out), 13)
+            self.assertIn("TL2 到達率", out["one"])
+            self.assertEqual(out["work"].count("SS (1)"), len(APPS))
+            self.assertEqual(out["hits"].count("TL2 (7)"), len(APPS))
             self.assertIn("36/36", out["paired"])
             self.assertIn("16.67", out["versions"])
             self.assertIn("1.500", out["work"])

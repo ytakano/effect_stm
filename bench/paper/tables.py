@@ -211,34 +211,46 @@ def per_attempt(r, c):
 
 
 def specialization_tables(main, pairs, details):
-    speed, limit, application, work = [], [], [], []
+    speed, limit, one, application, work = [], [], [], [], []
     for a in APPS:
         name = NAMES[a]
-        speed.append([name, *(fmt(pairs[f, a, e, p, "specialization"]["speedup"], 3)
-                              for f in (6, 7) for e, p in FIGURES[f] if not e.endswith("-base"))])
-        limit.append([name, *(fmt(main[6, a, e, p].get("limit_rate"), 1, 10**6)
-                              for e, p in FIGURES[6])])
-        for family, e in (("SS", "ss-all"), ("TL2", "tl2-both")):
-            d = details[6, a, e, 7]
-            base = details[6, a, e.split("-")[0]+"-base", 7]
-            first = [name if family == "SS" else "", family]
-            application.append([*first, pct(d["pf_per_attempt"]) if family == "SS" else NA,
-                                pct(d["ro_per_attempt"]), pct(d["read_hit_rate"]),
-                                pct(d["write_hit_rate"]), per_attempt(d, "prefetched_words"),
-                                per_attempt(d, "unlogged_reads"), per_attempt(d, "self_validations")])
-            work.append([*first, *(per_attempt(r, c) for c in
-                                   ("rechecked_versions", "scans", "read_registrations")
-                                   for r in (base, d))])
+
+        def speedups(f):
+            return [fmt(pairs[f, a, e, p, "specialization"]["speedup"], 3)
+                    for e, p in FIGURES[f] if not e.endswith("-base")]
+
+        def limits(f):
+            return [fmt(main[f, a, e, p].get("limit_rate"), 1, 10**6) for e, p in FIGURES[f]]
+
+        speed.append([name, *speedups(6)])
+        limit.append([name, *limits(6)])
+        one.append([name, *speedups(7), *limits(7)])
+        for f, p in ((6, 7), (7, 1)):
+            for family, e in (("SS", "ss-all"), ("TL2", "tl2-both")):
+                d = details[f, a, e, p]
+                base = details[f, a, e.split("-")[0]+"-base", p]
+                first = [name if family == "SS" and f == 6 else "", f"{family} ({p})"]
+                application.append([*first, pct(d["pf_per_attempt"]) if family == "SS" else NA,
+                                    pct(d["ro_per_attempt"]), pct(d["read_hit_rate"]),
+                                    pct(d["write_hit_rate"]), per_attempt(d, "prefetched_words"),
+                                    per_attempt(d, "unlogged_reads"), per_attempt(d, "self_validations")])
+                work.append([*first, *(per_attempt(r, c) for c in
+                                       ("rechecked_versions", "scans", "read_registrations")
+                                       for r in (base, d))])
     return {
-        "speed": tabular(["アプリ", "PF", "RO", "RW", "両", "全", "RO", "RW", "両", "両", "全", "両"],
-                         speed, bands=((5, "SS-STM (7)"), (3, "TL2 (7)"), (2, "SS (1)"),
-                                       (1, "TL2 (1)"))),
-        "limit": tabular(["アプリ", "Base", "PF", "RO", "RW", "両", "全", "Base", "RO", "RW", "両"],
+        "speed": tabular(["アプリ", "PF", "RO", "RW", "RO+RW", "All", "RO", "RW", "RO+RW"],
+                         speed, bands=((5, "SS-STM"), (3, "TL2"))),
+        "limit": tabular(["アプリ", "Base", "PF", "RO", "RW", "RO+RW", "All",
+                          "Base", "RO", "RW", "RO+RW"],
                          limit, bands=((6, "SS-STM"), (4, "TL2"))),
+        "one": tabular(["アプリ", "RO+RW", "All", "RO+RW", "Base", "RO+RW", "All",
+                        "Base", "RO+RW"], one,
+                       bands=((2, "SS 速度比"), (1, "TL2 速度比"), (3, "SS 到達率"),
+                              (2, "TL2 到達率"))),
         "hits": tabular(["アプリ", "方式", "PF", "RO", "単読", "単書", "先読み語", "登録省略",
-                         "自己照合"], application, left=2, groups=2),
+                         "自己照合"], application, left=2, groups=4),
         "work": tabular(["アプリ", "方式", "Base", "+", "Base", "+", "Base", "+"],
-                        work, left=2, groups=2,
+                        work, left=2, groups=4,
                         bands=((2, "既読版再検証"), (2, "ログ探索"), (2, "読取り登録"))),
     }
 
