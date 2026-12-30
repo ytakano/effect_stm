@@ -47,6 +47,8 @@ class Reporting(unittest.TestCase):
         paired = next(x for x in out["comparisons.csv"] if x["contrast"] == "mutex_over_ss"
                       and x["app"] == "bayes" and x["workers"] == 7)
         self.assertEqual((paired["pairs"], paired["speedup"]), (34, 2))
+        self.assertEqual((paired["ratio_pairs"], paired["faster"], paired["ratio_median"]),
+                         (34, 34, 2))
         scale = next(x for x in out["comparisons.csv"] if x["contrast"] == "scaling"
                      and x["app"] == "bayes" and x["workers"] == 7 and x["engine"] == "ss")
         self.assertEqual((scale["pairs"], scale["efficiency"]), (35, 1/7))

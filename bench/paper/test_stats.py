@@ -1,6 +1,6 @@
 import unittest
 from collections import Counter
-from .stats import counters, histogram, index, interval, paired, pooled
+from .stats import counters, histogram, index, interval, paired, pooled, repetition_ratios
 
 
 def row(*ns):
@@ -41,6 +41,14 @@ class Tests(unittest.TestCase):
         self.assertEqual(paired(a, b, "tx")["pairs"], 2)
         self.assertIsNone(paired({}, b, "task")["speedup"])
         self.assertNotIn("median", pooled([row()], "tx"))
+
+    def test_repetition_spread_excludes_unpaired_and_zero_denominators(self):
+        a = {1: 4, 2: 10, 3: 10, 4: 3, 5: 2, 6: None}
+        b = {1: 2, 2: 10, 3: 20, 4: 0, 6: 100, 7: 2}
+        self.assertEqual(repetition_ratios(a, b), dict(ratio_pairs=3, faster=1, equal=1,
+                                                       slower=1, ratio_q1=.75, ratio_median=1,
+                                                       ratio_q3=1.5))
+        self.assertIsNone(repetition_ratios({}, b)["ratio_q3"])
 
     def test_reject_corruption(self):
         h = row(20, 50)["hist"]

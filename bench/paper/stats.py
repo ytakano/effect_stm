@@ -141,6 +141,18 @@ def paired(reference, target, mode):
     return dict(pairs=len(reps), reference_ns=a, target_ns=b, speedup=ratio(a, b))
 
 
+def repetition_ratios(reference, target):
+    """Describe matched round medians, distinct from a ratio of pooled medians."""
+    reps = sorted(reference.keys() & target.keys())
+    ratios = [reference[r]/target[r] for r in reps if target[r] and reference[r] is not None]
+    spread = distribution(Counter(ratios), sum(ratios),
+                          min(ratios, default=None), max(ratios, default=None))
+    return dict(ratio_pairs=len(ratios), faster=sum(x > 1 for x in ratios),
+                equal=sum(x == 1 for x in ratios), slower=sum(x < 1 for x in ratios),
+                ratio_q1=spread.get("q1"), ratio_median=spread.get("median"),
+                ratio_q3=spread.get("q3"))
+
+
 def diagnostics(row):
     totals = Counter()
     for worker in row["diagnostics"]:

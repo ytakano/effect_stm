@@ -12,7 +12,7 @@ from .archive import inspect, packed, read, sha
 from .audit import executable
 from .inputs import digest
 from .schedule import APPS, FIGURES, mode
-from .stats import counters, diagnostics, paired, pooled, ratio, require
+from .stats import counters, diagnostics, paired, pooled, ratio, repetition_ratios, require
 
 
 def encode(rows):
@@ -35,7 +35,9 @@ def key(f, a, e, p):
 
 
 def contrasts(f, e, p):
-    if f == 2:
+    if f == 1 and e != "ss":
+        yield "ss_over_engine", "ss", p
+    elif f == 2:
         yield "scaling", e, 1
         if e == "ss":
             yield "mutex_over_ss", "mutex", p
@@ -52,6 +54,7 @@ def contrasts(f, e, p):
 def summarize(records, invalid, phase):
     eligible = defaultdict(dict)
     valid = defaultdict(dict)
+    medians = defaultdict(dict)
     interruptions = defaultdict(list)
     each, workload, aggregate, comparisons, detail = [], [], [], [], []
     layouts, input_hashes = {}, {}
@@ -83,6 +86,7 @@ def summarize(records, invalid, phase):
         interruptions[k].extend(errors)
         if ok:
             valid[k][rep] = row
+            medians[k][rep] = times.get("median")
         if phase == "diagnostic":
             require(ok, "incomplete diagnostic")
             detail.append(dict(key(*k), actual_mode="task", requests=tally["requests"],
@@ -121,6 +125,7 @@ def summarize(records, invalid, phase):
                 aggregate.append(row)
                 for label, ref, count in contrasts(f, e, p):
                     comparison = paired(valid[f, a, ref, count], valid[k], mode(f))
+                    comparison.update(repetition_ratios(medians[f, a, ref, count], medians[k]))
                     if label == "scaling":
                         comparison["efficiency"] = ratio(comparison["speedup"], p)
                     comparisons.append(dict(key(*k), contrast=label, reference=ref,
