@@ -1,8 +1,11 @@
 # 評価計画、短縮スイートと G05
 
-## STAMP の本実験
+## STAMP の評価
 
-**次の作業は HX90 での [STAMP 4アプリの本実験](stamp/README.md)。**
+[論文用の8アプリ最大規模評価](paper/README.md)は、固定入力の全処理を1反復とし、予熱を含む13,104周を実行する。
+[測定仕様](../plan/paper_eval.md)と[日本語原稿](../paper/ja/)を参照。
+
+[STAMP 4アプリの本実験](stamp/README.md)は別の予定表を使用する。
 `bench/stamp/run.sh plan` で回数と時間を確認できる。[実施条件](../plan/experiment_schedule.md)と
 [時計検査](../plan/benchmark_clock.md)を参照。以下は従来の実験の再現手順。
 

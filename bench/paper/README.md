@@ -1,0 +1,144 @@
+# 論文用の STAMP 評価
+
+[測定仕様](../../plan/paper_eval.md)の8アプリ・336条件を1系列として扱う。
+短い動作確認、全条件での最大規模の予備測定、特殊化の診断、本測定の順に実行する。
+[従来の4アプリ](../stamp/README.md)の予定表、バイナリ、測定値は使わない。
+[原稿と公表用データ](../../paper/ja/)から図表だけを作り直す際には実験機は不要。
+
+## 入力と環境
+
+各移植の入力生成、seed、共有データ、取引境界、固定容量、原版との差と検査範囲を以下に示す。
+
+| [Bayes](bayes.md) | [Genome](genome.md) | [Intruder](intruder.md) | [K-means](kmeans.md) |
+|---|---|---|---|
+| [Labyrinth](labyrinth.md) | [SSCA2](ssca2.md) | [Vacation](vacation.md) | [Yada](yada.md) |
+
+リポジトリのルートで実行する。Python 3.11以降、Linux/glibc、Cコンパイラ、binutils、strace、
+systemd のカーネルログへのアクセス、Rust・Cargo 1.99.1（LLVM 23.1.1）が必要。
+インターネットから取得するのは初回の原版アーカイブと未取得のビルド依存だけ。
+[原版](https://github.com/kozyraki/stamp/tree/9222e2707e598448d90112991a3a90544469d4b4)
+のアーカイブと展開後の8ファイルを [inputs.py](inputs.py) の SHA-256 と照合する。
+生成入力を含むアプリごとのハッシュはさらに各周で照合する。
+
+```sh
+python3 -B -m bench.paper.inputs
+sh bench/paper/build.sh
+sh bench/paper/build.sh diagnostic
+python3 -B -m unittest discover -s bench
+```
+
+ビルド前に対象ソースをコミットする。各ビルドの実行ファイル、リンクマップ、リビジョン、Cargo の機能・
+実行時依存の一覧は `target/paper/` の個別ディレクトリに保存する。
+通常版と診断版はそれぞれ `current-normal` と `current-diagnostic` から参照する。
+収集中に再ビルドしない。実行ファイルを変更したら新しい系列を用意する。
+
+[HX90 の専用起動・設定手順](../hx90.md)に従い、SMTを無効にし、CPU 0だけを使う制御シェル、
+偶数番号の8個の物理コア、3.2 GHzの周波数上下限、HPET、十分な常駐可能量を確認する。
+`mlockall(MCL_CURRENT)` が失敗すれば計測に入らない。設定値とは別に、予備測定ではワーカーごとに
+プロセス実行前後の CPPC の delivered と reference の差分比を公称周波数に換算する。
+この値は準備・検証を含む期間の推定値で、TSC の時間換算には使わない。
+実験中は他の作業と定期監視を止める。各セッションの前後でカーネルログと環境を記録する。
+終了後の復帰手順は [HX90 手順の第6節](../hx90.md#6-ubuntu-の標準設定に戻す)を参照。
+
+## 検査、短縮実行、再開
+
+```sh
+python3 -B bench/hx90.py check --expect-clocksource hpet
+mkdir -p results
+run=$(mktemp -d results/paper-XXXXXXXX)
+python3 -B -m bench.paper.audit "$run"
+python3 -B -m bench.paper.audit "$run" --diagnostic
+python3 -B -m bench.paper.runner smoke "$run" --limit 10
+python3 -B -m bench.paper.runner smoke "$run"
+python3 -B -m bench.paper.report smoke "$run" "$run/smoke-report"
+python3 -B -m bench.paper.report smoke "$run" "$run/smoke-report" --check
+```
+
+以降も同じ `run` を使う。
+[audit.py](audit.py) は実行時依存、リンクマップ、シンボルと逆アセンブルの整合、
+各アプリの構成、取引入口への直接呼出し、TSC の前後のフェンスを調べる。
+同じ実行条件をまとめた通常288、診断120の短縮実行で、常駐開始から解除までを
+[glibc のフック](../evaluation/recording.c)と strace で検査する。HPET 読取りを
+ptrace で止めないよう対象システムコールだけを追跡する。
+常駐上限を0にした失敗試験も行う。ヒストグラム、計数、時計検査領域は各ワーカーの所有物で、
+完了通知の後に回収する。監査実行の時間は使用しない。実行時検査は短縮入力で通った経路を対象とし、
+アプリ本体のロックや委譲待ちと、記録用の同期を区別する。
+
+`--limit` は新たに判定する予定数を指定する。再開は同一コマンドからこの指定を外す。
+コントローラは予定表、入力、CPU、バイナリ、実行スクリプトを再確認し、保存済みの測定の
+時計検査を再生してから再校正する。異常終了で最後のセッションの終了記録が欠けても、
+反復直後の検査に合格し確定したファイルは保持する。順序に穴がある場合、改変、異なる条件、
+未解決の失敗を検出した場合は停止する。記録を上書きして続きを作らない。
+
+## 最大規模の測定
+
+以下は新しい専用ディレクトリを出力先にする例。公開済みの論文用データは上書きしない。
+
+```sh
+out="$run/publication"
+python3 -B -m bench.paper.runner pilot "$run"
+python3 -B -m bench.paper.runner freeze "$run"
+python3 -B -m bench.paper.report pilot "$run" "$out/pilot"
+python3 -B -m bench.paper.report pilot "$run" "$out/pilot" --check
+python3 -B -m bench.paper.runner diagnostic "$run"
+python3 -B -m bench.paper.report diagnostic "$run" "$out/diagnostic"
+python3 -B -m bench.paper.report diagnostic "$run" "$out/diagnostic" --check
+python3 -B -m bench.paper.runner study "$run" --progress 50
+python3 -B -m bench.paper.report study "$run" "$out/study"
+python3 -B -m bench.paper.report study "$run" "$out/study" --check
+```
+
+[schedule.py](schedule.py) の順序生成は Python の MT19937 を使用する。予備は101、本測定は42。
+予熱3周に続け、図ごとに18組の順列・逆順列で36周を実行する。図の間で測定を共用しない。
+`freeze` は予備336件の完了を検査し、図1・2の各アプリの条件別中央値の中央値、
+初期配置、入力、予定表のハッシュとアプリ・モード共通の時間制限を確定する。
+予熱込みの見積りは各周の壁時間と反復記録・一時ヒストグラムのバイト数の合計を39倍した値。
+校正、取り直しや集計の追加時間を含まない。診断120件は完了時間モードの別ビルドで実行し、
+各構成の計数だけを用いる。診断実行の経過時間は性能比較には使わない。
+
+再投入前の待ちは第1回が1,024～2,047回、第2回が2,048～4,095回、以後4,096～8,191回の
+`spin_loop`。各区間の下限を b とし、発行元番号を上位16ビット、当該失敗を含む
+累積呼出し数を下位48ビットにした値を種に、SplitMix64 の初出力を b で割った余りを加える。
+方式によらず最大1,024呼出し、各1,024試行。上限到達と時間切れは未完了とし、
+分布に含めない。予熱未完了は停止する。検査に合格した外れ値は残す。
+時計の許容差超過等は元記録を残し、環境の確認と再校正を経て同じ予定を最大3回取り直す。
+200 msを超える照合間隔、計測領域不足、未完了に重なった時計異常、固定した設定の変化などでは
+自動で続行せず、保存した記録を使って調査する。
+
+## 保存形式と利用範囲
+
+- `environment.json` はビルド、実験条件、監査結果とセッション前後の要約。
+  `clocks.csv` はCPU別の校正周波数と時計読取り費用、`frequency.csv` は予備の CPPC と温度。
+  `decision.json` は本測定前の決定。時刻は UTC、時間は特記がない限り ns、比率は百分率に変換する前の値。
+- `observations.csv.gz` の `id` は予定ID、`index` は予定順、`ordinal` は無効になった測定も含む
+  実行順（両方とも0起点）。`excluded` にそれ以前の無効理由を残す。`clock_points` は
+  全CPUの採用点数、`wide_reads` は幅超過数、`max_gap_ns` は同一CPUの採用点間隔の最大値。
+  `quality.csv.gz` は完了した周の結果検査と処理量。いずれも予熱は `warm-` で始まる。
+- `summary.csv` は条件ごとの完了数と統合分布。`partial_` は未完了の計数だけを集めた列。
+  `n` は取引では全完了要求、完了時間では反復数。ひげは `lower` と `upper`。
+  `p999` は99.9パーセンタイル。空欄は該当なし、分母ゼロ、または欠測。
+  `limit_rate` は一度以上上限に達した要求数 `hit_limit` を `requests` で割る。
+  `limits` は延べ回数、`limit_begin/read/write/validation/clock` は上限で終了した呼出しの
+  最後の競合理由。全試行中の理由別内訳は取らない。`max_calls` は1要求の最大呼出し数。
+- 委譲の `active`、`eligible`、`leaders`、`members` はそれぞれ参加中、委譲可能、担当、加入の
+  呼出し数で、率の分母は `calls`。`alternate_rate` は追加キーでの加入数を追加キーでの
+  加入CAS数で割る。`group_size` は担当者を含む組サイズの平均。
+  返信待ちの平均 `mean_wait_ns` は取引モードの `wait_ns / waits`。
+- `comparisons.csv` は双方が完了した反復の共通集合での比較。速度比は `reference_ns / target_ns`。
+  取引時間ではそれぞれの要求を統合して中央値を計算する。反復間の変動は各対の中央値の比を使い、
+  `ratio_q1/median/q3` と、対象の方が短い・等しい・長い対の件数を別に記録する。
+  `diagnostics.csv` は別実行の試行数、PF・RO・RW の計数、版の再検証、ログ探索と登録。
+- 専用機に残すセッション情報、校正、時計検査の各読取り、反復別判定と計数は
+  `$run/<stage>/` 以下にある。要求1件ごとの時間列は保存しない。記録を検査して公表用ファイルが
+  固まった後だけ次を実行する。再集計とのバイト一致を確認し、恒久記録と公表ファイルの
+  SHA-256 を保存した上で参照済みの一時度数だけを削除する。以降は集計の再実行を禁止し、
+  `--verify` で整合性を検査できる。図表の作り直しは集計値だけを使う。
+
+```sh
+python3 -B -m bench.paper.finalize smoke "$run" "$run/smoke-report"
+for stage in pilot diagnostic study
+do
+    python3 -B -m bench.paper.finalize "$stage" "$run" "$out/$stage" || exit 1
+    python3 -B -m bench.paper.finalize "$stage" "$run" "$out/$stage" --verify || exit 1
+done
+```
