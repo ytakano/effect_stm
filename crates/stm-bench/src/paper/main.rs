@@ -67,11 +67,20 @@ enum Engine<'a, S: Store<Failure = SharedError>> {
 }
 impl<S: Store<Failure = SharedError> + Copy> Engine<'_, S> {
     #[inline]
-    fn issue<C: BoundCall<S>>(&mut self, db: S, call: C, m: &mut Meter) -> Step<C::Output> {
+    fn issue<C: BoundCall<S>>(
+        &mut self,
+        db: S,
+        call: C,
+        m: &mut Meter,
+        start: u64,
+    ) -> Step<C::Output> {
         macro_rules! delegate {
             ($w:ident) => {{
                 let before = $w.delegation_enabled();
                 let (report, role) = $w.run_report(call).map_err(|e| Fault::Tx(e.into()))?;
+                if report.result.is_ok() {
+                    m.finish(start);
+                }
                 m.delegation(
                     before,
                     $w.delegation_enabled(),
@@ -87,14 +96,19 @@ impl<S: Store<Failure = SharedError> + Copy> Engine<'_, S> {
             Self::Multi(w) => delegate!(w),
             Self::Direct(cx) => {
                 let p = call.prepare(&db).map_err(|e| Fault::Tx(e.into()))?;
-                db.run(
-                    cx,
-                    p.request,
-                    stm::Policy::max_attempts(LIMIT)
-                        .unwrap()
-                        .with_instruction_budget(u32::MAX),
-                )
-                .map(C::decode)
+                let report = db
+                    .run(
+                        cx,
+                        p.request,
+                        stm::Policy::max_attempts(LIMIT)
+                            .unwrap()
+                            .with_instruction_budget(u32::MAX),
+                    )
+                    .map(C::decode);
+                if report.result.is_ok() {
+                    m.finish(start);
+                }
+                report
             }
         };
         m.call(r.attempts, r.conflicts);
@@ -117,9 +131,28 @@ macro_rules! transact {
         } else {
             let ($db, engine) = issuer.stm.as_mut().ok_or(Fault::Invalid)?;
             let $db = *$db;
-            meter.request(|m| engine.issue($db, $bind.map_err(Fault::Bind)?, m))
+            meter.request(|m, start| engine.issue($db, $bind.map_err(Fault::Bind)?, m, start))
         }
     }};
+}
+
+fn grouping<M: stm::spi::VersionGroups>(n: usize, enabled: bool) -> Value {
+    let mut heads = vec![0u32; n];
+    assert!(stm::spi::version_heads::<M>(&mut heads));
+    let mut sizes = vec![0u32; n];
+    for head in heads {
+        sizes[head as usize] += 1;
+    }
+    let mut groups = 0usize;
+    let mut covered = 0usize;
+    for count in sizes.into_iter().filter(|&x| x > 1) {
+        groups += 1;
+        covered += count as usize;
+    }
+    let active = if enabled { n - covered + groups } else { n };
+    json!({"requested":enabled,"inferred_groups":groups,"inferred_cells":covered,
+        "groups":if enabled{groups}else{0},"covered":if enabled{covered}else{0},
+        "active_bytes":8*active,"reserved_bytes":8*n})
 }
 
 macro_rules! paper_app {
@@ -130,20 +163,44 @@ macro_rules! paper_app {
         }
         pub(super) fn run(case:&Case)->Result<Value> {
             use stm_backends::*;
+            #[cfg(not(feature="diagnostic"))]
+            type Ss=SsStm;
+            #[cfg(feature="diagnostic")]
+            type Ss=SsStmWithCounters;
+            #[cfg(not(feature="diagnostic"))]
+            type Tl=Tl2;
+            #[cfg(feature="diagnostic")]
+            type Tl=Tl2WithCounters;
+            type Map=tx::__VersionGroups;
+            type Base<B>=Specialized<B,false,false,false>;
+            type All<B>=Specialized<B,true,true,true>;
+            type Both<B>=Specialized<B,false,true,true>;
+            use stm::spi::VersionGroups;
+            let grouped=!Map::FIXED.is_empty() || !Map::FAMILIES.is_empty();
             match case.engine.as_str() {
-                "mutex"|"gl"=>run_with::<GlobalLock>(case),
-                "tl2"=>run_with::<Tl2>(case),
-                "ss"|"single"|"multi"=>run_with::<SsStm>(case),
-                "norec"=>run_with::<Norec>(case),
-                "dctl"=>run_with::<Dctl>(case),
-                "dcotl"=>run_with::<Dcotl>(case),
-                "2plsf"=>run_with::<TwoPlsf>(case),
-                "mv"=>run_with::<Multiverse>(case),
+                "mutex"|"gl"=>run_with::<Base<GlobalLock>>(case),
+                "norec"=>run_with::<Base<Norec>>(case),
+                "dctl"=>run_with::<Base<Dctl>>(case),
+                "dcotl"=>run_with::<Base<Dcotl>>(case),
+                "2plsf"=>run_with::<Base<TwoPlsf>>(case),
+                "mv"=>run_with::<Base<Multiverse>>(case),
+                "ss"|"single"|"multi" if grouped=>run_with::<All<GroupedSsStm<Map>>>(case),
+                "tl2" if grouped=>run_with::<Both<GroupedTl2<Map>>>(case),
+                "ss"|"single"|"multi"|"ss-all"=>run_with::<All<Ss>>(case),
+                "ss-base"=>run_with::<Base<Ss>>(case),
+                "ss-pf"=>run_with::<Specialized<Ss,true,false,false>>(case),
+                "ss-ro"=>run_with::<Specialized<Ss,false,true,false>>(case),
+                "ss-rw"=>run_with::<Specialized<Ss,false,false,true>>(case),
+                "ss-both"=>run_with::<Both<Ss>>(case),
+                "tl2"|"tl2-both"=>run_with::<Both<Tl>>(case),
+                "tl2-base"=>run_with::<Base<Tl>>(case),
+                "tl2-ro"=>run_with::<Specialized<Tl,false,true,false>>(case),
+                "tl2-rw"=>run_with::<Specialized<Tl,false,false,true>>(case),
                 _=>bail!("unknown engine")
             }
         }
         #[inline(never)]
-        fn run_with<B:Backend>(case:&Case)->Result<Value>{
+        fn run_with<B:Backend>(case:&Case)->Result<Value> {
             let app=App::new(case)?;
             let hash=app.input_sha256();
             let mutex=case.engine=="mutex";
@@ -173,7 +230,20 @@ macro_rules! paper_app {
                         Some((db,engine))
                     }else{None};
                     Ok((Client::<B>{lock:lock.as_ref(),stm},app.local(id)))
-                },|id,l,c,m|app.work(id,l,c,m))?
+                },|id,l,c,m|app.work(id,l,c,m),|client|{
+                    if cfg!(feature="diagnostic") && let Some((_,Engine::Direct(context)))=&mut client.stm
+                        && let Some(d)=context.specialization_details(){
+                        let scans=context.take_counters().and_then(|c|c.scanned_entries);
+                        return json!({"attempts":d.attempts,"prefetches":d.prefetches,
+                            "prefetched_words":d.prefetched_words,"read_only":d.read_only,
+                            "single_read_hints":d.single_read_hints,"single_write_hints":d.single_write_hints,
+                            "unlogged_reads":d.unlogged_reads,"single_reads":d.single_reads,
+                            "single_writes":d.single_writes,"self_validations":d.self_validations,
+                            "rechecked_versions":d.rechecked_versions,"read_registrations":d.read_registrations,
+                            "scans":scans});
+                    }
+                    Value::Null
+                })?
             };
             if row["status"]=="complete" {
                 row["details"]=if let Some(db)=db{
@@ -182,10 +252,17 @@ macro_rules! paper_app {
                 }else{app.verify(&lock.unwrap().into_inner().unwrap(),&locals)?};
             }
             row["input_sha256"]=json!(hash);
+            row["diagnostic_build"]=json!(cfg!(feature="diagnostic"));
+            let grouped=matches!(case.engine.as_str(),"ss"|"single"|"multi"|"tl2");
+            if grouped || case.engine.starts_with("ss-") || case.engine.starts_with("tl2-") {
+                row["versions"]=grouping::<tx::__VersionGroups>(tx::FIXED_CELLS,grouped);
+            }
             row["layout"]=json!({"cells":tx::FIXED_CELLS,"reads":tx::READ_BOUND,"writes":tx::WRITE_BOUND,
             "store_bytes":if mutex{size_of::<Mutex<tx::Initial>>()}else{size_of::<tx::Stm<B>>()},
             "context_bytes":if mutex{0}else{size_of::<tx::Context<B>>()},
-            "backend":std::any::type_name::<B>()});
+            "pf":B::PREFETCH_READS,"ro":B::READ_ONLY_HINT,"rw":B::SINGLE_WORD_HINT,
+            "id":if mutex{"mutex"}else{B::ID},
+            "backend":if mutex{"std::sync::Mutex"}else{std::any::type_name::<B>()}});
             Ok(row)
         }
     };
@@ -235,8 +312,8 @@ fn main() -> Result<()> {
         12usize << 30
     } else {
         match case.app.as_str() {
-            "vacation" => 3usize << 30,
-            "intruder" | "ssca2" => 768 << 20,
+            "vacation" | "yada" => 3usize << 30,
+            "intruder" | "genome" | "ssca2" => 768 << 20,
             _ => 256 << 20,
         }
     };

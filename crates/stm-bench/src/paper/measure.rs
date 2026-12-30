@@ -185,14 +185,12 @@ impl Meter {
         self.counts.attempts += u64::from(attempts);
         self.counts.conflicts += u64::from(conflicts);
     }
-    pub fn request<T>(&mut self, mut issue: impl FnMut(&mut Self) -> Step<T>) -> Step<T> {
+    pub fn request<T>(&mut self, mut issue: impl FnMut(&mut Self, u64) -> Step<T>) -> Step<T> {
         let start = self.begin()?;
         for call in 1..=LIMIT {
-            match issue(self) {
-                Ok(output) => {
-                    self.finish(start);
-                    return Ok(output);
-                }
+            // The issuer stops the clock on success before counting roles or attempts.
+            match issue(self, start) {
+                Ok(output) => return Ok(output),
                 Err(Fault::Tx(SharedError::Stm(stm::Error::RetryLimit { .. }))) => {
                     self.counts.limits += 1;
                     self.counts.hit_limit += u64::from(call == 1);
@@ -292,6 +290,7 @@ pub(super) fn measure<C, L: Send>(
     case: &Case,
     init: impl Fn(usize) -> Step<(C, L)> + Sync,
     work: impl Fn(usize, &mut L, &mut C, &mut Meter) -> Step<()> + Sync,
+    diagnostic: impl Fn(&mut C) -> Value + Sync,
 ) -> Result<(Value, Vec<L>)> {
     let gate = Arc::new(Gate {
         workers: case.workers,
@@ -307,6 +306,7 @@ pub(super) fn measure<C, L: Send>(
     let mut hist = Histogram::new();
     let mut traces = Vec::new();
     let mut workers = Vec::new();
+    let mut diagnostics = Vec::new();
     let mut locals = Vec::new();
     let mut status = "complete";
     let mut timed_out = false;
@@ -315,6 +315,7 @@ pub(super) fn measure<C, L: Send>(
     thread::scope(|scope| -> Result<()> {
         let guard = Guard(&gate);
         let mut handles = Vec::new();
+        let diagnostic = &diagnostic;
         let (work, init, gate) = (&work, &init, &gate);
         for id in 0..case.workers {
             handles.push(
@@ -363,7 +364,14 @@ pub(super) fn measure<C, L: Send>(
                         gate.done.fetch_add(1, SeqCst);
                         ensure!(gate.wait(|| gate.release.load(SeqCst)), "release cancelled");
                         std::mem::forget(guard);
-                        Ok((r, local, m.counts, m.hist, m.clock.map(Monitor::into_trace)))
+                        Ok((
+                            r,
+                            local,
+                            m.counts,
+                            m.hist,
+                            m.clock.map(Monitor::into_trace),
+                            diagnostic(&mut client),
+                        ))
                     })?,
             );
         }
@@ -420,7 +428,10 @@ pub(super) fn measure<C, L: Send>(
                 .map_err(|_| anyhow::anyhow!("worker panicked"))?
             {
                 Err(e) => errors.push(e.to_string()),
-                Ok((r, local, counts, h, t)) => {
+                Ok((r, local, counts, h, t, d)) => {
+                    if !d.is_null() {
+                        diagnostics.push(d);
+                    }
                     match r {
                         Err(Fault::Starved) => status = "exhausted",
                         Err(Fault::Stopped) | Ok(()) => (),
@@ -458,7 +469,7 @@ pub(super) fn measure<C, L: Send>(
     }
     Ok((
         json!({"status":status,"workers":workers,"elapsed_ns":elapsed,"hist":hist.export(),
-        "traces":traces,"clock_error":clock_error,"resident_vm_bytes":locked}),
+        "diagnostics":diagnostics,"traces":traces,"clock_error":clock_error,"resident_vm_bytes":locked}),
         locals,
     ))
 }
@@ -494,12 +505,13 @@ mod tests {
             last: stm::ConflictReason::Begin,
         }));
         let mut left = 3;
-        let r = m.request(|m| {
+        let r = m.request(|m, start| {
             if left > 0 {
                 left -= 1;
                 m.call(LIMIT, LIMIT);
                 Err(limit)
             } else {
+                m.finish(start);
                 m.call(1, 0);
                 Ok(4)
             }
@@ -511,10 +523,10 @@ mod tests {
         );
         assert_eq!((m.counts.calls, m.counts.attempts, m.hist.n), (4, 3073, 1));
         assert_eq!(
-            m.request::<()>(|_| Err(Fault::Invalid)),
+            m.request::<()>(|_, _| Err(Fault::Invalid)),
             Err(Fault::Invalid)
         );
-        assert_eq!(m.request::<()>(|_| Err(limit)), Err(Fault::Starved));
+        assert_eq!(m.request::<()>(|_, _| Err(limit)), Err(Fault::Starved));
         assert_eq!(
             (m.counts.hit_limit, m.counts.exhausted, m.hist.n),
             (2, 1, 1)
