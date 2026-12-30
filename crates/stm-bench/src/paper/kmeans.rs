@@ -294,7 +294,7 @@ impl App {
             let delta = transact!(client, meter, |db| tx::changes::bind(db), |s| { s.delta })?;
             local.changes.push(delta);
             for (cluster, center) in local.centers.iter_mut().enumerate() {
-                for (chunk, part) in center.chunks_exact_mut(8).enumerate() {
+                for (chunk, part) in center.as_chunks_mut::<8>().0.iter_mut().enumerate() {
                     let row = transact!(
                         client,
                         meter,
