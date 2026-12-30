@@ -1,5 +1,5 @@
 //! Run one capacity per process to keep Linux's resident high-water mark separate.
-//! Time view initialization, then the complete read-only four-node traversal.
+//! Measure initialization on a separate buffer in a separate process.
 #![forbid(unsafe_code)]
 
 use std::{hint::black_box, mem::size_of, time::Instant};
@@ -71,13 +71,27 @@ fn peak_kib() -> Option<usize> {
     high.split_whitespace().nth(1)?.parse().ok()
 }
 
+#[inline(never)]
+fn measure_reset<const WORDS: usize>(capacity: u32) {
+    let mut words = [0; WORDS];
+    for _ in 0..1024 {
+        reset(&mut words, capacity);
+    }
+    let times = std::array::from_fn(|_| time(|| reset(&mut words, capacity)));
+    println!("capacity={capacity} reset_ns={:.2}", median(times));
+}
+
 macro_rules! measure {
     ($run:ident, $name:ident, $n:expr) => {
         #[inline(never)]
-        fn $run() {
+        fn $run(reset_only: bool) {
             use $name::{LOCAL_WORDS, READ_BOUND, Stm, WRITE_BOUND, traverse};
             type Worker = $name::Context<SsStm>;
             type Base = Context<SsStm, READ_BOUND, WRITE_BOUND>;
+            if reset_only {
+                return measure_reset::<LOCAL_WORDS>($n);
+            }
+            let _ = peak_kib();
             let mut worker = Worker::new();
             let policy = Policy::max_attempts(1)
                 .unwrap()
@@ -89,27 +103,16 @@ macro_rules! measure {
                 assert_eq!(report.result, Ok(4));
                 assert_eq!(report.attempts, 1);
             };
-            let mut initialization = [0; ROUNDS];
-            let mut traversal = [0; ROUNDS];
             for _ in 0..1024 {
-                reset(worker.parts().1, $n);
                 request(&mut worker);
             }
             let warm_peak = peak_kib();
-            for round in 0..ROUNDS {
-                for phase in 0..2 {
-                    if (phase + round) % 2 == 0 {
-                        initialization[round] = time(|| reset(worker.parts().1, $n));
-                    } else {
-                        traversal[round] = time(|| request(&mut worker));
-                    }
-                }
-            }
+            let traversal = std::array::from_fn(|_| time(|| request(&mut worker)));
             let final_peak = peak_kib();
             println!(
-                "capacity={} words={} base_bytes={} worker_bytes={} reset_ns={:.2} traversal_ns={:.2} warm_peak_kib={:?} peak_kib={:?}",
+                "capacity={} words={} base_bytes={} worker_bytes={} traversal_ns={:.2} warm_peak_kib={:?} peak_kib={:?}",
                 $n, LOCAL_WORDS, size_of::<Base>(), size_of::<Worker>(),
-                median(initialization), median(traversal), warm_peak, final_peak
+                median(traversal), warm_peak, final_peak
             );
         }
     };
@@ -120,10 +123,16 @@ measure!(run_medium, medium, 4096);
 measure!(run_large, large, 32768);
 
 fn main() {
-    match std::env::args().nth(1).as_deref() {
-        Some("32") => run_small(),
-        Some("4096") => run_medium(),
-        Some("32768") => run_large(),
+    let mut args = std::env::args().skip(1);
+    let reset_only = match args.next().as_deref() {
+        Some("reset") => true,
+        Some("traverse") => false,
+        _ => panic!("expected reset or traverse"),
+    };
+    match args.next().as_deref() {
+        Some("32") => run_small(reset_only),
+        Some("4096") => run_medium(reset_only),
+        Some("32768") => run_large(reset_only),
         _ => panic!("expected one capacity (32, 4096 or 32768)"),
     }
 }
