@@ -1,0 +1,257 @@
+"""Collect one checked observation at a time on the dedicated HX90 boot."""
+import argparse
+from collections import defaultdict
+from datetime import datetime, timezone
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import re
+from statistics import median
+import subprocess
+import time
+
+from bench import hx90, hx90_snapshot
+from . import inputs
+from .archive import inspect, packed, read, remember, save, sha, specification
+from .audit import command, executable, identity
+from .schedule import APPS, schedule
+from .stats import pooled, require
+from .verify import validate
+
+SECOND = 10**9
+
+
+def utc():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def kernel_log():
+    return command("journalctl", "--boot", "--dmesg", "--quiet", "--no-pager",
+                   "--output=short-monotonic", "--grep=clocksource|[Tt][Ss][Cc].*unstable",
+                   "--lines=256", "--reverse").decode()
+
+
+def watchdog():
+    log = kernel_log()
+    switch = re.search(r"Switched to clocksource (\S+)", log)
+    require(switch and switch[1] == "hpet" and not re.search("unstable|watchdog:.*skew", log, re.I),
+            "missing HPET switch or kernel instability report")
+    return log
+
+
+def check():
+    info = hx90.check(clocksource="hpet")
+    require(info["ok"], str(info["errors"]))
+    return info
+
+
+def feedback(workers):
+    result = {}
+    for cpu in hx90.CPUS[1:workers+1]:
+        path = Path(f"/sys/devices/system/cpu/cpu{cpu}/acpi_cppc")
+        ref, delivered = (int(x.split(":")[1]) for x in (path/"feedback_ctrs").read_text().split())
+        result[str(cpu)] = [ref, delivered] + [int((path/k).read_text()) for k in
+                                              ("reference_perf", "nominal_perf", "nominal_freq")]
+    return result
+
+
+def frequencies(before, after):
+    """Process-wide CPPC estimate, including worker preparation and teardown."""
+    mhz = {}
+    for cpu, (ref, delivered, *ratio) in before.items():
+        a, b, r, n, f = after[cpu]
+        require(ratio == [r, n, f] and min(r, n, f) > 0 and a > ref and b > delivered,
+                f"CPU {cpu} CPPC evidence")
+        mhz[cpu] = (b-delivered) / (a-ref) * r / n * f
+    return mhz
+
+
+def decide(records):
+    """Freeze common time limits and two panel orders using only valid pilot runs."""
+    limits, medians = {}, defaultdict(list)
+    for rec in records.values():
+        row, item = rec["row"], rec["item"]
+        require(item["phase"] == "pilot" and row["status"] == "complete", "pilot incomplete")
+        key = item["app"] + "-" + item["mode"]
+        limits[key] = max(limits.get(key, 300), (10*row["elapsed_ns"]+SECOND-1)//SECOND)
+        if item["figure"] in (1, 2):
+            medians[key].append(pooled([row], item["mode"])["median"])
+    require(len(limits) == 16 and max(limits.values()) <= 6500, "unsupported timeout")
+    orders = {}
+    for mode in ("tx", "task"):
+        expected = 9 if mode == "tx" else 8
+        require(all(len(medians[a+"-"+mode]) == expected for a in APPS), "pilot layout coverage")
+        values = {a: median(medians[a+"-"+mode]) for a in APPS}
+        order = sorted(APPS, key=values.get)
+        orders[mode] = dict(medians=values, rows=[order[:4], order[4:]])
+    return dict(timeouts=limits, panels=orders)
+
+
+def freeze(base):
+    pilot = base/"pilot"
+    m, records, invalid, hashes = inspect(pilot, executable(False))
+    require(m["build"] == identity(False), "pilot executable changed")
+    settings = decide(records)
+    forecast = dict(study_seconds=math.ceil(sum(r["wall_ns"] for r in records.values())*39/SECOND),
+                    study_bytes=39*sum(p.stat().st_size for p in (pilot/"rounds").glob("*.gz")),
+                    retakes=sum(map(len, invalid.values())))
+    settings.update(forecast=forecast, inputs=hashes, pilot=sha(packed(m)),
+                    build=m["build"]["binary"], schedule=sha(packed(schedule("study"))))
+    path = base/"freeze.gz"
+    if path.exists():
+        require(read(path) == settings, "pilot decision changed")
+    else:
+        save(path, settings)
+    print(json.dumps(settings, indent=2, sort_keys=True))
+
+
+def setup(base, stage):
+    diagnostic = stage == "diagnostic"
+    binary = executable(diagnostic)
+    build = identity(diagnostic)
+    audit = read(base/("diagnostic-audit.gz" if diagnostic else "normal-audit.gz"))
+    require(audit["build"] == build and audit["recording"]["lock_rejection"]
+            and audit["recording"]["windows"] == (120 if diagnostic else 288),
+            "different or missing recording audit")
+    inputs.verify()
+    machine = check()
+    m = dict(stage=stage, build=build, audit=sha(packed(audit)), cpu=machine,
+             plan=schedule(stage), inputs={}, timeouts={}, python=platform.python_version(),
+             source=inputs.REVISION, input_files=inputs.FILES)
+    if stage in ("study", "diagnostic"):
+        settings = read(base/"freeze.gz")
+        pilot = read(base/"pilot"/"manifest.gz")
+        require(settings["schedule"] == sha(packed(schedule("study")))
+                and settings["pilot"] == sha(packed(pilot))
+                and settings["build"] == pilot["build"]["binary"]
+                and (pilot["build"]["revision"] == build["revision"] if diagnostic
+                     else pilot["build"] == build)
+                and pilot["cpu"] == machine, "different pilot settings")
+        m.update(inputs=settings["inputs"], timeouts=settings["timeouts"], freeze=sha(packed(settings)))
+    elif stage == "smoke":
+        m["timeouts"] = {a+"-"+mode: 300 for a in APPS for mode in ("task", "tx")}
+    root = base/stage
+    if not (root/"manifest.gz").exists():
+        save(root/"manifest.gz", m)
+    previous, records, invalid, hashes = inspect(root, binary, complete=False)
+    require(previous == m, "changed campaign")
+    return binary, m, records, invalid, hashes
+
+
+def session(root, binary, series, cause):
+    before = hx90_snapshot.snapshot(clocksource="hpet")
+    require(before["ok"], str(before["errors"]))
+    log = watchdog()
+    probe = json.loads(command(binary, "calibrate"))
+    require(len(probe["calibration"]) == len(probe["pair_ns"]) == 8, "calibration")
+    data = dict(series=series, before=before, watchdog=log, cause=cause, **probe)
+    sid = sha(packed(data))
+    save(root/"sessions"/f"{sid}.gz", data)
+    return sid, data
+
+
+def finish(root, sid, data):
+    after = hx90_snapshot.snapshot(clocksource="hpet")
+    log = kernel_log()
+    save(root/"end"/f"{sid}.gz", dict(after=after, watchdog=log))
+    require(after["ok"] and data["watchdog"] == log, "environment changed during session")
+
+
+def execute(binary, spec, session_data):
+    payload = packed(dict(spec, calibration=session_data["calibration"]))
+    p = subprocess.run([binary], input=payload, capture_output=True, timeout=spec["timeout"]+180,
+                       env=dict(os.environ, MALLOC_ARENA_MAX="1", LC_ALL="C"))
+    if p.returncode or p.stderr:
+        raise RuntimeError(f"round {p.returncode}, {p.stderr[-2048:]!r}")
+    return json.loads(p.stdout)
+
+
+def run(base, stage, limit, progress):
+    root = base/stage
+    binary, m, records, invalid, hashes = setup(base, stage)
+    plan = m["plan"]
+    series = sha(packed(m))
+    ordinal = len(records) + sum(map(len, invalid.values()))
+    start = len(records)
+    stop = min(start+limit, len(plan)) if limit else len(plan)
+    print(f"{stage} {start}..{stop} of {len(plan)}, {series}", flush=True)
+    if start == stop:
+        return
+    require(not any((root/"failure").glob("*.gz")), "inspect the terminal failure first")
+    require(len(invalid[start]) < 4, "retake limit")
+    sid, data = session(root, binary, series, invalid[start][-1] if invalid[start] else "start")
+    try:
+        for index in range(start, stop):
+            item = plan[index]
+            spec = specification(item, m)
+            while True:
+                t0 = time.monotonic_ns()
+                attempt = len(invalid[index])+1
+                require(attempt <= 4, "retake limit")
+                require(check() == m["cpu"] and watchdog() == data["watchdog"], "preflight changed")
+                rec = dict(ordinal=ordinal, item=item, attempt=attempt, series=series, session=sid,
+                           utc=utc())
+                if stage == "pilot":
+                    rec["before_cppc"] = feedback(spec["workers"])
+                try:
+                    row = rec["row"] = execute(binary, spec, data)
+                    if stage == "pilot":
+                        rec["after_cppc"] = feedback(spec["workers"])
+                        rec["mhz"] = frequencies(rec["before_cppc"], rec["after_cppc"])
+                    validate(row, spec, stage == "diagnostic")
+                    remember(hashes, row)
+                    after, log = hx90.check(clocksource="hpet"), kernel_log()
+                    if after != m["cpu"] or log != data["watchdog"]:
+                        rec.update(postflight=after, kernel=log, original_error=row["clock_error"])
+                        row.update(status="environment", clock_error="postflight changed")
+                except Exception as e:
+                    save(root/"failure"/f"{ordinal:06}.gz", rec | dict(error=str(e)))
+                    raise
+                rec["wall_ns"] = time.monotonic_ns()-t0
+                save(root/"rounds"/f"{ordinal:06}.gz", rec)
+                ordinal += 1
+                status = row["status"]
+                if index == start or (index+1) % progress == 0 or status != "complete" or index+1 == stop:
+                    print(f'{utc()} {index+1}/{len(plan)} {item["id"]} #{attempt} {status} '
+                          f'{row["elapsed_ns"]/SECOND:.4f}s wall={rec["wall_ns"]/SECOND:.3f}s '
+                          f'{row["clock_error"] or ""}', flush=True)
+                if status != "environment":
+                    break
+                invalid[index].append(row["clock_error"])
+                require(attempt < 4, "retake limit reached")
+                # Only a diagnosed transient clock failure is retried. Check
+                # all settings, CPU mapping and reference before recalibrating.
+                require(re.match("^(uncheckable|inconsistent|reference):", row["clock_error"])
+                        and "Capacity" not in row["clock_error"], "investigate clock failure")
+                previous, sid = sid, None
+                finish(root, previous, data)
+                sid, data = session(root, binary, series, row["clock_error"])
+    finally:
+        if sid:
+            finish(root, sid, data)
+    require(identity(stage == "diagnostic") == m["build"], "binary changed")
+    inputs.verify()
+
+
+def main():
+    cli = argparse.ArgumentParser()
+    cli.add_argument("stage", choices=("smoke", "pilot", "study", "diagnostic", "freeze"))
+    cli.add_argument("root", type=Path)
+    cli.add_argument("--limit", type=int, help="stop after this many new decisions")
+    cli.add_argument("--progress", type=int, default=10)
+    opts = cli.parse_args()
+    require((opts.limit is None or opts.limit > 0) and opts.progress > 0, "invalid limit")
+    opts.root.mkdir(exist_ok=True, parents=True)
+    with open("target/paper/measurement.lock", "a") as locked:
+        fcntl.flock(locked, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if opts.stage == "freeze":
+            freeze(opts.root)
+        else:
+            run(opts.root, opts.stage, opts.limit, opts.progress)
+
+
+if __name__ == "__main__":
+    main()
