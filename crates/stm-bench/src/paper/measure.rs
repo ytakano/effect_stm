@@ -97,8 +97,7 @@ struct Histogram {
 }
 impl Histogram {
     fn new() -> Self {
-        let mut bins = vec![0; BINS];
-        std::hint::black_box(&mut bins[..]);
+        let bins = prefault(vec![0; BINS]);
         Self {
             bins,
             n: 0,
@@ -311,6 +310,7 @@ pub(super) fn measure<C, L: Send>(
     let mut status = "complete";
     let mut timed_out = false;
     let mut elapsed = 0;
+    let mut ticks = None;
     let mut locked = 0;
     thread::scope(|scope| -> Result<()> {
         let guard = Guard(&gate);
@@ -408,6 +408,7 @@ pub(super) fn measure<C, L: Send>(
                 let end = control.as_mut().map_or_else(raw_ns, Monitor::stamp);
                 elapsed = if let Some(c) = &mut control {
                     c.finish(1);
+                    ticks = Some([start, end]);
                     c.elapsed_ns(start, end)
                 } else {
                     end.saturating_sub(start)
@@ -461,14 +462,19 @@ pub(super) fn measure<C, L: Send>(
         None
     } else {
         check_traces(&case.calibration[..traces.len()], &traces)
+            .and_then(|()| {
+                traces[0].check_elapsed(ticks.context("missing control ticks")?, elapsed)
+            })
             .err()
             .map(|e| e.to_string())
     };
+    let work_status = status;
     if clock_error.is_some() {
         status = "environment";
     }
     Ok((
-        json!({"status":status,"workers":workers,"elapsed_ns":elapsed,"hist":hist.export(),
+        json!({"status":status,"work_status":work_status,"control_ticks":ticks,
+        "workers":workers,"elapsed_ns":elapsed,"hist":hist.export(),
         "diagnostics":diagnostics,"traces":traces,"clock_error":clock_error,"resident_vm_bytes":locked}),
         locals,
     ))

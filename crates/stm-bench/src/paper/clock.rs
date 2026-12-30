@@ -44,6 +44,8 @@ pub(super) fn calibrate() -> Result<()> {
 
 #[derive(Deserialize)]
 struct Evidence {
+    control_ticks: [u64; 2],
+    elapsed_ns: u64,
     calibration: Vec<Calibration>,
     traces: Vec<Trace>,
     requests: Vec<usize>,
@@ -69,6 +71,7 @@ pub(super) fn replay() -> Result<()> {
             t.check(c, n)?;
         }
         check_traces(&e.calibration[..e.traces.len()], &e.traces)?;
+        e.traces[0].check_elapsed(e.control_ticks, e.elapsed_ns)?;
     }
     Ok(())
 }

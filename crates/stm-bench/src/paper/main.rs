@@ -19,6 +19,21 @@ mod clock;
 mod measure;
 use measure::{Meter, measure};
 
+// A zero-filled allocation may still be backed by shared zero pages.
+// Dirty each 4 KiB page before starting the residency check, even for
+// unaligned slices and the last partial page.
+fn prefault<T: Copy>(mut buf: Vec<T>) -> Vec<T> {
+    assert!((1..=2048).contains(&size_of::<T>()));
+    for page in buf.chunks_mut(2048 / size_of::<T>()) {
+        page[0] = std::hint::black_box(page[0]);
+    }
+    if let Some(last) = buf.last_mut() {
+        *last = std::hint::black_box(*last);
+    }
+    std::hint::black_box(&mut buf[..]);
+    buf
+}
+
 fn hex(hash: impl IntoIterator<Item = u8>) -> String {
     use std::fmt::Write;
     let mut result = String::with_capacity(64);
@@ -245,7 +260,7 @@ macro_rules! paper_app {
                     Value::Null
                 })?
             };
-            if row["status"]=="complete" {
+            if row["work_status"]=="complete" {
                 row["details"]=if let Some(db)=db{
                     let values=db.into_values();
                     app.verify(&tx::Initial{$($field:values.$field),+},&locals)?

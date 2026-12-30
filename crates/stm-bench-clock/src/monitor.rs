@@ -81,6 +81,10 @@ impl Monitor {
         inspections.try_reserve_exact(points * MAX_READS)?;
         inspections.resize(points * MAX_READS, Inspection::default());
         // Keep the first writes outside the timing loop even with LTO.
+        for chunk in inspections.chunks_mut(2048 / size_of::<Inspection>()) {
+            chunk[0].request = std::hint::black_box(0);
+        }
+        *inspections.last_mut().unwrap() = std::hint::black_box(Inspection::default());
         std::hint::black_box(&mut inspections[..]);
         Ok(Self {
             reader,
@@ -228,6 +232,30 @@ impl Trace {
             .filter(|i| i.phase == phase)
             .map(|i| i.sample)
             .context("uncheckable: missing CPU endpoint")
+    }
+
+    /// Reconstruct a TSC duration from the controller's two actual readings.
+    /// The caller must also check the full trace against its calibration.
+    pub fn check_elapsed(&self, [start, end]: [u64; 2], ns: u64) -> Result<()> {
+        let first = self.endpoint(Phase::Start)?.after.ticks;
+        let last = self.endpoint(Phase::Finish)?.before.ticks;
+        ensure!(
+            self.hz != 0
+                && first <= start
+                && start < end
+                && end <= last
+                && scaled(end - start, SECOND, self.hz) == Some(ns),
+            "inconsistent: invalid control interval or elapsed time"
+        );
+        for point in &self.inspections {
+            if point.phase == Phase::Periodic {
+                ensure!(
+                    start <= point.sample.before.ticks && point.sample.after.ticks <= end,
+                    "inconsistent: periodic inspection outside control interval"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Validate the measured batch against this worker's RAW inspections.
