@@ -5,8 +5,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from .archive import inspect, packed, read, save, sha, specification
-from .runner import decide, frequencies
+from .archive import check_decision, inspect, packed, read, save, sha, specification
+from .runner import decide, frequencies, health
 from .schedule import schedule
 from .test_stats import row
 from .verify import COUNT_KEYS, validate
@@ -22,7 +22,7 @@ class Journal(unittest.TestCase):
         self.assertEqual(first["engine"], "dcotl")
         save(self.root/"manifest.gz", m)
         series = sha(packed(m))
-        session = dict(series=series, calibration=[])
+        session = dict(series=series, calibration=[], watchdog="stable")
         sid = sha(packed(session))
         save(self.root/"sessions"/f"{sid}.gz", session)
         w = dict.fromkeys(COUNT_KEYS, 0)
@@ -61,6 +61,9 @@ class Journal(unittest.TestCase):
 
     def test_timeout_is_a_decision(self):
         self.round["row"].update(status="timeout", work_status="timeout")
+        with self.assertRaisesRegex(ValueError, "timeout classification"):
+            validate(self.round["row"], self.round["row"]["case"])
+        self.round["row"]["elapsed_ns"] = 3600*10**9
         self.append(self.round)
         self.assertEqual(self.resume()[1][0]["row"]["status"], "timeout")
         self.append(self.round | dict(attempt=2, ordinal=1))
@@ -85,6 +88,11 @@ class Journal(unittest.TestCase):
         r["workers"][0].update(completed=0, calls=1024, attempts=2**20, conflicts=2**20,
                                 limits=1024, hit_limit=1, resubmitted=1023, exhausted=1)
         self.assertEqual(validate(r, r["case"])["completed"], 6)
+        r["workers"][0].update(calls=1, attempts=1024, conflicts=1024, limits=1, resubmitted=0)
+        with self.assertRaisesRegex(ValueError, "attempt budget"):
+            validate(r, r["case"])
+        r["workers"][0].update(calls=1024, attempts=2**20, conflicts=2**20,
+                                limits=1024, resubmitted=1023)
         r.update(row(*range(1, 8)))
         with self.assertRaisesRegex(ValueError, "coverage"):
             validate(r, r["case"])
@@ -97,6 +105,38 @@ class Journal(unittest.TestCase):
         del r["workers"][2]["active"]
         with self.assertRaisesRegex(ValueError, "counters"):
             validate(r, r["case"])
+
+    def test_stop_on_failed_end_and_warmup(self):
+        self.append(self.round)
+        self.assertIsNone(inspect(self.root, complete=False, retain=False)[1][0])
+        save(self.root/"end"/(self.round["session"]+".gz"),
+             dict(after={"ok": False}, watchdog="stable"))
+        with self.assertRaisesRegex(ValueError, "postflight"):
+            self.resume()
+        for status in ("timeout", "exhausted"):
+            with self.assertRaisesRegex(ValueError, "warm-up"):
+                check_decision({"phase": "warm"}, {"status": status})
+        with self.assertRaisesRegex(ValueError, "investigate"):
+            check_decision(self.round["item"], dict(status="environment",
+                                                    clock_error="uncheckable: Capacity"))
+
+    def test_missing_hit_limit(self):
+        r = self.round["row"]
+        w = r["workers"][1]
+        w.update(calls=2, attempts=1025, conflicts=1024, limits=1, resubmitted=1)
+        with self.assertRaisesRegex(ValueError, "attempt budget"):
+            validate(r, r["case"])
+        w["hit_limit"] = 1
+        self.assertEqual(validate(r, r["case"])["hit_limit"], 1)
+
+    def test_watchdog_new_warnings_and_truncated_history(self):
+        switch = "clocksource: Switched to clocksource hpet\n"
+        info = dict(current="hpet", available="tsc hpet", boot="same", journal=switch+"unstable")
+        self.assertEqual(health(info), info)
+        for change in (dict(journal="watchdog\n"+switch), dict(journal=switch*256),
+                       dict(available="tsc"), dict(boot=""), dict(current="tsc")):
+            with self.assertRaisesRegex(ValueError, "HPET"):
+                health(info | change)
 
     def test_pilot_only_settings(self):
         records = {i: dict(item=item, row=row(i+1) | {"status": "complete"})

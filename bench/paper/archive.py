@@ -74,12 +74,21 @@ def evidence(row, calibration):
 
 def replay(binary, batch):
     if batch:
-        subprocess.run([binary, "replay"], input=b"".join(packed(e)+b"\n" for e in batch),
+        subprocess.run([binary, "replay"], input=b"".join(batch),
                        check=True)
         batch.clear()
 
 
-def inspect(root, binary=None, *, complete=True):
+def check_decision(item, row):
+    if row["status"] == "environment":
+        reason = row["clock_error"]
+        require(reason.startswith(("uncheckable:", "inconsistent:", "reference:"))
+                and "Capacity" not in reason, "investigate environment or clock capacity")
+    elif item["phase"] == "warm":
+        require(row["status"] == "complete", "incomplete warm-up, stop before the study")
+
+
+def inspect(root, binary=None, *, complete=True, retain=True):
     """Only a committed prefix is legal. Keep all invalid attempts."""
     m = read(root / "manifest.gz")
     plan = schedule(m["stage"])
@@ -89,7 +98,7 @@ def inspect(root, binary=None, *, complete=True):
     sessions = {}
     records, invalid = {}, defaultdict(list)
     paths = sorted((root / "rounds").glob("*.gz"))
-    batch = []
+    batch, batch_bytes = [], 0
     invalid_session = None
     for ordinal, path in enumerate(paths):
         rec = read(path)
@@ -103,21 +112,32 @@ def inspect(root, binary=None, *, complete=True):
         if session not in sessions:
             data = read(root / "sessions" / f"{session}.gz")
             require(sha(packed(data)) == session and data["series"] == series, "wrong session")
+            # An interrupted process may lack the final snapshot. Each
+            # published round has already passed its own postflight checks.
+            end = root / "end" / f"{session}.gz"
+            if end.exists():
+                final = read(end)
+                require(final["after"]["ok"] and final["watchdog"] == data["watchdog"],
+                        "failed session postflight")
             sessions[session] = data
         row, item = rec["row"], rec["item"]
         require(rec["attempt"] == len(invalid[index])+1 <= 4, "retake bound")
         validate(row, specification(item, m), m["stage"] == "diagnostic")
         remember(hashes, row)
+        check_decision(item, row)
         if row["status"] == "environment":
             invalid[index].append(row["clock_error"])
             invalid_session = session
             continue
         if binary and row["traces"]:
-            batch.append(evidence(row, sessions[session]["calibration"]))
-            if len(batch) == 64:
+            line = packed(evidence(row, sessions[session]["calibration"]))+b"\n"
+            if len(batch) == 64 or batch_bytes + len(line) > 8*1024**2:
                 replay(binary, batch)
+                batch_bytes = 0
+            batch.append(line)
+            batch_bytes += len(line)
         row.pop("traces")
-        records[index] = rec
+        records[index] = rec if retain else None
     if binary:
         replay(binary, batch)
     if complete:

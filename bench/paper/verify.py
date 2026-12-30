@@ -68,6 +68,9 @@ def validate(row, spec, diagnostic=False):
                 "missing controller clock")
     require((status == "environment") == bool(row["clock_error"]), "clock classification")
     require(status == "environment" or row["elapsed_ns"] > 0, "elapsed time")
+    require(status == "environment" or
+            (status == "timeout") == (row["elapsed_ns"] >= spec["timeout"]*10**9),
+            "timeout classification")
     counts = Counter()
     for w in row["workers"]:
         require(w.keys() == COUNT_KEYS and all(type(x) is int and 0 <= x < 2**64
@@ -78,7 +81,9 @@ def validate(row, spec, diagnostic=False):
             require(not any(v for k, v in w.items() if k not in ("requests", "completed")),
                     "STM counters on Mutex")
         else:
-            require(n <= c <= n * 1024 and c == n + w["resubmitted"]
+            h, e, limits = w["hit_limit"], w["exhausted"], w["limits"]
+            require(n <= c <= n * 1024 and c == n + w["resubmitted"] and e <= 1
+                    and h + 1023*e <= limits <= 1023*h + e
                     and w["exhausted"] <= w["hit_limit"] <= min(w["limits"], n)
                     and w["limits"] == w["resubmitted"] + w["exhausted"]
                     and c + 1023 * w["limits"] <= w["attempts"] <= 1024 * c

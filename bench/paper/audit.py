@@ -28,8 +28,9 @@ def command(*args):
     return subprocess.run(args, check=True, stdout=subprocess.PIPE).stdout
 
 
-def identity(diagnostic):
-    binary = executable(diagnostic)
+def identity(diagnostic, binary=None):
+    if binary is None:
+        binary = executable(diagnostic)
     d = binary.parent
     subprocess.run(["sha256sum", "--check", "--status", "SHA256SUMS"], cwd=d, check=True)
     revision = (d / "revision").read_text().strip()
@@ -142,7 +143,7 @@ def recording(binary, diagnostic):
             row = json.loads(p.stdout)
             validate(row, spec, diagnostic)
             require(row["status"] == "complete", f"audit {spec}: {row['clock_error']}")
-            replay(binary, [evidence(row, calibration)])
+            replay(binary, [packed(evidence(row, calibration))+b"\n"])
             active, windows = False, 0
             for line in log.read_text().splitlines():
                 if "mlockall(MCL_CURRENT)" in line and "= 0" in line:
@@ -165,10 +166,10 @@ def recording(binary, diagnostic):
 
 def audit(root, diagnostic):
     binary = executable(diagnostic)
-    before = identity(diagnostic)
+    before = identity(diagnostic, binary)
     symbols = inspect_symbols(binary)
     windows = recording(binary, diagnostic)
-    require(identity(diagnostic) == before, "binary changed during audit")
+    require(identity(diagnostic, binary) == before, "binary changed during audit")
     save(root / ("diagnostic-audit.gz" if diagnostic else "normal-audit.gz"),
          dict(build=before, symbols=symbols, recording=windows))
     print(symbols, windows)
