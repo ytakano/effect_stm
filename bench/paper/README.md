@@ -162,3 +162,23 @@ do
     python3 -B -m bench.paper.finalize "$stage" "$run" "$out/$stage" --verify || exit 1
 done
 ```
+
+## 再開しない本測定の保存
+
+バイナリ変更などで旧系列を打ち切る場合だけ、測定時と同じ実行ファイルで次を実行する。
+出力先は専用ディレクトリとし、説明用の `README.md` だけ併置できる。
+`study` の先頭から1件以上、全件未満の判定が連続し、
+未確定の判定、未解決の失敗、取り直し待ちの環境異常がない場合に限る。
+
+```sh
+retired="$run/interrupted"
+python3 -B -m bench.paper.report study "$run" "$retired" --interrupted
+python3 -B -m bench.paper.report study "$run" "$retired" --interrupted --check
+python3 -B -m bench.paper.finalize study "$run" "$retired" --interrupted
+python3 -B -m bench.paper.finalize study "$run" "$retired" --interrupted --verify
+```
+
+`environment.json` の `stage` は `interrupted`、`decided` と `planned` は予熱込みの判定数と予定数。
+反復ごとの記録、環境、時計、予備測定での決定を保存し、`summary.csv` と `comparisons.csv` は作らない。
+この系列は論文の本結果に含めない。`finalize` は再検算が一致してから一時度数を削除し、
+以後は測定の再開も再集計もできない。削除の再実行や検査にも `--interrupted` を指定する。

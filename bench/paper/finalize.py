@@ -3,9 +3,9 @@ import argparse
 import fcntl
 from pathlib import Path
 
-from .archive import packed, read, save, sha
+from .archive import packed, pending_file, read, save, sha
 from .inputs import digest
-from .report import export, reconstruct
+from .report import check_interrupted_directory, export, reconstruct
 from .stats import require
 
 
@@ -34,22 +34,28 @@ def temporary(root):
     return paths
 
 
-def finish(base, stage, published, verify=False, *, feasibility=False):
+def finish(base, stage, published, verify=False, *, feasibility=False, interrupted=False):
     root = base/stage
+    if interrupted:
+        require(stage == "study" and not feasibility, "only a study can be interrupted")
+        require(pending_file(root) is None, "unresolved pending decision")
     seal = root/"seal.gz"
     m = read(root/"manifest.gz")
     require(m.get("format") == 2 and m["stage"] == stage, "wrong journal format or stage")
     if not seal.exists():
         require(not verify, "not yet finalized")
         before = inventory(root)
-        tables = reconstruct(base, stage, feasibility=feasibility)
+        tables = reconstruct(base, stage, feasibility=feasibility, interrupted=interrupted)
         files = export(tables, published, check=True)
         paths = temporary(root)
         require(before == inventory(root), "journal changed during verification")
         save(seal, dict(stage=stage, files=files, evidence=before, histograms=len(paths),
-                        feasibility=feasibility))
+                        feasibility=feasibility, interrupted=interrupted))
     # After an interruption, recheck all retained files before resuming removal.
     data = read(seal)
+    require(data.get("interrupted", False) is interrupted, "different interruption mode")
+    if interrupted:
+        check_interrupted_directory(published, data["files"])
     require(data["stage"] == stage and inventory(root) == data["evidence"], "changed evidence")
     for name, expected in data["files"].items():
         require(Path(name).name == name and digest(published/name) == expected,
@@ -65,16 +71,19 @@ def finish(base, stage, published, verify=False, *, feasibility=False):
 
 
 def main():
-    cli = argparse.ArgumentParser()
+    cli = argparse.ArgumentParser(allow_abbrev=False)
     cli.add_argument("stage", choices=("pilot", "smoke", "study", "diagnostic"))
     cli.add_argument("base", type=Path)
     cli.add_argument("published", type=Path)
-    cli.add_argument("--feasibility", action="store_true", help="retire an unused pilot")
+    retire = cli.add_mutually_exclusive_group()
+    retire.add_argument("--feasibility", action="store_true", help="retire an unused pilot")
+    retire.add_argument("--interrupted", action="store_true", help="retire a stopped study")
     cli.add_argument("--verify", action="store_true", help="check a finished archive without writes")
     args = cli.parse_args()
     with open("target/paper/measurement.lock", "a") as locked:
         fcntl.flock(locked, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        finish(args.base, args.stage, args.published, args.verify, feasibility=args.feasibility)
+        finish(args.base, args.stage, args.published, args.verify, feasibility=args.feasibility,
+               interrupted=args.interrupted)
 
 
 if __name__ == "__main__":

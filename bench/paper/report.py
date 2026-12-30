@@ -12,7 +12,7 @@ import re
 from statistics import median
 import tomllib
 
-from .archive import inspect, packed, read, sha
+from .archive import inspect, journal_files, packed, read, sha
 from .audit import executable
 from .inputs import digest
 from .schedule import APPS, FIGURES, mode, schedule
@@ -55,7 +55,7 @@ def contrasts(f, e, p):
         yield "specialization", e.split("-")[0]+"-base", p
 
 
-def summarize(records, invalid, phase):
+def summarize(records, invalid, phase, *, interrupted=False):
     eligible = defaultdict(dict)
     warm = defaultdict(dict)
     warm_errors = defaultdict(list)
@@ -104,9 +104,14 @@ def summarize(records, invalid, phase):
             require(ok, "incomplete diagnostic")
             detail.append(dict(key(*k), actual_mode="task", requests=tally["requests"],
                                **diagnostics(row)))
+    tables = {"observations.csv.gz": each, "quality.csv.gz": workload}
+    if failures:
+        tables["incomplete-workers.csv"] = failures
+    if interrupted:
+        return tables
     if phase == "diagnostic":
         require(len(detail) == 120, "diagnostic coverage")
-        return {"diagnostics.csv": detail, "observations.csv.gz": each, "quality.csv.gz": workload}
+        return {"diagnostics.csv": detail, **tables}
     require(len(eligible) == 336, "condition coverage")
     # Use exactly the same order as the figure specification for the CSV.
     for f, variants in FIGURES.items():
@@ -151,11 +156,7 @@ def summarize(records, invalid, phase):
                         comparison["efficiency"] = ratio(comparison["speedup"], p)
                     comparisons.append(dict(key(*k), contrast=label, reference=ref,
                                             reference_workers=count, **comparison))
-    tables = {"summary.csv": aggregate, "comparisons.csv": comparisons,
-              "observations.csv.gz": each, "quality.csv.gz": workload}
-    if failures:
-        tables["incomplete-workers.csv"] = failures
-    return tables
+    return {"summary.csv": aggregate, "comparisons.csv": comparisons, **tables}
 
 
 def package_lines(tree):
@@ -225,13 +226,19 @@ def check_freeze(m, pilot, decision, hashes):
                 "decisions differ")
 
 
-def reconstruct(base, stage, *, feasibility=False):
+def reconstruct(base, stage, *, feasibility=False, interrupted=False):
     root = base/stage
+    if interrupted:
+        require(stage == "study" and not feasibility, "only a study can be interrupted")
+        require(not journal_files(root, "failure"), "unresolved terminal failure")
     binary = executable(stage == "diagnostic")
-    m, records, invalid, hashes = inspect(root, binary)
+    m, records, invalid, hashes = inspect(root, binary, complete=not interrupted)
     require(m["stage"] == stage and m["build"]["binary"] == digest(binary), "different executable")
     require(set(hashes) == set(APPS), "missing app inputs")
-    tables = summarize(records, invalid, stage)
+    if interrupted:
+        require(0 < len(records) < len(m["plan"]), "expected a nonempty, incomplete study")
+        require(not invalid.get(len(records)), "unresolved environmental rejection")
+    tables = summarize(records, invalid, stage, interrupted=interrupted)
     tables.update(environment(root, m, records))
     if feasibility:
         require(stage == "pilot" and not (base/"freeze.gz").exists()
@@ -242,6 +249,11 @@ def reconstruct(base, stage, *, feasibility=False):
         decision = read(base/"freeze.gz")
         pilot = m if stage == "pilot" else read(base/"pilot"/"manifest.gz")
         check_freeze(m, pilot, decision, hashes)
+        if interrupted:
+            require(m["build"] == pilot["build"] and m["inputs"] == decision["inputs"],
+                    "different study build or frozen inputs")
+            tables["environment.json"].update(stage="interrupted", decided=len(records),
+                                              planned=len(m["plan"]))
         if stage == "pilot":
             from .runner import decide
             for field, value in decide(records).items():
@@ -250,10 +262,18 @@ def reconstruct(base, stage, *, feasibility=False):
     return tables
 
 
+def check_interrupted_directory(directory, files):
+    """Do not mix a retired prefix with stale aggregates or other reports."""
+    require(all(path.name in files or path.name == "README.md" for path in directory.iterdir()),
+            "unexpected files in interrupted study directory")
+
+
 def export(tables, directory, check=False):
     checked = {}
     if not check:
         directory.mkdir(parents=True, exist_ok=True)
+    if tables.get("environment.json", {}).get("stage") == "interrupted":
+        check_interrupted_directory(directory, tables)
     for name, table in tables.items():
         path = directory/name
         if name.endswith(".json"):
@@ -283,17 +303,21 @@ def export(tables, directory, check=False):
 
 
 def main():
-    cli = argparse.ArgumentParser()
+    cli = argparse.ArgumentParser(allow_abbrev=False)
     cli.add_argument("stage", choices=("pilot", "smoke", "study", "diagnostic"))
     cli.add_argument("base", type=Path)
     cli.add_argument("destination", type=Path)
     cli.add_argument("--check", action="store_true")
-    cli.add_argument("--feasibility", action="store_true",
-                     help="export an unused pilot with incomplete work and no frozen settings")
+    retire = cli.add_mutually_exclusive_group()
+    retire.add_argument("--feasibility", action="store_true",
+                        help="export an unused pilot with incomplete work and no frozen settings")
+    retire.add_argument("--interrupted", action="store_true",
+                        help="archive a stopped study without summaries or comparisons")
     args = cli.parse_args()
     with open("target/paper/measurement.lock", "a") as locked:
         fcntl.flock(locked, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        tables = reconstruct(args.base, args.stage, feasibility=args.feasibility)
+        tables = reconstruct(args.base, args.stage, feasibility=args.feasibility,
+                             interrupted=args.interrupted)
         export(tables, args.destination, args.check)
 
 

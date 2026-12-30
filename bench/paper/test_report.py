@@ -3,11 +3,14 @@ import gzip
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-from .archive import packed, sha
+from . import archive, report
+from .archive import packed, record_round, save, sha, specification
 from .report import check_freeze, export, package_lines, summarize
-from .schedule import schedule
+from .schedule import APPS, schedule
 from .test_stats import row
+from .verify import COUNT_KEYS
 
 
 class Reporting(unittest.TestCase):
@@ -99,3 +102,107 @@ class Reporting(unittest.TestCase):
             table["obs.csv.gz"][0]["count"] = 1
             with self.assertRaisesRegex(ValueError, "mismatch"):
                 export(table, folder, True)
+
+
+class StudyJournal:
+    def setUp(self):
+        self.base = Path(self.enterContext(TemporaryDirectory()))
+        self.root = self.base/"study"
+        self.binary = self.base/"paper"
+        self.binary.write_bytes(b"fixture")
+        self.enterContext(patch.object(report, "executable", return_value=self.binary))
+        self.replay = self.enterContext(patch.object(archive.subprocess, "run"))
+        self.enterContext(patch.object(report, "environment", return_value={
+            "environment.json": dict(stage="study"), "clocks.csv": []}))
+        plan = schedule("study")[:2]
+        for module in (archive, report):
+            self.enterContext(patch.object(module, "schedule", return_value=plan))
+        build = dict(binary=sha(self.binary.read_bytes()))
+        pilot = dict(stage="pilot", build=build)
+        inputs = dict.fromkeys(APPS, "a"*64)
+        self.decision = dict(pilot=sha(packed(pilot)), schedule=sha(packed(plan)), inputs=inputs,
+                             build=build["binary"], timeouts={})
+        save(self.base/"pilot"/"manifest.gz", pilot)
+        save(self.base/"freeze.gz", self.decision)
+        self.m = dict(format=2, stage="study", plan=plan, build=build, inputs=inputs,
+                      freeze=sha(packed(self.decision)), timeouts={})
+        save(self.root/"manifest.gz", self.m)
+        self.series = sha(packed(self.m))
+        clock = dict(hz=10**9, config=dict(max_width_ns=10, tolerance_ppm=100, fixed_error_ns=500))
+        calibration = [dict(clock, cpu=i, capabilities=dict(resolution_ns=1)) for i in range(8)]
+        session = dict(series=self.series, calibration=calibration)
+        self.sid = sha(packed(session))
+        save(self.root/"sessions"/f"{self.sid}.gz", session)
+        point = dict(raw=1, before=dict(ticks=1), after=dict(ticks=1))
+        self.traces = [dict(c, accepted=2, anchor=point, inspections=[dict(sample=point)]*2)
+                       for c in calibration]
+
+    def append(self, index, status="complete"):
+        item = self.m["plan"][index]
+        w = dict.fromkeys(COUNT_KEYS, 0)
+        w.update(requests=1, completed=1, calls=1, attempts=1, max_calls=1)
+        r = row(*range(1, 8))
+        r.update(workers=[w]*7, case=specification(item, self.m), status=status,
+                 work_status="timeout" if status == "timeout" else "complete",
+                 clock_error="uncheckable: wide" if status == "environment" else None,
+                 input_sha256="a"*64, resident_vm_bytes=4096, control_stack_bytes=2048,
+                 details=dict(points=65536, counts=[65536], clusters=15, iterations=1,
+                              changes=[0], units=65536, success=1),
+                 diagnostic_build=False, diagnostics=[], traces=self.traces, control_ticks=[0, 7],
+                 layout=dict(id=item["engine"]+"-bounded-64", cells=4, store_bytes=48,
+                             reads=2, writes=1, pf=False, ro=False, rw=False))
+        if status == "timeout":
+            r["elapsed_ns"] = 3600*10**9
+        record_round(self.root, dict(item=item, row=r, session=self.sid, series=self.series,
+                                    ordinal=index, attempt=1, wall_ns=9, utc=""))
+
+    def reconstruct(self):
+        return report.reconstruct(self.base, "study", interrupted=True)
+
+
+class InterruptedStudy(StudyJournal, unittest.TestCase):
+    def test_strict_prefix_only_and_no_aggregates(self):
+        with self.assertRaisesRegex(ValueError, "nonempty"):
+            self.reconstruct()
+        self.append(0)
+        out = self.reconstruct()
+        self.assertEqual(self.replay.call_args.args[0], [self.binary, "replay"])
+        self.assertEqual(set(out), {"observations.csv.gz", "quality.csv.gz", "environment.json",
+                                    "decision.json", "clocks.csv"})
+        self.assertEqual(out["environment.json"], dict(stage="interrupted", decided=1, planned=2))
+        self.assertEqual(out["decision.json"], self.decision)
+        self.assertEqual(out["observations.csv.gz"][0]["clock_points"], 16)
+        self.assertEqual(out["quality.csv.gz"][0]["units"], 65536)
+        with self.assertRaisesRegex(ValueError, "incomplete: 1/2"):
+            report.reconstruct(self.base, "study")
+        with self.assertRaisesRegex(ValueError, "only a study"):
+            report.reconstruct(self.base, "pilot", interrupted=True)
+        self.append(1)
+        with self.assertRaisesRegex(ValueError, "incomplete study"):
+            self.reconstruct()
+
+    def test_unresolved_endings_and_incomplete_work(self):
+        self.append(0, "timeout")
+        out = self.reconstruct()
+        self.assertEqual(len(out["incomplete-workers.csv"]), 7)
+        self.assertEqual(out["quality.csv.gz"], [])
+        for folder, reason in (("pending", "pending decision"), ("failure", "terminal failure")):
+            path = self.root/folder/"000001.gz"
+            save(path, {})
+            with self.assertRaisesRegex(ValueError, reason):
+                self.reconstruct()
+            path.unlink()
+        self.append(1, "environment")
+        with self.assertRaisesRegex(ValueError, "environmental rejection"):
+            self.reconstruct()
+
+    def test_same_executable_and_frozen_decision_required(self):
+        self.append(0)
+        self.binary.write_bytes(b"other")
+        with self.assertRaisesRegex(ValueError, "different executable"):
+            self.reconstruct()
+        self.binary.write_bytes(b"fixture")
+        (self.base/"freeze.gz").unlink()
+        save(self.base/"freeze.gz", self.decision | dict(build="other"))
+        with self.assertRaisesRegex(ValueError, "different pilot"):
+            self.reconstruct()

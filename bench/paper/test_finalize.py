@@ -8,6 +8,7 @@ from unittest.mock import patch
 from . import finalize
 from .archive import inspect, read, record_round, save
 from .report import export
+from .test_report import StudyJournal
 from .test_stats import row
 
 
@@ -76,3 +77,55 @@ class Finalization(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed publication"):
             self.finish()
         self.assertTrue(self.bins.exists())
+
+    def test_existing_seal_without_interruption_flag(self):
+        self.publish()
+        self.finish()
+        path = self.root/"seal.gz"
+        old = read(path)
+        old.pop("interrupted", None)
+        path.unlink()
+        save(path, old)
+        self.finish(verify=True)
+        with self.assertRaisesRegex(ValueError, "only a study"):
+            finalize.finish(self.base, "smoke", self.published, interrupted=True)
+
+
+class InterruptedFinalization(StudyJournal, unittest.TestCase):
+    def test_recheck_before_cleanup_and_require_matching_seal(self):
+        self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        self.append(0)
+        out = self.base/"retired"
+        bins, = (self.root/"histograms").glob("*.gz")
+        original = bins.read_bytes()
+        tables = self.reconstruct()
+        export(tables, out)
+        (out/"README.md").write_text("Interrupted study")
+        with self.assertRaisesRegex(ValueError, "incomplete: 1/2"):
+            finalize.finish(self.base, "study", out)
+        stale = out/"summary.csv"
+        stale.write_bytes(b"stale")
+        with self.assertRaisesRegex(ValueError, "unexpected files"):
+            finalize.finish(self.base, "study", out, interrupted=True)
+        stale.unlink()
+        (out/"quality.csv.gz").write_bytes(b"corrupt")
+        with self.assertRaisesRegex(ValueError, "recomputation mismatch"):
+            finalize.finish(self.base, "study", out, interrupted=True)
+        self.assertEqual(bins.read_bytes(), original)
+        self.assertFalse((self.root/"seal.gz").exists())
+        export(tables, out)
+        finalize.finish(self.base, "study", out, interrupted=True)
+        self.assertFalse(bins.exists())
+        seal = read(self.root/"seal.gz")
+        self.assertTrue(seal["interrupted"])
+        self.assertEqual(set(seal["files"]), set(tables))
+        finalize.finish(self.base, "study", out, verify=True, interrupted=True)
+        bins.write_bytes(original)
+        with self.assertRaisesRegex(ValueError, "interruption mode"):
+            finalize.finish(self.base, "study", out)
+        self.assertTrue(bins.exists())
+        finalize.finish(self.base, "study", out, interrupted=True)
+        self.assertFalse(bins.exists())
+        (out/"comparisons.csv").write_bytes(b"stale")
+        with self.assertRaisesRegex(ValueError, "unexpected files"):
+            finalize.finish(self.base, "study", out, verify=True, interrupted=True)
