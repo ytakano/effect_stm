@@ -129,13 +129,21 @@ class Journal(unittest.TestCase):
 
     def test_clock_counts_ignore_wide_reads_and_reset_at_cpu_boundaries(self):
         def point(raw, width):
-            return dict(sample=dict(raw=raw, before=dict(ticks=1), after=dict(ticks=1+width)))
-        t = dict(hz=2*10**9, config=dict(max_width_ns=10), accepted=2,
+            tick = raw*2+50-width//2
+            return dict(sample=dict(raw=raw, before=dict(ticks=tick), after=dict(ticks=tick+width)))
+        config = dict(max_width_ns=10, tolerance_ppm=100, fixed_error_ns=500)
+        c = dict(cpu=2, hz=2*10**9, config=config, capabilities=dict(resolution_ns=1))
+        t = dict(c, accepted=2, anchor=point(0, 1)["sample"],
                  inspections=[point(0, 20), point(11, 21), point(16, 1)])
-        self.assertEqual(clock_summary([t, t | dict(inspections=[point(110, 2), point(113, 2)])]),
-                         dict(clock_points=4, wide_reads=1, max_gap_ns=16))
+        u = dict(t, cpu=4, inspections=[point(110, 2), point(113, 2)])
+        self.assertEqual(clock_summary([t, u], [c, dict(c, cpu=4)]),
+                         dict(clock_points=4, wide_reads=1, max_gap_ns=16, max_cpu_points=2,
+                              min_margin_ns=506))
         with self.assertRaisesRegex(ValueError, "clock count"):
-            clock_summary([t | dict(accepted=3)])
+            clock_summary([t | dict(accepted=3)], [c])
+        t["inspections"][-1]["sample"]["raw"] += 1000
+        with self.assertRaisesRegex(ValueError, "inconsistent clock pair"):
+            clock_summary([t], [c])
 
     def test_resubmission_exhaustion_and_no_partial_sample(self):
         r = self.round["row"]

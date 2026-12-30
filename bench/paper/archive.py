@@ -86,10 +86,35 @@ def restore_round(root, rec):
     require(rec["summary"] == timing_summary(rec["row"]), "different round statistics")
 
 
-def clock_summary(traces):
-    points, rejected, longest = 0, 0, 0
+def margin(a, b, c):
+    """Independently reconstruct the integer error budget for one accepted pair."""
+    hz, cfg = c["hz"], c["config"]
+
+    def bracket(sample):
+        lo, hi = sample["before"]["ticks"], sample["after"]["ticks"]
+        half = (hi-lo+1)//2
+        return (lo+hi)//2, (half*10**9+hz-1)//hz
+
+    start, first = bracket(a)
+    finish, last = bracket(b)
+    elapsed = ((finish-start)*10**9+hz//2)//hz
+    raw = b["raw"]-a["raw"]
+    fixed = cfg["fixed_error_ns"] + 2*c["capabilities"]["resolution_ns"] + 1
+    drift = (raw*cfg["tolerance_ppm"]+999_999)//10**6
+    space = fixed+first+last+drift-abs(elapsed-raw)
+    require(space >= 0 and finish >= start and raw >= 0, "inconsistent clock pair")
+    return space
+
+
+def clock_summary(traces, calibration):
+    cores = {c["cpu"]: c for c in calibration}
+    points, rejected, longest, peak = 0, 0, 0, 0
+    slack = None
     for trace in traces:
-        last = None
+        cal = cores[trace["cpu"]]
+        require((cal["hz"], cal["config"]) == (trace["hz"], trace["config"]), "wrong clock")
+        last = trace["anchor"]
+        first = None
         start = points
         for sample in trace["inspections"]:
             b = sample["sample"]
@@ -98,11 +123,18 @@ def clock_summary(traces):
                 rejected += 1
                 continue
             points += 1
-            if last is not None:
-                longest = max(longest, b["raw"]-last)
-            last = b["raw"]
-        require(points-start == trace["accepted"], "different accepted clock count")
-    return dict(clock_points=points, wide_reads=rejected, max_gap_ns=longest)
+            room = margin(last, b, cal)
+            slack = room if slack is None else min(slack, room)
+            if first is not None:
+                longest = max(longest, b["raw"]-last["raw"])
+                slack = min(slack, margin(first, b, cal))
+            else:
+                first = b
+            last = b
+        require(points-start == trace["accepted"] >= 2, "different accepted clock count")
+        peak = max(peak, points-start)
+    return dict(clock_points=points, wide_reads=rejected, max_gap_ns=longest,
+                max_cpu_points=peak, min_margin_ns=slack)
 
 
 def specification(item, manifest):
@@ -199,7 +231,7 @@ def inspect(root, binary=None, *, complete=True, retain=True):
             batch_bytes += len(line)
         traces = row.pop("traces")
         if retain and traces and m.get("format") == 2:
-            rec["clock"] = clock_summary(traces)
+            rec["clock"] = clock_summary(traces, sessions[session]["calibration"])
         records[index] = rec if retain else None
     if binary:
         replay(binary, batch)

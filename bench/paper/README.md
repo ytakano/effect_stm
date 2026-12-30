@@ -113,6 +113,8 @@ python3 -B -m bench.paper.report study "$run" "$out/study" --check
 - `observations.csv.gz` の `id` は予定ID、`index` は予定順、`ordinal` は無効になった測定も含む
   実行順（両方とも0起点）。`excluded` にそれ以前の無効理由を残す。`clock_points` は
   全CPUの採用点数、`wide_reads` は幅超過数、`max_gap_ns` は同一CPUの採用点間隔の最大値。
+  `max_cpu_points` はCPUごとの最大採用点数、`min_margin_ns` は校正点から最初の点、隣接点間、
+  開始点からの各時計照合で許容差から絶対誤差を引いた残りの最小値。
   `quality.csv.gz` は完了した周の結果検査と処理量。いずれも予熱は `warm-` で始まる。
 - `summary.csv` は条件ごとの完了数と統合分布。`partial_` は未完了の計数だけを集めた列。
   `n` は取引では全完了要求、完了時間では反復数。ひげは `lower` と `upper`。
