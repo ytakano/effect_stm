@@ -26,7 +26,7 @@ impl<M> Slot for Entry<M> {
 }
 
 pub trait Layout<C> {
-    #[cfg(any(feature = "2plsf-bounded", feature = "ss-stm"))]
+    #[cfg(any(feature = "2plsf-bounded", feature = "ss-stm", feature = "tl2-bounded"))]
     const SEGMENTED: bool;
 
     fn get<'a>(&'a self, fixed: &'a [C], slot: usize)
@@ -52,7 +52,7 @@ impl<C> Destinations<C> for &[C] {
 }
 
 impl<C> Layout<C> for () {
-    #[cfg(any(feature = "2plsf-bounded", feature = "ss-stm"))]
+    #[cfg(any(feature = "2plsf-bounded", feature = "ss-stm", feature = "tl2-bounded"))]
     const SEGMENTED: bool = false;
 
     #[inline]
@@ -107,7 +107,7 @@ impl<C, P: Deref<Target = C>, const W: usize> Destinations<C> for [Option<P>; W]
 }
 
 impl<C, G: SegmentGuard<C>> Layout<C> for Segments<G> {
-    #[cfg(any(feature = "2plsf-bounded", feature = "ss-stm"))]
+    #[cfg(any(feature = "2plsf-bounded", feature = "ss-stm", feature = "tl2-bounded"))]
     const SEGMENTED: bool = true;
 
     #[inline]

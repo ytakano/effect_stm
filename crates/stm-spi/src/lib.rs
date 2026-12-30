@@ -179,6 +179,32 @@ pub struct Counters {
     pub scanned_entries: Option<u64>,
 }
 
+/// Saturating per-worker observations of selected code paths. Includes
+/// aborted attempts. Snapshot before taking the ordinary counters.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SpecializationDetails {
+    pub attempts: u64,
+    /// Attempts that collected at least one version in the prefix pass.
+    pub prefetches: u64,
+    pub prefetched_words: u64,
+    /// TL2 read-only starts or SS-STM read-only commits.
+    pub read_only: u64,
+    /// Successful TL2 reads that needed no log entry.
+    pub unlogged_reads: u64,
+    /// Single-word operations requested, including fallbacks and failures.
+    pub single_read_hints: u64,
+    pub single_write_hints: u64,
+    /// Fast-path reads and writes, excluding ordinary fallbacks.
+    pub single_reads: u64,
+    pub single_writes: u64,
+    /// TL2 direct saved-version checks for a single matching pair.
+    pub self_validations: u64,
+    /// Individual previously observed versions checked during validation.
+    pub rechecked_versions: u64,
+    /// Distinct logical read entries actually appended to the log.
+    pub read_registrations: u64,
+}
+
 /// A call includes empty logs and negative filter results. Entries count
 /// inspected log items, including failed comparisons and checked hints.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -251,6 +277,10 @@ pub trait Backend: Sized + Send + Sync + 'static {
     const ID: &'static str;
     /// Request optional direct-read hints on fixed stores.
     const PREFETCH_READS: bool = false;
+    /// Allow the generated shared executor to select read-only operations.
+    const READ_ONLY_HINT: bool = true;
+    /// Allow the generated shared executor to use single-word operations.
+    const SINGLE_WORD_HINT: bool = true;
     /// Request completion and retry hooks for short fixed-store updates.
     const RETRY_BACKOFF: bool = false;
     /// The store must have nonzero size even for zero cells so that references
@@ -324,6 +354,13 @@ pub trait Backend: Sized + Send + Sync + 'static {
     fn scan_details<const R: usize, const W: usize>(
         _scratch: &Self::Scratch<R, W>,
     ) -> Option<ScanDetails> {
+        None
+    }
+
+    /// Snapshot the optional specialization counters without resetting them.
+    fn specialization_details<const R: usize, const W: usize>(
+        _scratch: &Self::Scratch<R, W>,
+    ) -> Option<SpecializationDetails> {
         None
     }
 
@@ -405,6 +442,13 @@ pub trait Rebase: Backend {
 /// }
 /// ```
 pub trait Attempt: Sized {
+    /// Select an exclusively read-only attempt before any access. Generated
+    /// executors may request log elision only for a verified bound within
+    /// capacity and when no dependency or log inspection will follow. An
+    /// implementation eliding reads must reject writes on this attempt.
+    #[doc(hidden)]
+    fn begin_read_only(&mut self, _elide_log: bool) {}
+
     /// Optional metadata hint. Slots may be invalid, duplicated, or unused.
     /// Never expose values, charge capacity or fail because of a hint.
     fn prefetch_reads(&mut self, _slots: &[usize]) {}

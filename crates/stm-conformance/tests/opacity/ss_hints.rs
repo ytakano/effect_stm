@@ -575,3 +575,73 @@ fn shared_read_only_dispatch_requires_a_successful_return_under_both_budget_path
     #[cfg(feature = "version32")]
     check::<stm_backends::v32::model::SsStm<Recorder>>();
 }
+
+#[test]
+fn tl2_shared_specializations_keep_every_prefix_opaque_across_a_competing_update() {
+    use stm_backends::{Specialized, model::Tl2};
+    fn check<B: Backend>() {
+        use paired::{Context, Initial, Stm, add, get};
+        let once = Policy::max_attempts(1).unwrap();
+        let twice = Policy::max_attempts(2).unwrap();
+        let initial = [10; 65];
+        let db = Stm::<Observed<B>>::with_initial(Initial { values: initial }).unwrap();
+        let mut cx = Context::<Observed<B>>::new();
+        let increase = || {
+            let mut rival = Context::<Observed<B>>::new();
+            add::bind(&db, 0, 0, 1)
+                .unwrap()
+                .run(&mut rival, once)
+                .result
+                .unwrap()
+        };
+        let (report, history) = race(
+            Event::Atomic(Step::Candidate(0, 10)),
+            2,
+            || get::bind(&db, 0).unwrap().run(&mut cx, twice),
+            || assert_eq!(increase(), 11),
+        );
+        assert_eq!((report.result, report.conflicts), (Ok(11), 1));
+        assert!(
+            history
+                .after
+                .contains(&Event::ReadOut(Err(Fault::Conflict(ConflictReason::Read))))
+        );
+        let mut won = initial;
+        won[0] = 11;
+        history.check(initial, won, won);
+        let (report, history) = race(
+            Event::Commit,
+            2,
+            || add::bind(&db, 0, 0, 5).unwrap().run(&mut cx, twice),
+            || assert_eq!(increase(), 12),
+        );
+        assert_eq!((report.result, report.conflicts), (Ok(17), 1));
+        assert!(
+            history
+                .after
+                .contains(&Event::Committed(Err(Fault::Conflict(
+                    ConflictReason::Validation
+                ))))
+        );
+        let mut changed = won;
+        changed[0] = 12;
+        let mut expected = changed;
+        expected[0] = 17;
+        history.check(won, changed, expected);
+        assert_eq!(db.into_values().values, expected);
+    }
+
+    check::<Specialized<Tl2<Recorder>, false, false, false>>();
+    check::<Specialized<Tl2<Recorder>, false, true, true>>();
+    #[cfg(feature = "version-groups")]
+    check::<
+        Specialized<
+            <stm_backends::GroupedTl2<Siblings> as stm_backends::model::FixedFixture>::Instrumented<
+                Recorder,
+            >,
+            false,
+            true,
+            true,
+        >,
+    >();
+}

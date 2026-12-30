@@ -11,7 +11,7 @@ use super::{
     version_groups::{Cell, Store},
 };
 use crate::atomic::{self, Native, Observer};
-use crate::diagnostics::{Counts, Diagnostics};
+use crate::diagnostics::{AccessCounts as Counts, Diagnostics};
 use crate::layout::{Destinations, Layout, Segments, Slot};
 use core::marker::PhantomData;
 use stm_spi::{
@@ -144,6 +144,12 @@ impl<H: Observer, M: VersionGroups, D: Diagnostics> Backend for Engine<H, M, D> 
         }
     }
 
+    fn specialization_details<const R: usize, const W: usize>(
+        scratch: &Self::Scratch<R, W>,
+    ) -> Option<stm_spi::SpecializationDetails> {
+        scratch.counts.specialization()
+    }
+
     fn take_counters<const R: usize, const W: usize>(
         scratch: &mut Self::Scratch<R, W>,
     ) -> Option<Counters> {
@@ -221,6 +227,7 @@ impl<
 > Tx<'a, N, R, W, H, M, D, L>
 {
     fn begin(store: &'a Store<N, M>, scratch: &'a mut Scratch<R, W, D>, layout: L) -> Self {
+        scratch.counts.count(|d| &mut d.attempts);
         scratch.conflict = usize::MAX;
         Self {
             layout,
@@ -331,9 +338,11 @@ impl<const R: usize, const W: usize, D: Diagnostics> Scratch<R, W, D> {
         self.counts.validation();
         for entry in &self.groups[..group_len] {
             self.counts.scan();
-            if entry.old != COVERED
-                && version::load::<H>(&layout.get(fixed, entry.head)?.version) != entry.old
-            {
+            if entry.old == COVERED {
+                continue;
+            }
+            self.counts.count(|d| &mut d.rechecked_versions);
+            if version::load::<H>(&layout.get(fixed, entry.head)?.version) != entry.old {
                 return Err(self.conflict(entry.head, reason));
             }
         }
@@ -656,6 +665,7 @@ impl<
         *last = duplicate.unwrap_or(self.read_len);
         if duplicate.is_none() {
             self.scratch.reads[self.read_len] = slot;
+            self.scratch.counts.count(|d| &mut d.read_registrations);
             self.read_len += 1;
             self.seen_slots |= bit(slot);
         }
@@ -740,6 +750,10 @@ impl<
                     head,
                     old: version::load::<H>(&cell.version),
                 };
+                if self.hint_end == 0 {
+                    self.scratch.counts.count(|d| &mut d.prefetches);
+                }
+                self.scratch.counts.count(|d| &mut d.prefetched_words);
                 self.hint_end += 1;
             }
         }
@@ -753,6 +767,7 @@ impl<
     #[cfg(feature = "ss-pair-ro")]
     #[inline]
     fn read_single(&mut self, slot: usize) -> Result<u32, Fault> {
+        self.scratch.counts.count(|d| &mut d.single_read_hints);
         // Even if the owner read the table generation, a new logical slot
         // can share its group. Keep the directory lookup and validation.
         if self.write_len == 0
@@ -764,7 +779,9 @@ impl<
             {
                 self.used_single = true;
             }
-            self.read_cell::<true>(slot, None, &mut 0)
+            let value = self.read_cell::<true>(slot, None, &mut 0)?;
+            self.scratch.counts.count(|d| &mut d.single_reads);
+            Ok(value)
         } else {
             self.read(slot)
         }
@@ -804,11 +821,14 @@ impl<
     #[cfg(feature = "ss-pair-ro")]
     #[inline]
     fn write_after_single(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
+        self.scratch.counts.count(|d| &mut d.single_write_hints);
         if self.write_len == 0
             && (self.read_len == 1 || (L::SEGMENTED && self.read_len == 2))
             && self.observed(slot, self.read_len - 1)
         {
-            return self.append_write(slot, value);
+            self.append_write(slot, value)?;
+            self.scratch.counts.count(|d| &mut d.single_writes);
+            return Ok(());
         }
         self.write(slot, value)
     }
@@ -827,6 +847,7 @@ impl<
     #[inline(always)]
     fn commit_read_only(self) -> Result<(), Fault> {
         if self.write_len == 0 {
+            self.scratch.counts.count(|d| &mut d.read_only);
             return Ok(());
         }
         self.commit()

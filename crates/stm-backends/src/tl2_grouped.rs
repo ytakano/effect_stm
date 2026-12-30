@@ -2,18 +2,17 @@
 //! The clock and snapshot rules are unchanged. Keep logical addresses in
 //! both logs and acquire each physical head once, including partial writes.
 use super::{
-    tl2,
+    tl2::{self, Access},
     version::{self, AtomicVersion},
     version_groups,
 };
 use crate::{
     atomic::{self, Native, Observer},
-    diagnostics::{Counts, Diagnostics},
+    diagnostics::{AccessCounts as Counts, Diagnostics},
 };
 use core::marker::PhantomData;
 use stm_spi::{
-    Attempt, Backend, ConflictReason, Counters, Fault, Log, Read, Rebase, RebaseError,
-    VersionGroups,
+    Attempt, Backend, ConflictReason, Counters, Fault, Log, Rebase, RebaseError, VersionGroups,
 };
 
 /// Fixed TL2 with one active 64-bit versioned lock per group in `M`.
@@ -53,11 +52,14 @@ pub struct Tx<'a, const N: usize, const R: usize, const W: usize, H: Observer, M
     scratch: &'a mut Scratch<R, W, D>,
     rv: u64,
     acquired: usize,
+    access: Access,
     hook: PhantomData<H>,
 }
 
 impl<H: Observer, M: VersionGroups, D: Diagnostics> Backend for Engine<H, M, D> {
     const ID: &'static str = backend_id!("tl2-grouped", u64, D::ENABLED);
+    const READ_ONLY_HINT: bool = false;
+    const SINGLE_WORD_HINT: bool = false;
     type Store<const N: usize> = Store<N, M>;
     type Scratch<const R: usize, const W: usize> = Scratch<R, W, D>;
     type Tx<'a, const N: usize, const R: usize, const W: usize> = Tx<'a, N, R, W, H, M, D>;
@@ -81,6 +83,12 @@ impl<H: Observer, M: VersionGroups, D: Diagnostics> Backend for Engine<H, M, D> 
         }
     }
 
+    fn specialization_details<const R: usize, const W: usize>(
+        scratch: &Self::Scratch<R, W>,
+    ) -> Option<stm_spi::SpecializationDetails> {
+        scratch.counts.specialization()
+    }
+
     fn take_counters<const R: usize, const W: usize>(
         scratch: &mut Scratch<R, W, D>,
     ) -> Option<Counters> {
@@ -91,12 +99,14 @@ impl<H: Observer, M: VersionGroups, D: Diagnostics> Backend for Engine<H, M, D> 
         store: &'a Store<N, M>,
         scratch: &'a mut Scratch<R, W, D>,
     ) -> Result<Self::Tx<'a, N, R, W>, Fault> {
+        scratch.counts.count(|d| &mut d.attempts);
         scratch.log.reset();
         Ok(Tx {
             store,
             scratch,
             rv: version::load::<H>(&store.clock),
             acquired: 0,
+            access: Access::Ordinary,
             hook: PhantomData,
         })
     }
@@ -144,28 +154,61 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, M: VersionGrou
 }
 
 impl<const N: usize, const R: usize, const W: usize, H: Observer, M: VersionGroups, D: Diagnostics>
-    Attempt for Tx<'_, N, R, W, H, M, D>
+    Tx<'_, N, R, W, H, M, D>
 {
-    fn read(&mut self, slot: usize) -> Result<u32, Fault> {
+    #[inline]
+    fn read_cell<const SINGLE: bool>(&mut self, slot: usize) -> Result<u32, Fault> {
         let fixed = &self.store.fixed;
         let cell = fixed.cells.get(slot).ok_or(Fault::OutOfBounds)?;
         let Scratch { log, counts, .. } = &mut *self.scratch;
-        match log.read_with_scan(slot, || counts.scan())? {
-            Read::Pending(value) => Ok(value),
-            Read::Shared(observation) => {
-                let lock = &fixed.cells[fixed.head(slot)].version;
-                let (value, before) = tl2::sample::<H>(slot, &cell.value, lock, self.rv)?;
-                observation.record(value, before)
-            }
-        }
+        self.access
+            .read::<SINGLE, N, _, _, _>(log, counts, slot, || {
+                tl2::sample::<H>(
+                    slot,
+                    &cell.value,
+                    &fixed.cells[fixed.head(slot)].version,
+                    self.rv,
+                )
+            })
     }
 
-    fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
+    #[inline]
+    fn write_cell<const SINGLE: bool>(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
         if slot >= N {
             return Err(Fault::OutOfBounds);
         }
         let Scratch { log, counts, .. } = &mut *self.scratch;
-        log.write_with_scan(slot, value, (), || counts.scan())
+        self.access
+            .write::<SINGLE, _, _, _>(log, counts, slot, value)
+    }
+}
+
+impl<const N: usize, const R: usize, const W: usize, H: Observer, M: VersionGroups, D: Diagnostics>
+    Attempt for Tx<'_, N, R, W, H, M, D>
+{
+    #[inline]
+    fn begin_read_only(&mut self, elide_log: bool) {
+        self.access
+            .select(&self.scratch.log, &mut self.scratch.counts, elide_log);
+    }
+
+    #[inline]
+    fn read(&mut self, slot: usize) -> Result<u32, Fault> {
+        self.read_cell::<false>(slot)
+    }
+    #[inline]
+    fn read_single(&mut self, slot: usize) -> Result<u32, Fault> {
+        self.scratch.counts.count(|d| &mut d.single_read_hints);
+        self.read_cell::<true>(slot)
+    }
+    #[inline]
+    fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
+        self.write_cell::<false>(slot, value)
+    }
+    #[inline]
+    fn write_after_single(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
+        self.scratch.counts.count(|d| &mut d.single_write_hints);
+        self.write_cell::<true>(slot, value)
     }
 
     fn commit(mut self) -> Result<(), Fault> {
@@ -197,22 +240,25 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, M: VersionGrou
         let limit = version::limit::<H>(limit);
         let wv = tl2::reserve::<H>(&self.store.clock, limit, counts)? << 1;
         counts.validation();
-        for read in log.reads() {
-            counts.scan();
-            let head = fixed.head(read.slot);
-            let word = version::load::<H>(&fixed.cells[head].version);
-            let valid = if word & 1 == 0 {
-                word == read.metadata
-            } else {
-                locks
-                    .binary_search_by_key(&head, |lock| {
-                        counts.scan();
-                        lock.head
-                    })
-                    .is_ok_and(|i| locks[i].old == read.metadata)
-            };
-            if !valid {
-                return Err(Fault::Conflict(ConflictReason::Validation));
+        if !self.access.validate_pair(log, counts, locks[0].old)? {
+            for read in log.reads() {
+                counts.scan();
+                counts.count(|d| &mut d.rechecked_versions);
+                let head = fixed.head(read.slot);
+                let word = version::load::<H>(&fixed.cells[head].version);
+                let valid = if word & 1 == 0 {
+                    word == read.metadata
+                } else {
+                    locks
+                        .binary_search_by_key(&head, |lock| {
+                            counts.scan();
+                            lock.head
+                        })
+                        .is_ok_and(|i| locks[i].old == read.metadata)
+                };
+                if !valid {
+                    return Err(Fault::Conflict(ConflictReason::Validation));
+                }
             }
         }
         // Every logical slot was checked at write time, and every head

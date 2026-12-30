@@ -367,6 +367,10 @@ impl<B: Backend, const R: usize, const W: usize> Context<B, R, W> {
     pub fn new() -> Self {
         Self(B::scratch())
     }
+    /// Snapshot all attempts since the last call to `take_counters`.
+    pub fn specialization_details(&self) -> Option<stm_spi::SpecializationDetails> {
+        B::specialization_details(&self.0)
+    }
     pub fn take_counters(&mut self) -> Option<crate::Counters> {
         B::take_counters(&mut self.0)
     }

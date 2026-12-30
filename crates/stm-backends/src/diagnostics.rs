@@ -1,9 +1,16 @@
 //! Per-worker state selected by backend type. The normal path uses ().
 
-use stm_spi::Counters;
+use stm_spi::{Counters, SpecializationDetails};
 
 pub trait Diagnostics: Default + Send + Sync + 'static {
     const ENABLED: bool;
+
+    #[cfg(any(feature = "ss-stm", feature = "tl2-bounded"))]
+    fn specialization(&self) -> Option<SpecializationDetails> {
+        None
+    }
+    #[cfg(any(feature = "ss-stm", feature = "tl2-bounded"))]
+    fn count(&mut self, _field: impl FnOnce(&mut SpecializationDetails) -> &mut u64) {}
 
     fn cas(&mut self) {}
     fn validation(&mut self) {}
@@ -17,16 +24,45 @@ impl Diagnostics for () {
     const ENABLED: bool = false;
 }
 
-#[derive(Default)]
-pub struct Counts<T = ()> {
+pub struct Counts<T = (), const DETAILS: usize = 0> {
     _detail: T,
+    _specialization: [SpecializationDetails; DETAILS],
     cas: u64,
     validations: u64,
     scans: u64,
 }
 
-impl<T: Default + Send + Sync + 'static> Diagnostics for Counts<T> {
+impl<T: Default, const DETAILS: usize> Default for Counts<T, DETAILS> {
+    fn default() -> Self {
+        Self {
+            _detail: T::default(),
+            _specialization: [SpecializationDetails::default(); DETAILS],
+            cas: 0,
+            validations: 0,
+            scans: 0,
+        }
+    }
+}
+
+// Only TL2 and SS-STM diagnostic variants reserve these counters.
+#[cfg(any(feature = "tl2-bounded", feature = "version-groups"))]
+pub type AccessCounts = Counts<(), 1>;
+
+impl<T: Default + Send + Sync + 'static, const DETAILS: usize> Diagnostics for Counts<T, DETAILS> {
     const ENABLED: bool = true;
+
+    #[cfg(any(feature = "ss-stm", feature = "tl2-bounded"))]
+    fn specialization(&self) -> Option<SpecializationDetails> {
+        self._specialization.first().copied()
+    }
+    #[cfg(any(feature = "ss-stm", feature = "tl2-bounded"))]
+    #[inline]
+    fn count(&mut self, field: impl FnOnce(&mut SpecializationDetails) -> &mut u64) {
+        if let Some(details) = self._specialization.first_mut() {
+            let v = field(details);
+            *v = v.saturating_add(1);
+        }
+    }
 
     #[inline]
     fn cas(&mut self) {
@@ -57,7 +93,7 @@ impl<T: Default + Send + Sync + 'static> Diagnostics for Counts<T> {
 pub mod ss {
     use stm_spi::{ConflictReason, ScanCount, ScanDetails};
 
-    pub type Counts = super::Counts<ScanDetails>;
+    pub type Counts = super::Counts<ScanDetails, 1>;
 
     #[inline]
     fn increment(n: &mut u64) {

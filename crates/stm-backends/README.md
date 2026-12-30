@@ -258,6 +258,41 @@ cargo +stable test --locked -p stm-conformance --test visibility rebase
 読取・コミット時の検証パス（空の検証も含む）、ログ探索と検証で調べた項目を数える。
 整列、書戻し、借用管理はこの走査数に含めない。通常型の作業領域には診断用カウンターを持たない。
 
+## 論文評価用の固定長バックエンド
+
+[実験3・5](../../plan/paper_eval.md) では固定長の `pub shared` に
+`Specialized<B, PF, RO, RW>` を渡す。3引数は独立した真偽値で、ID、共有領域、
+作業領域、再試行時のバックオフは元の方式 B と同じ。構成の識別には3引数も記録する。
+SS-STM の RO と RW には `ss-pair-ro` が必要になる。TL2 で PF は常に無効。
+通常の `Tl2` で共有 DSL の RO と RW は既定で無効にした。
+
+- `GroupedTl2<M>` と `GroupedTl2WithCounters<M>` は `tl2-bounded` と
+  `version-groups` で選べる。M は `GroupedSsStm` と同じ生成型 `__VersionGroups`。
+  [版の割当](../stm-spi/src/lib.rs)は `stm_spi::version_heads::<M>` で照合できる。
+  N セル、代表が G 個なら、使用する版は 8G バイト、確保する版は 8N バイトである。
+  TL2 の共通時計は別に8バイトを占める。
+- [版共有 TL2](src/tl2_grouped.rs) でも読書きの容量 R・W は論理セルごとに数える。
+  ワーカー別に W 個の代表と取得前の版を作業領域に持ち、確定時に代表を整列し重複を除く。
+  書込み先の代表が g 個なら CAS は最大 g + 1 回。整列はロック前に O(W log(W+1))、
+  取得開始後は検証と公開を合わせて O(W + R log(g+1))。同じ代表の別セルを
+  書き込む場合も、既読版と取得前の版を照合する。予約後に検証に失敗すると、
+  代表を元の版で解放し、予約した時刻は消費したままにする。
+- [TL2 の RO](src/tl2.rs) は書込み上限が0の試行で書込ログを探さない。
+  検証済みの読取り上限が R 以下で待機用の記録も不要なら、読取ログも省く。
+  1語ごとに値の前後で版を照合し、未ロックかつ開始時刻以下と確認する。
+  各読取りのログ処理は最悪 O(R+W) から O(1) になる。RW は空のログへの初回登録と、
+  同じ位置への更新を直接処理する。確定時に両ログが同じ1語だけのとき、
+  自己ロックの探索を省き、保存版を直接照合する。条件が崩れれば通常の検証に戻る。
+  いずれも再試行込みの上限は1試行の上限に最大試行数を掛ける。
+- 診断型では `Context::specialization_details()` を `take_counters()` の前に読む。
+  `attempts` に中止を含める。PF は1語以上を先読みした試行数と先読みした語数、
+  RO は TL2 の読取り専用開始数または SS-STM の専用確定数、RW は専用経路で
+  成功した読取りと書込みの数を別々に記録する。RW の分母には失敗や通常経路への切替も含む
+  `single_read_hints` と `single_write_hints` を使う。TL2 の RO が読取ログを省いた場合、
+  その読取りは `unlogged_reads` に数え、RW のログ登録には数えない。
+  `rechecked_versions` は検証で照合した既読版数、`read_registrations` は新規の
+  論理読取項目数を表す。詳細12項目は各8バイトで、通常型には含まれない。
+
 ## 固定長 TL2 の排他保守
 
 `tl2-bounded` の `Tl2` と `Tl2WithCounters` は [`Rebase`](../stm-spi/src/lib.rs) を実装する。
