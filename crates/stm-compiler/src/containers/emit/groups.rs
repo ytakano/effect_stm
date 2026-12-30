@@ -254,7 +254,11 @@ impl Analysis {
                 },
                 // A return is terminal in its verified block. Its caller
                 // separates all continuations except a straight-line join.
-                Step::Param(_) | Step::Index { .. } | Step::Return(_) => Ty::Unit,
+                Step::Param(_)
+                | Step::Index { .. }
+                | Step::Return(_)
+                | Step::LocalDecl(_)
+                | Step::LocalOp { .. } => Ty::Unit,
             };
             self.numbers.push(number);
             self.types.push(ty);

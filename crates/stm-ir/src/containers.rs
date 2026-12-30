@@ -2,7 +2,9 @@
 //! A field is identified by its declaration index. No instruction accepts a
 //! raw offset or a runtime field handle.
 use crate::{CompareOp, Comparison, Definitions, MAX_CELLS, Type, Value};
+mod local;
 mod shared;
+pub use local::{Local, LocalLayout, LocalMethod, MAX_LOCAL_WORDS};
 mod verify;
 pub use crate::hash::container_program_hash as program_hash;
 pub use shared::{Shared, SharedLayout};
@@ -452,6 +454,14 @@ impl Binary {
 #[derive(Debug)]
 pub enum Step {
     Param(usize),
+    /// The only legal position is immediately after all transaction parameters.
+    LocalDecl(Vec<Local>),
+    /// Local identifiers are declaration ordinals, independent of SSA registers.
+    LocalOp {
+        local: usize,
+        method: LocalMethod,
+        operand: Option<usize>,
+    },
     Literal(Value),
     Call(Operation, Vec<usize>),
     Binary(Binary, usize, usize),

@@ -105,8 +105,13 @@ impl<'a> Builder<'a> {
         }
         builder.components = 0;
         builder.active.push(id.clone());
-        (|body: ParseStream| builder.shared_block(body, 0, Block::Function, None))
-            .parse2(f.body.clone())?;
+        (|body: ParseStream| {
+            if !helpers.contains_key(&id) && builder.starts_local(body) {
+                builder.local_declarations(body)?;
+            }
+            builder.shared_block(body, 0, Block::Function, None)
+        })
+        .parse2(f.body.clone())?;
         builder.finish(id, args)
     }
 
@@ -128,6 +133,9 @@ impl<'a> Builder<'a> {
         }
         while !input.is_empty() {
             let span = input.span();
+            if self.starts_local(input) {
+                return Err(input.error("a local block is allowed only once at transaction start"));
+            }
             if input.peek(Token![let]) {
                 input.parse::<Token![let]>()?;
                 let mutable = input.parse::<Option<Token![mut]>>()?.is_some();
@@ -253,6 +261,12 @@ impl<'a> Builder<'a> {
     ) -> Result<usize> {
         let args;
         parenthesized!(args in input);
+        if !self.scratch.is_empty() {
+            return Err(Error::new(
+                span,
+                "or_else cannot be combined with a local block",
+            ));
+        }
         let mut output = None;
         let outer = std::mem::take(&mut self.code);
         let enclosing = std::mem::replace(&mut self.in_alternative, true);

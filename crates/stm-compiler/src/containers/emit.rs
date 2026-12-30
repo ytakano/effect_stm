@@ -2,6 +2,7 @@
 mod dispatch;
 #[cfg(feature = "version-groups")]
 mod groups;
+mod local;
 mod storage;
 use super::{
     Api, Binary, CheckedModule, Kind, Method, Module, Operation, Step, Store, Transaction, Ty,
@@ -128,11 +129,19 @@ pub(super) fn module(checked: CheckedModule, rt: TokenStream, api: Api) -> Token
     let (p, n, d) = m.store.layout();
     let (p, n, d) = (p as usize, n as usize, d as usize);
     let shared = m.shared.is_some();
+    let local_words = m
+        .transactions
+        .iter()
+        .map(|tx| tx.local_words as usize)
+        .max()
+        .unwrap_or(0);
     let txs = m
         .transactions
         .iter()
         .zip(checked.arithmetic)
-        .map(|(tx, arithmetic)| transaction(tx, &m.store, &rt, arithmetic, shared))
+        .map(|(tx, arithmetic)| {
+            transaction(tx, &m.store, &rt, arithmetic, shared, local_words != 0)
+        })
         .collect::<TokenStream>();
     let controls = crate::generate::waiter_controls(&rt, quote!(self.1));
     let rebase = crate::generate::rebase_method(
@@ -203,7 +212,7 @@ pub(super) fn module(checked: CheckedModule, rt: TokenStream, api: Api) -> Token
         };
         #[cfg(not(feature = "version-groups"))]
         let (groups, grouping) = (TokenStream::new(), None);
-        let api = storage::emit(m, &rt, api, &checked.parameter_names, grouping);
+        let api = storage::emit(m, &rt, api, &checked.parameter_names, grouping, local_words);
         let dispatch = dispatch::store(m, &rt);
         return quote! {
             pub mod #name {
@@ -494,6 +503,12 @@ fn step(
             let a = arg(i);
             return quote!(let #dst=self.#a;);
         }
+        Step::LocalDecl(ref locals) => return local::declare(locals),
+        Step::LocalOp {
+            local,
+            method,
+            operand,
+        } => local::operation(local, method, operand),
         Step::Literal(v) => crate::generate::literal(v, quote!(__p)),
         Step::Call(op, ref operands) => call(store, op, operands, metadata.access),
         Step::Index { field, index } => {
@@ -934,6 +949,7 @@ fn transaction(
     rt: &TokenStream,
     arithmetic: Vec<Ty>,
     shared: bool,
+    local_context: bool,
 ) -> TokenStream {
     let name = &tx.name;
     let args = (0..tx.args.len()).map(arg).collect::<Vec<_>>();
@@ -976,7 +992,12 @@ fn transaction(
     let temp = tx.bounds.temp_words;
     let hash = tx.program_hash(store);
     let (hints, finish) = attempt_hooks(tx, store, rt);
-    let context = quote!(__c::Context<<S::Storage as __c::Storage>::Backend,R,W>);
+    let local_words = tx.local_words as usize;
+    let local_bound = shared.then(|| quote!(pub const LOCAL_WORDS:__p::usize=#local_words;));
+    let parts = local_context.then(|| quote!(let (cx, __words) = cx.parts();));
+    let words = (local_words != 0).then(|| quote!(, __words: &mut [__p::u32]));
+    let invoke = local::invoke(tx);
+    let context = quote!(super::Context<<S::Storage as __c::Storage>::Backend,R,W>);
     let report = quote!(__c::Report<#output>);
     let attempt = quote!(<S::Storage as __c::Storage>::Tx<'t, R, W>);
     let choice = !tx.branch_writes.is_empty();
@@ -986,7 +1007,7 @@ fn transaction(
     let watch = quote!(where for<'t> S::Hook:#rt::retry::Watch<#attempt> #run_bound);
     let poll = crate::generate::poll_method(
         rt,
-        quote!(__c::Context<S::Backend,R,W>),
+        quote!(super::Context<S::Backend,R,W>),
         report.clone(),
         quote!(S::Tx<'t, R, W>),
         branch.clone(),
@@ -1011,6 +1032,7 @@ fn transaction(
             pub const READ_BOUND:__p::u32=#reads;
             pub const WRITE_BOUND:__p::u32=#writes;
             pub const TEMP_WORDS:__p::u32=#temp;
+            #local_bound
             pub const PROGRAM_HASH:__p::u64=#hash;
             pub struct Call<'a,S:super::__View>{
                 #scope db:&'a super::__Database<S>,#(#scope #args:#types),*
@@ -1024,11 +1046,12 @@ fn transaction(
             }
             impl<S:super::__View> Call<'_,S> {
                 #[allow(unreachable_code, reason="an inlined DSL helper may abort or retry on every path")]
-                fn body<A:#rt::Attempt #branch,const M:__p::bool>(&self,tx:&mut __c::Tx<'_,A,M>)->__r<#output,__exit<__c::Failure>>{#body}
+                fn body<A:#rt::Attempt #branch,const M:__p::bool>(&self,tx:&mut __c::Tx<'_,A,M> #words)->__r<#output,__exit<__c::Failure>>{#body}
                 fn run_inner<const R:__p::usize,const W:__p::usize,const M:__p::bool>(
                     &self,cx:&mut #context,policy:#rt::Policy
                 )->#rt::retry::Request<#report, <S::Hook as #rt::retry::Admission>::Dependency> #watch {
                     use #rt::__core::option::Option::{None,Some};
+                    #parts
                     let db=&self.db.0;
                     let mut retries=<__c::Retries as #rt::__core::default::Default>::default();
                     loop {
@@ -1040,7 +1063,7 @@ fn transaction(
                                 let before=#rt::retry::Watch::reads(&self.db.1,&attempt);
                                 #hints
                                 let mut tx=__c::Tx::<_,M>::begin(&mut attempt,db,policy);
-                                match self.body(&mut tx){
+                                match #invoke {
                                     __r::Ok(value)=>#rt::retry::Watch::#commit(&self.db.1,attempt).map(|()|value).map_err(__c::Failure::Stm),
                                     __r::Err(exit)=>{
                                         if exit==__exit::Failure(__c::Failure::PoolExhausted){shortage=tx.shortage(db.owner_id());}
@@ -1081,26 +1104,26 @@ fn transaction(
             }
             impl<'a,S:__c::Storage+#rt::segmented::Grow,
                 const R:__p::usize,const W:__p::usize,const MR:__p::usize,const MW:__p::usize>
-                #rt::segmented::GrowthCall<__c::Context<S::Backend,R,W>,MR,MW> for Call<'a,S>
+                #rt::segmented::GrowthCall<super::Context<S::Backend,R,W>,MR,MW> for Call<'a,S>
             #growth_bound
             {
                 type Manager=S::Manager<MR,MW>;
                 type Output=S::Output<'a,__c::Report<#output>>;
-                fn submit(self,cx:&mut __c::Context<S::Backend,R,W>,policy:#rt::Policy,
+                fn submit(self,cx:&mut super::Context<S::Backend,R,W>,policy:#rt::Policy,
                     manager:&mut Self::Manager,growth:#rt::segmented::GrowthPolicy)->Self::Output{
                     self.db.0.grow::<_,MR,MW>(||self.run(cx,policy),manager,growth)
                 }
             }
             impl<'a,S:__c::Storage,const __Q:__p::usize,__Port:#rt::spi::WaitPort<{__Q}>,
                 const R:__p::usize,const W:__p::usize,const MR:__p::usize,const MW:__p::usize>
-                #rt::segmented::GrowthCall<__c::Context<S::Backend,R,W>,MR,MW>
+                #rt::segmented::GrowthCall<super::Context<S::Backend,R,W>,MR,MW>
                 for Call<'a,super::__Waiting<S,__Port,{__Q}>>
             where S:#rt::segmented::WaitGrow<#rt::WaitRegistry<__Port,{__Q}>>,
                 for<'t> S::Tx<'t,R,W>:#rt::AttemptLog #branch
             {
                 type Manager=S::Manager<MR,MW>;
                 type Output=S::Output<'a,__c::Report<#output>>;
-                fn submit(self,cx:&mut __c::Context<S::Backend,R,W>,policy:#rt::Policy,
+                fn submit(self,cx:&mut super::Context<S::Backend,R,W>,policy:#rt::Policy,
                     manager:&mut Self::Manager,growth:#rt::segmented::GrowthPolicy)->Self::Output{
                     self.db.0.wait_grow::<_,MR,MW>(&self.db.1,||self.run(cx,policy),manager,growth)
                 }

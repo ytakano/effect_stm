@@ -3,7 +3,9 @@
 //! models logical limits and shared pool capacity, not backend conflicts,
 //! generation counters, log sizes or the cost of accessing physical words.
 
+mod local;
 use super::FloatOp;
+use local::Scratch;
 use std::collections::{BTreeMap, VecDeque};
 use stm_ir::{
     CompareOp, Comparison, Definitions, StructDef, Type, Value as Literal,
@@ -647,6 +649,7 @@ struct Scope {
     depth: usize,
     loop_depth: usize,
     can_break: bool,
+    in_helper: bool,
 }
 
 enum Exit {
@@ -662,6 +665,8 @@ enum Exit {
 pub struct Model<'a> {
     schema: &'a Store,
     fields: Vec<Field>,
+    // Only the unpublished copy holds local state.
+    scratch: Vec<Scratch>,
     symbols: u64,
     published: u32,
 }
@@ -688,6 +693,7 @@ impl<'a> Model<'a> {
             schema,
             fields,
             symbols: 0,
+            scratch: Vec::new(),
             published: schema
                 .shared_layout()
                 .map_or(0, |layout| layout.initial_segments),
@@ -897,6 +903,9 @@ impl<'a> Model<'a> {
         else {
             return Err(Failure::Invalid.into());
         };
+        if pending.scratch.iter().any(Scratch::pending) {
+            return Err(Failure::Limit.into());
+        }
         self.fields = pending.fields;
         Ok(value)
     }
@@ -919,7 +928,7 @@ impl<'a> Model<'a> {
         };
         let defs = self.schema.definitions();
         for step in code {
-            if !matches!(step, Step::Param(_)) {
+            if !matches!(step, Step::Param(_) | Step::LocalDecl(_)) {
                 observer.tick()?;
             }
             let reg = |i: usize| regs.get(i).ok_or(Failure::Invalid);
@@ -929,6 +938,39 @@ impl<'a> Model<'a> {
                     *signature.get(*i).ok_or(Failure::Invalid)?,
                     inputs[*i].clone(),
                 ),
+                Step::LocalDecl(locals) => {
+                    if scope.depth != 0
+                        || self.schema.shared_layout().is_none()
+                        || regs.len() != signature.len()
+                        || !code[..regs.len()]
+                            .iter()
+                            .enumerate()
+                            .all(|(i, step)| matches!(step, Step::Param(p) if *p == i))
+                    {
+                        return Err(Failure::Invalid.into());
+                    }
+                    let layout =
+                        stm_ir::containers::LocalLayout::checked(locals).ok_or(Failure::Invalid)?;
+                    for _ in 0..layout.ticks {
+                        observer.tick()?;
+                    }
+                    self.scratch = locals.iter().map(Scratch::new).collect();
+                    unit
+                }
+                Step::LocalOp {
+                    local,
+                    method,
+                    operand,
+                } => {
+                    if scope.in_helper {
+                        return Err(Failure::Invalid.into());
+                    }
+                    let arg = operand.map(|i| reg(i)?.1.word()).transpose()?;
+                    self.scratch
+                        .get_mut(*local)
+                        .ok_or(Failure::Invalid)?
+                        .apply(*method, arg)?
+                }
                 Step::Literal(lit) => match *lit {
                     Literal::Constant(n) => (WORD, Value::U32(n)),
                     Literal::Bool(b) => (BOOL, Value::Bool(b)),
@@ -1108,6 +1150,7 @@ impl<'a> Model<'a> {
                 Step::Inline { body, output } => {
                     let base = regs.len();
                     let nested = Scope {
+                        in_helper: true,
                         can_break: false,
                         ..nested
                     };
@@ -1123,7 +1166,7 @@ impl<'a> Model<'a> {
                     right,
                     output,
                 } => {
-                    if self.schema.shared_layout().is_none() {
+                    if self.schema.shared_layout().is_none() || !self.scratch.is_empty() {
                         return Err(Failure::Invalid.into());
                     }
                     let base = regs.len();

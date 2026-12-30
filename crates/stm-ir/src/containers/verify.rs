@@ -135,6 +135,7 @@ pub const BRANCH_FRAME_WORDS: u32 = 14;
 #[derive(Debug)]
 pub struct Emission {
     pub bounds: Bounds,
+    pub local_words: u32,
     pub arithmetic: Vec<Ty>,
     /// One entry per OrElse, before its nested alternatives.
     pub branch_writes: Vec<u32>,
@@ -149,6 +150,7 @@ struct Savepoint {
 
 struct Verifier<'a> {
     store: &'a Store,
+    locals: &'a [Local],
     values: Values,
     types: Vec<Ty>,
     constants: Vec<ConstantValue>,
@@ -243,6 +245,7 @@ impl Store {
         };
         let mut v = Verifier {
             store: self,
+            locals: &[],
             values: Values {
                 definitions: self.definitions.clone(),
                 ..Values::default()
@@ -270,11 +273,26 @@ impl Store {
             }
         }
         v.components = 0;
+        let mut body = &code[args.len()..];
+        let mut local = LocalLayout::default();
+        if let Some((Step::LocalDecl(declarations), rest)) = body.split_first() {
+            self.shared_layout()?;
+            local = LocalLayout::checked(declarations)?;
+            v.locals = declarations;
+            v.instructions += 1;
+            v.push(&body[0], Ty::Unit, None)?;
+            body = rest;
+        }
         let start = Path(Some(Bounds {
+            ticks: local.ticks,
             reads: u32::from(self.shared_layout().is_none_or(|l| l.growable.is_some())),
             ..Bounds::default()
         }));
-        let mut paths = v.function(&code[args.len()..], output, start, 0)?.returns;
+        let mut paths = v.function(body, output, start, 0)?.returns;
+        // Branch rollback cannot restore local state, even across an inlined call.
+        if !v.locals.is_empty() && !v.savepoints.is_empty() {
+            return None;
+        }
         paths.include_path(v.stops);
         let mut bounds = paths.0?;
         bounds.reads = bounds.reads.min(cells);
@@ -292,8 +310,10 @@ impl Store {
         bounds.temp_words = bounds
             .temp_words
             .checked_add(v.register_words)?
+            .checked_add(local.temp_words)?
             .checked_add(saved.into_iter().max().unwrap_or(0))?;
         Some(Emission {
+            local_words: local.words,
             bounds,
             arithmetic: v.arithmetic,
             branch_writes,
@@ -485,7 +505,18 @@ impl Verifier<'_> {
             }
             let mut inline = None;
             let ty = match *step {
-                Step::Param(_) => return None,
+                Step::Param(_) | Step::LocalDecl(_) => return None,
+                Step::LocalOp {
+                    local,
+                    method,
+                    operand,
+                } => {
+                    let ty = match operand {
+                        Some(i) => Some(self.reg(i)?),
+                        None => None,
+                    };
+                    self.locals.get(local)?.verify(method, ty)?
+                }
                 Step::Index { field, index } => {
                     self.expect(index, WORD)?;
                     let Kind::Value(_, Some(n)) = self.store.fields.get(field)?.kind else {
@@ -571,7 +602,9 @@ impl Verifier<'_> {
                     Ty::Unit
                 }
                 Step::Inline { ref body, output } => {
+                    let outer = std::mem::take(&mut self.locals);
                     let helper = self.function(body, output, path, depth + 1)?;
+                    self.locals = outer;
                     path = helper.returns;
                     inline = Some(helper.constant);
                     output

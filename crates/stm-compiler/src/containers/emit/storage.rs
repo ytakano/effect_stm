@@ -70,7 +70,13 @@ pub(super) fn emit(
     api: Api,
     parameters: &[Vec<Ident>],
     grouping: Option<bool>,
+    local_words: usize,
 ) -> TokenStream {
+    let context = if local_words == 0 {
+        quote!(__c::Context<B,R,W>)
+    } else {
+        quote!(__c::LocalContext<B,R,W,LOCAL_WORDS>)
+    };
     let store = &m.store;
     let shape = store.shared_layout().unwrap();
     let hosted = shape.growable.is_some();
@@ -252,7 +258,8 @@ pub(super) fn emit(
         pub const READ_BOUND:__p::usize = #reads;
         pub const WRITE_BOUND:__p::usize = #writes;
         pub type Context<B,const R:__p::usize=READ_BOUND,const W:__p::usize=WRITE_BOUND>
-            = __c::Context<B,R,W>;
+            = #context;
+        pub const LOCAL_WORDS:__p::usize = #local_words;
         pub struct Initial { #(#fields,)* }
         #default_impl
         #encoder

@@ -1,0 +1,66 @@
+//! Borrow disjoint worker slices for exactly one call to the attempt body.
+use super::*;
+use stm_ir::containers::{Local, LocalLayout, LocalMethod};
+
+fn view(index: usize) -> Ident {
+    format_ident!("__local{index}")
+}
+
+pub(super) fn declare(locals: &[Local]) -> TokenStream {
+    let ticks = LocalLayout::checked(locals)
+        .expect("verified local layout")
+        .ticks;
+    let init = locals.iter().enumerate().map(|(i, &local)| {
+        let name = view(i);
+        let words = local.words() as usize;
+        let new = match local {
+            Local::Queue(_) => quote!(__c::LocalQueue::new(__slice)),
+            Local::BitSet(n) => quote!(__c::LocalBitSet::new(__slice, #n)),
+        };
+        quote! {
+            let (__slice, __words) = __words.split_at_mut(#words);
+            #[allow(unused_mut, reason="a DSL local may only be queried")]
+            let mut #name = #new?;
+        }
+    });
+    quote! {
+        tx.ticks(#ticks)?;
+        #(#init)*
+    }
+}
+
+pub(super) fn operation(index: usize, method: LocalMethod, operand: Option<usize>) -> TokenStream {
+    let name = view(index);
+    let arg = operand.map(reg);
+    let method = match method {
+        LocalMethod::PushBack => ident("push_back"),
+        LocalMethod::PopFront => ident("pop_front"),
+        LocalMethod::Len => ident("len"),
+        LocalMethod::IsEmpty => ident("is_empty"),
+        LocalMethod::Clear => ident("clear"),
+        LocalMethod::Contains => ident("contains"),
+        LocalMethod::Insert => ident("insert"),
+        LocalMethod::Remove => ident("remove"),
+    };
+    quote!(#name.#method(#arg)?)
+}
+
+// Check successful early and final returns in a single place, after all
+// mutable views have expired and before the attempt can commit.
+pub(super) fn invoke(tx: &Transaction) -> TokenStream {
+    let Some(Step::LocalDecl(locals)) = tx.code.get(tx.args.len()) else {
+        return quote!(self.body(&mut tx));
+    };
+    let mut offset = 0usize;
+    let mut checks = TokenStream::new();
+    for local in locals {
+        let end = offset + local.words() as usize;
+        if let Local::Queue(_) = local {
+            checks.extend(quote!(__c::LocalQueue::finish(&__words[#offset..#end])?;));
+        }
+        offset = end;
+    }
+    let finish =
+        (!checks.is_empty()).then(|| quote!(.and_then(|value| { #checks __r::Ok(value) })));
+    quote!(self.body(&mut tx, __words) #finish)
+}
