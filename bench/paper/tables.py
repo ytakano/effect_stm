@@ -15,7 +15,8 @@ NA = r"\na"
 VARIATION = {
     "labyrinth": (("reroutes", "再探索回数"), ("path_points", "経路点数"),
                   ("copy_grid", r"格子複製率 (\%)")),
-    "yada": (("restarts", "再探索回数"), ("success", "細分化回数"), ("reserved", "予約済みスロット数")),
+    "yada": (("restarts", "領域候補の棄却回数"), ("success", "細分化回数"),
+             ("reserved", "予約済みスロット数")),
     "vacation": (("booked", "成立予約数"), ("canceled", "取消予約数"),
                  ("remaining_bookings", "残存予約数")),
 }

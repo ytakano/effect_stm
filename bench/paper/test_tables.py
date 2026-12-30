@@ -58,6 +58,7 @@ class Tables(unittest.TestCase):
             out = render(base)
             self.assertEqual(len(out), 14)
             self.assertIn("経路点数 & 182,136 & 182,136 & 182,136 & 182,136", out["variation"])
+            self.assertIn("Yada & 領域候補の棄却回数 & 5 & 5 & 5 & 5", out["variation"])
             self.assertIn("細分化回数 & 18.5 & 18.5 & 18.5 & 18.5", out["variation"])
             self.assertIn("予約済みスロット数 & 2,000,000", out["variation"])
             self.assertIn(r"成立予約数 & 100 & 100 & \na & \na", out["variation"])
@@ -111,7 +112,7 @@ class Tables(unittest.TestCase):
         out = variation_table(variation_records(completed, rows))
         self.assertIn("Labyrinth & 再探索回数 & 1.5 & 5 & 0 & 9", out)
         self.assertIn(r"格子複製率 (\%) & 40.000 & 10.000 & 0.000 & 50.000", out)
-        self.assertIn(r"Yada & 再探索回数 & \na & \na & \na & \na", out)
+        self.assertIn(r"Yada & 領域候補の棄却回数 & \na & \na & \na & \na", out)
 
     def test_labyrinth_breakdown_has_five_integer_counts_summing_to_requests(self):
         item = dict(engine="ss", workers=7, rep=1, phase="study", figure=2, app="labyrinth")
