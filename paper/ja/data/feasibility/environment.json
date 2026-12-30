@@ -1,0 +1,228 @@
+{
+  "audit": {
+    "recording": {
+      "cases": "23af5fb16141a939eaaf4607c9c5af001790c252cd303b9e5eb05b44cef5dc28",
+      "lock_rejection": true,
+      "windows": 288
+    },
+    "symbols": {
+      "assembly": "d0665d4da058f82bcfab517cab900c656aef21ec8a04f5af35e8bbb1e4b3ca99",
+      "directly_called": 112,
+      "dispatchers": {
+        "bayes": 18,
+        "genome": 14,
+        "intruder": 12,
+        "kmeans": 16,
+        "labyrinth": 16,
+        "ssca2": 12,
+        "vacation": 10,
+        "yada": 14
+      },
+      "entries": {
+        "bayes": 18,
+        "genome": 16,
+        "intruder": 16,
+        "kmeans": 18,
+        "labyrinth": 18,
+        "ssca2": 18,
+        "vacation": 18,
+        "yada": 16
+      },
+      "map": "a4e145bbc8342cfcbf8c4847cf8da0d7b6bf40965e87757f1a7ae7e9b4198076",
+      "nm": "bbb233da0bd240d2c94c026a07fb430da8743d3adc956c72405d5579b38a7dfa",
+      "runtime": "b7f59fb723ca5722ed295be8867c29f56378a6dd78a14c1577b48e2fc016c6f3",
+      "tsc_sequences": 1279
+    }
+  },
+  "binary": "e5c8899f905dba8b3f495f748120a1582ad78b60333736f6c4cb2ff062bc8a67",
+  "build": "f1ee1e3aa90d9f7e54efeacb502552a1eb9f30f85138cdfb3e2c3e85208aae67",
+  "cargo": "cargo 1.99.1 (5f94df478 2026-08-27)",
+  "cargo_toml": "7e4e0f8647a1d77ecf852bd85f0cb5c920861297815f7a8090cf97ec408886c7",
+  "cpu": {
+    "affinity": [
+      0
+    ],
+    "amd_pstate": "active",
+    "clocksource": "hpet",
+    "cmdline": "nosmt isolcpus=domain,managed_irq,2,4,6,8,10,12,14 nohz_full=2,4,6,8,10,12,14 irqaffinity=0 systemd.unit=multi-user.target systemd.mask=irqbalance.service systemd.mask=power-profiles-daemon.service",
+    "default_smp_affinity": "0001",
+    "errors": [],
+    "isolated": "2,4,6,8,10,12,14",
+    "model": "AMD Ryzen 9 5900HX with Radeon Graphics",
+    "nohz_full": "2,4,6,8,10,12,14",
+    "numa_online": "0",
+    "ok": true,
+    "online": "0,2,4,6,8,10,12,14",
+    "policies": {
+      "0": {
+        "affected_cpus": "0",
+        "energy_performance_preference": "performance",
+        "scaling_driver": "amd-pstate-epp",
+        "scaling_governor": "performance",
+        "scaling_max_freq": "3200000",
+        "scaling_min_freq": "3200000"
+      },
+      "10": {
+        "affected_cpus": "10",
+        "energy_performance_preference": "performance",
+        "scaling_driver": "amd-pstate-epp",
+        "scaling_governor": "performance",
+        "scaling_max_freq": "3200000",
+        "scaling_min_freq": "3200000"
+      },
+      "12": {
+        "affected_cpus": "12",
+        "energy_performance_preference": "performance",
+        "scaling_driver": "amd-pstate-epp",
+        "scaling_governor": "performance",
+        "scaling_max_freq": "3200000",
+        "scaling_min_freq": "3200000"
+      },
+      "14": {
+        "affected_cpus": "14",
+        "energy_performance_preference": "performance",
+        "scaling_driver": "amd-pstate-epp",
+        "scaling_governor": "performance",
+        "scaling_max_freq": "3200000",
+        "scaling_min_freq": "3200000"
+      },
+      "2": {
+        "affected_cpus": "2",
+        "energy_performance_preference": "performance",
+        "scaling_driver": "amd-pstate-epp",
+        "scaling_governor": "performance",
+        "scaling_max_freq": "3200000",
+        "scaling_min_freq": "3200000"
+      },
+      "4": {
+        "affected_cpus": "4",
+        "energy_performance_preference": "performance",
+        "scaling_driver": "amd-pstate-epp",
+        "scaling_governor": "performance",
+        "scaling_max_freq": "3200000",
+        "scaling_min_freq": "3200000"
+      },
+      "6": {
+        "affected_cpus": "6",
+        "energy_performance_preference": "performance",
+        "scaling_driver": "amd-pstate-epp",
+        "scaling_governor": "performance",
+        "scaling_max_freq": "3200000",
+        "scaling_min_freq": "3200000"
+      },
+      "8": {
+        "affected_cpus": "8",
+        "energy_performance_preference": "performance",
+        "scaling_driver": "amd-pstate-epp",
+        "scaling_governor": "performance",
+        "scaling_max_freq": "3200000",
+        "scaling_min_freq": "3200000"
+      }
+    },
+    "product": "HX90",
+    "smt_active": "0",
+    "smt_control": "off",
+    "topology": {
+      "0": {
+        "core_id": "0",
+        "physical_package_id": "0"
+      },
+      "10": {
+        "core_id": "5",
+        "physical_package_id": "0"
+      },
+      "12": {
+        "core_id": "6",
+        "physical_package_id": "0"
+      },
+      "14": {
+        "core_id": "7",
+        "physical_package_id": "0"
+      },
+      "2": {
+        "core_id": "1",
+        "physical_package_id": "0"
+      },
+      "4": {
+        "core_id": "2",
+        "physical_package_id": "0"
+      },
+      "6": {
+        "core_id": "3",
+        "physical_package_id": "0"
+      },
+      "8": {
+        "core_id": "4",
+        "physical_package_id": "0"
+      }
+    }
+  },
+  "features_sha256": "b0f3d6199cd6fd7e5345fb8e7b272a1e7f056b12792c678d58a28fde3893ba54",
+  "input_files": {
+    "kmeans/inputs/random-n65536-d32-c16.txt": "977b0132992122a1bc61abeac649b58a210cfe1dcc32be744b3cd0b168b0a302",
+    "labyrinth/inputs/random-x512-y512-z7-n512.txt": "95b975b90ff7790bcfa46c38c6cd0bf5380407451a385016837ffbf842f1c3e7",
+    "yada/inputs/ttimeu10000.2.ele": "dbd423fbd164c2137f0d14fd2bf9a02541add5562183e80eeedcae0c07111e15",
+    "yada/inputs/ttimeu10000.2.node": "65b56821810591b8875a636ad7e400888e8b3df1e3f1d40d2c07d22d0d3d2acf",
+    "yada/inputs/ttimeu10000.2.poly": "6b52990713cf0ea58e499b59adc0734a06b2061b47ae10a86ff7e80650c8de33",
+    "yada/inputs/ttimeu1000000.2.ele": "3e8befca496fb3b59ff7c858c4ca88cb769fdb102579a69008c405b5d0911292",
+    "yada/inputs/ttimeu1000000.2.node": "5258436e17b9618c9455f11ab5358ad326d16eafa3b3decb956d5ce62cd3aa0d",
+    "yada/inputs/ttimeu1000000.2.poly": "729e4895e408bac10ec1d8cf5447923bd40ae08652e24136982f2a9340411e9c"
+  },
+  "lock": "50aa55242e6467166460a28c014f2c36356b5ed73107b5487d90e4ebff1d48a3",
+  "map": "a4e145bbc8342cfcbf8c4847cf8da0d7b6bf40965e87757f1a7ae7e9b4198076",
+  "profile": "paper",
+  "python": "3.12.3",
+  "revision": "a3535195ccdbe0a1d8650c5ad7a678ac29a84009",
+  "runtime_sha256": "b7f59fb723ca5722ed295be8867c29f56378a6dd78a14c1577b48e2fc016c6f3",
+  "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)\nbinary: rustc\ncommit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67\ncommit-date: 2026-10-13\nhost: x86_64-unknown-linux-gnu\nrelease: 1.99.1\nLLVM version: 23.1.1\n",
+  "schedule_sha256": "5fc3ba688a9818fa56ff26aca44fbd34d8ea2d01fd27233ef0426c7f042c0992",
+  "sessions": [
+    {
+      "available": "tsc hpet acpi_pm",
+      "bios": "5.19",
+      "cause": "start",
+      "cgroup_limits": [
+        {
+          "cpu.max": "max 100000"
+        },
+        {
+          "cpu.max": "max 100000"
+        },
+        {
+          "cpu.max": "max 100000"
+        },
+        {
+          "cpu.max": "max 100000",
+          "cpuset.cpus.effective": "0,2,4,6,8,10,12,14"
+        },
+        {
+          "cpuset.cpus.effective": "0,2,4,6,8,10,12,14"
+        }
+      ],
+      "final": {
+        "ok": true,
+        "swap_pages": {
+          "pswpin": 31431,
+          "pswpout": 149797
+        },
+        "tctl_millidegrees_c": "51875",
+        "utc": "2026-12-30T10:51:40.772781+00:00"
+      },
+      "kernel": "6.8.0-155-generic",
+      "mem_total": "MemTotal:       65249112 kB",
+      "microcode": "0xa500012",
+      "os": "Ubuntu 24.04.5 LTS",
+      "session": "d8c0d353eb45fb9f7ed78fb53abe7515474c1768dd4de43a52924bea2cd17296",
+      "swap_pages": {
+        "pswpin": 31430,
+        "pswpout": 149797
+      },
+      "tctl_millidegrees_c": "47250",
+      "utc": "2026-12-30T10:34:37.936617+00:00"
+    }
+  ],
+  "source": "9222e2707e598448d90112991a3a90544469d4b4",
+  "stage": "pilot",
+  "target": "x86_64-unknown-linux-gnu",
+  "timeouts": {}
+}
