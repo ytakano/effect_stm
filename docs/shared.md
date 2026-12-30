@@ -307,15 +307,17 @@ fn main() -> Result<(), Failure> {
 - 容量を超える追加は `Failure::Full`、空からの取り出しは `Failure::Empty`、
   範囲外は `Failure::Stm(Fault::OutOfBounds)`。配列は当初から長さ N で全要素が0、
   `Vec` は空から始まり `get` と `set` の添字は現在の長さ未満に限る。
-- 1取引で最大32個、合計65,536語まで使える。取引ごとの `LOCAL_WORDS` の最大値がモジュールの
+- 1取引で最大32個、合計65,536語まで使える。`local` を使うモジュールでは取引ごとの `LOCAL_WORDS` の最大値がモジュールの
   `LOCAL_WORDS` である。これだけの領域をワーカーの `Context` に埋め込む。
   スタックに置く場合は、ログ、アラインメント、関数の一時領域も含めてサイズを確認する。
 - 物理領域は再利用し、論理状態は競合、明示中止、条件待ち、委譲を含め毎試行で初期化する。
+  長さで無効化した要素は物理的には消去しない。作業領域の配列は非公開で、
   ローカルな容器自身や内部参照を引数、共有値、戻り値にすることはできない。
   操作結果の値は取引内で使える。`or_else` は補助関数を介した場合も `local` と同じ取引では使えない。
 
-[辺を削除した後の到達判定](../crates/stm-conformance/tests/shared_search.rs)と
-[最短距離の計算・連結成分の付け替え](../crates/stm-workloads/src/search.rs)も参照。
+[辺を削除した後の到達判定](../crates/stm-conformance/tests/shared_search.rs)、
+[最短距離の計算・連結成分の付け替え](../crates/stm-workloads/src/search.rs)、
+[初期化時間とピークメモリの実測](shared_search_validation.md)も参照。
 
 ## 8・16ビット整数
 
@@ -702,6 +704,8 @@ assert_eq!((run.user.result, run.user.role), (Ok(1), Role::Solo));
 - `Context<B>` の読取・書込容量はモジュール内でそれぞれ最大の `READ_BOUND` と `WRITE_BOUND`。
   ワーカー数 P に対するログ領域は O(P×(R+W))。計測などで `Context<B,R,W>` と明記するときは、
   実行する全取引の上限を満たすことを確認する。管理取引には `growth_bounds()`、`trim_bounds(k)` を使う。
+- `local` があれば、上記のログとは別に全ワーカーで 4×P×`LOCAL_WORDS` バイトの配列を持つ。
+  [型ごとの語数と初期化費用](#試行だけに使う作業領域)を参照。
 - 直接実行の `worker()` は各取引の `K`、委譲版はモジュール内の最大 `K` を命令予算にする。`Policy::max_attempts` の命令予算は初期値が256で、
   取引の `K` 以上なら逐次の残量検査を省き、未満なら実行経路に従って消費する。
   `run_metered` は常に残量を検査する。`TEMP_WORDS` は値変換、レジスタ、分岐の退避領域の保守的な語数で、
