@@ -19,3 +19,7 @@ pub use priority_transactions::priority;
 #[path = "calibration.rs"]
 mod calibration_transactions;
 pub use calibration_transactions::calibration;
+
+#[path = "search.rs"]
+mod search_transactions;
+pub use search_transactions::search;
