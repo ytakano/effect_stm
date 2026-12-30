@@ -4,9 +4,10 @@ import gzip
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from .archive import check_decision, inspect, packed, read, save, sha, specification
-from .runner import decide, frequencies, health
+from .runner import KernelMonitor, decide, frequencies, health
 from .schedule import schedule
 from .test_stats import row
 from .verify import COUNT_KEYS, full_size, validate
@@ -137,6 +138,17 @@ class Journal(unittest.TestCase):
                        dict(available="tsc"), dict(boot=""), dict(current="tsc")):
             with self.assertRaisesRegex(ValueError, "HPET"):
                 health(info | change)
+
+    def test_kernel_cursor_never_hides_new_messages(self):
+        monitor = KernelMonitor()
+        with patch("bench.paper.runner.clock_info", side_effect=lambda log: dict(journal=log)), \
+                patch("bench.paper.runner.command", side_effect=[
+                    b"-- cursor: a", b"one", b"-- cursor: a", b"-- cursor: b", b"two", b""]):
+            self.assertEqual(monitor.read()["journal"], "one")
+            self.assertEqual(monitor.read()["journal"], "one")
+            self.assertEqual(monitor.read()["journal"], "two")
+            with self.assertRaisesRegex(ValueError, "cursor"):
+                monitor.read()
 
     def test_pilot_only_settings(self):
         records = {i: dict(item=item, row=row(i+1) | {"status": "complete"})

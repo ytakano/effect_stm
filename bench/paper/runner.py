@@ -28,14 +28,36 @@ def utc():
     return datetime.now(timezone.utc).isoformat()
 
 
-def kernel_log():
-    log = command("journalctl", "--boot", "--dmesg", "--quiet", "--no-pager",
-                  "--output=short-monotonic", "--grep=clocksource|[Tt][Ss][Cc].*unstable",
-                  "--lines=256", "--reverse").decode()
+def clock_info(log):
     base = Path("/sys/devices/system/clocksource/clocksource0")
     return dict(journal=log, boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
                 available=(base/"available_clocksource").read_text().strip(),
                 current=(base/"current_clocksource").read_text().strip())
+
+
+def kernel_log():
+    return clock_info(command("journalctl", "--boot", "--dmesg", "--quiet", "--no-pager",
+                              "--output=short-monotonic", "--grep=clocksource|[Tt][Ss][Cc].*unstable",
+                              "--lines=256", "--reverse").decode())
+
+
+class KernelMonitor:
+    """Read all relevant kernel messages on any change, including the first check."""
+    def __init__(self):
+        self.cursor = None
+        self.log = None
+
+    def read(self):
+        # Read the cursor first. An intervening kernel entry will be
+        # noticed by this full read or at the next boundary, or both.
+        last = command("journalctl", "--boot", "--dmesg", "--quiet", "--no-pager",
+                       "--output=cat", "--lines=1", "--show-cursor").splitlines()
+        require(last and last[-1].startswith(b"-- cursor: ") and len(last[-1]) > 11,
+                "missing kernel cursor")
+        if self.cursor != last[-1]:
+            self.log = kernel_log()["journal"]
+            self.cursor = last[-1]
+        return clock_info(self.log)
 
 
 def health(info):
@@ -198,6 +220,7 @@ def run(base, stage, limit, progress):
     require(not any((root/"failure").glob("*.gz")), "inspect the terminal failure first")
     require(len(invalid[start]) < 4, "retake limit")
     sid, data = session(root, binary, series, invalid[start][-1] if invalid[start] else "start")
+    monitor = KernelMonitor()
     try:
         for index in range(start, stop):
             item = plan[index]
@@ -206,7 +229,7 @@ def run(base, stage, limit, progress):
                 t0 = time.monotonic_ns()
                 attempt = len(invalid[index])+1
                 require(attempt <= 4, "retake limit")
-                require(check() == m["cpu"] and kernel_log() == data["watchdog"], "preflight changed")
+                require(check() == m["cpu"] and monitor.read() == data["watchdog"], "preflight changed")
                 rec = dict(ordinal=ordinal, item=item, attempt=attempt, series=series, session=sid,
                            utc=utc())
                 if stage == "pilot":
@@ -220,7 +243,7 @@ def run(base, stage, limit, progress):
                         rec["mhz"] = frequencies(rec["before_cppc"], rec["after_cppc"])
                     validate(row, spec, stage == "diagnostic")
                     remember(hashes, row)
-                    after, log = hx90.check(clocksource="hpet"), kernel_log()
+                    after, log = hx90.check(clocksource="hpet"), monitor.read()
                     if after != m["cpu"] or log != data["watchdog"]:
                         rec.update(postflight=after, kernel=log, original_error=row["clock_error"])
                         row.update(status="environment", clock_error="postflight changed")
