@@ -43,6 +43,61 @@ pub trait VersionGroups: Send + Sync + 'static {
     const NODE_HEADS: &'static [usize] = &[];
 }
 
+/// Populate the initially unassigned (u32::MAX) head field of each cell.
+#[doc(hidden)]
+pub fn assign_version_heads<M: VersionGroups, T>(cells: &mut [T], get: fn(&mut T) -> &mut u32) {
+    const UNASSIGNED: u32 = u32::MAX;
+    let n = cells.len();
+    // Reserve the sentinel even for explicit self assignments. If the
+    // indices cannot fit, the fixed prefix keeps the identity mapping.
+    if n > u32::MAX as usize {
+        return;
+    }
+    for &(slot, head) in M::FIXED {
+        if head < n
+            && let Some(cell) = cells.get_mut(slot).map(get)
+            && *cell == UNASSIGNED
+        {
+            *cell = head as u32;
+        }
+    }
+    for family in M::FAMILIES {
+        for row in 0..family.rows.min(n) {
+            let mut head = UNASSIGNED;
+            for &(base, stride) in family.columns {
+                let Some(slot) = row.checked_mul(stride).and_then(|i| base.checked_add(i)) else {
+                    continue;
+                };
+                if let Some(cell) = cells.get_mut(slot).map(get)
+                    && *cell == UNASSIGNED
+                {
+                    if head == UNASSIGNED {
+                        head = slot as u32;
+                    }
+                    *cell = head;
+                }
+            }
+        }
+    }
+}
+
+/// Fill a fixed-store inspection buffer with the physical version index
+/// for each logical slot. Return false without changes if indices cannot
+/// be represented. In that case the backend uses the identity mapping.
+pub fn version_heads<M: VersionGroups>(heads: &mut [u32]) -> bool {
+    if heads.len() > u32::MAX as usize {
+        return false;
+    }
+    heads.fill(u32::MAX);
+    assign_version_heads::<M, _>(heads, |head| head);
+    for (i, head) in heads.iter_mut().enumerate() {
+        if *head == u32::MAX {
+            *head = i as u32;
+        }
+    }
+    true
+}
+
 /// The stage at which an attempt encountered contention.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConflictReason {

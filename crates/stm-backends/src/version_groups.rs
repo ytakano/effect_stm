@@ -28,43 +28,8 @@ impl<const N: usize, M: VersionGroups> Store<N, M> {
             _identity: 0,
             map: PhantomData,
         };
-        store.assign_heads();
+        stm_spi::assign_version_heads::<M, _>(&mut store.cells, |cell| &mut cell.head);
         store
-    }
-
-    fn assign_heads(&mut self) {
-        // Reserve the sentinel even for explicit self assignments. If the
-        // indices cannot fit, the fixed prefix keeps the identity mapping.
-        if N > u32::MAX as usize {
-            return;
-        }
-        for &(slot, head) in M::FIXED {
-            if head < N
-                && let Some(cell) = self.cells.get_mut(slot)
-                && cell.head == UNASSIGNED
-            {
-                cell.head = head as u32;
-            }
-        }
-        for family in M::FAMILIES {
-            for row in 0..family.rows.min(N) {
-                let mut head = UNASSIGNED;
-                for &(base, stride) in family.columns {
-                    let Some(slot) = row.checked_mul(stride).and_then(|i| base.checked_add(i))
-                    else {
-                        continue;
-                    };
-                    if let Some(cell) = self.cells.get_mut(slot)
-                        && cell.head == UNASSIGNED
-                    {
-                        if head == UNASSIGNED {
-                            head = slot as u32;
-                        }
-                        cell.head = head;
-                    }
-                }
-            }
-        }
     }
 
     // The caller has checked the logical slot. Read exactly one physical

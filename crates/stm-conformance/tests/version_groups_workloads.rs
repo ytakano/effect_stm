@@ -16,7 +16,10 @@ impl VersionGroups for Identity {}
 fn check_heads<M: VersionGroups, const N: usize>(expected: [usize; N]) {
     let db = GroupedSsStm::<M>::init([0; N]);
     let tl2 = GroupedTl2::<M>::init([0; N]);
+    let mut inspected = [0; N];
+    assert!(stm_spi::version_heads::<M>(&mut inspected));
     for (slot, head) in expected.into_iter().enumerate() {
+        assert_eq!(inspected[slot] as usize, head);
         assert_eq!(tl2.version_head(slot), Some(head), "slot {slot}");
         assert_eq!(db.version_head(slot), Some(head), "slot {slot}");
     }
