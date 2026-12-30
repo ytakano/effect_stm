@@ -71,7 +71,8 @@ def summarize(records, invalid, phase):
                          elapsed_ns=row["elapsed_ns"], wall_ns=rec["wall_ns"],
                          resident_vm_bytes=row["resident_vm_bytes"],
                          control_stack_bytes=row["control_stack_bytes"],
-                         actual_mode=row["case"]["mode"], input_sha256=digest, **times, **tally))
+                         actual_mode=row["case"]["mode"], input_sha256=digest, **rec.get("clock", {}),
+                         **times, **tally))
         if ok:
             workload.append(dict(id=item["id"], app=a, **row["details"]))
         if item["phase"] != phase:

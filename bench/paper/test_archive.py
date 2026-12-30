@@ -6,7 +6,9 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from .archive import check_decision, inspect, packed, read, save, sha, specification
+from . import runner
+from .archive import (check_decision, clock_summary, inspect, packed, read, record_round,
+                      restore_round, save, sha, specification)
 from .runner import KernelMonitor, decide, frequencies, health
 from .schedule import schedule
 from .test_stats import row
@@ -83,6 +85,58 @@ class Journal(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "digest mismatch"):
             read(path)
 
+    def test_removable_histograms_keep_permanent_round_statistics(self):
+        record_round(self.root, self.round)
+        record_round(self.root, self.round | dict(ordinal=1))
+        paths = list((self.root/"histograms").glob("*.gz"))
+        self.assertEqual(len(paths), 1)
+        rec = read(self.root/"rounds"/"000000.gz")
+        self.assertNotIn("bins", rec["row"]["hist"])
+        self.assertEqual(rec["summary"]["median"], 4)
+        restored = deepcopy(rec)
+        restore_round(self.root, restored)
+        self.assertEqual(packed(restored["row"]), packed(self.round["row"]))
+        forged = deepcopy(rec)
+        forged["summary"]["median"] = 5
+        with self.assertRaisesRegex(ValueError, "statistics"):
+            restore_round(self.root, forged)
+        paths[0].unlink()
+        with self.assertRaises(FileNotFoundError):
+            restore_round(self.root, deepcopy(rec))
+        save(paths[0], [[1, 7]])
+        with self.assertRaisesRegex(ValueError, "histogram digest"):
+            restore_round(self.root, rec)
+
+    def test_empty_histogram_for_task_timing(self):
+        task = self.round["row"]
+        task.update(row(), elapsed_ns=1234)
+        task["case"]["mode"] = "task"
+        record_round(self.root, self.round)
+        rec = read(self.root/"rounds"/"000000.gz")
+        self.assertFalse((self.root/"histograms").exists())
+        self.assertEqual(rec["summary"]["median"], 1234)
+        restore_round(self.root, rec)
+        self.assertEqual(rec["row"]["hist"]["bins"], [])
+
+    def test_long_request_and_incomplete_work_are_not_automatically_replaced(self):
+        rec = dict(status="environment", clock_error="uncheckable: wide", work_status="complete")
+        check_decision(self.round["item"], rec)
+        for change in (dict(work_status="timeout"), dict(work_status="exhausted"),
+                       dict(clock_error="uncheckable: 4 uncovered RAW interval 210000000 ns"),
+                       dict(clock_error="uncheckable: Capacity")):
+            with self.assertRaisesRegex(ValueError, "investigate"):
+                check_decision(self.round["item"], rec | change)
+
+    def test_clock_counts_ignore_wide_reads_and_reset_at_cpu_boundaries(self):
+        def point(raw, width):
+            return dict(sample=dict(raw=raw, before=dict(ticks=1), after=dict(ticks=1+width)))
+        t = dict(hz=2*10**9, config=dict(max_width_ns=10), accepted=2,
+                 inspections=[point(0, 20), point(11, 21), point(16, 1)])
+        self.assertEqual(clock_summary([t, t | dict(inspections=[point(110, 2), point(113, 2)])]),
+                         dict(clock_points=4, wide_reads=1, max_gap_ns=16))
+        with self.assertRaisesRegex(ValueError, "clock count"):
+            clock_summary([t | dict(accepted=3)])
+
     def test_resubmission_exhaustion_and_no_partial_sample(self):
         r = self.round["row"]
         r.update(row(*range(1, 7)), status="exhausted", work_status="exhausted")
@@ -148,8 +202,8 @@ class Journal(unittest.TestCase):
 
     def test_kernel_cursor_never_hides_new_messages(self):
         monitor = KernelMonitor()
-        with patch("bench.paper.runner.clock_info", side_effect=lambda log: dict(journal=log)), \
-                patch("bench.paper.runner.command", side_effect=[
+        with patch.object(runner, "clock_info", side_effect=lambda log: dict(journal=log)), \
+                patch.object(runner, "command", side_effect=[
                     b"-- cursor: a", b"one", b"-- cursor: a", b"-- cursor: b", b"two", b""]):
             self.assertEqual(monitor.read()["journal"], "one")
             self.assertEqual(monitor.read()["journal"], "one")

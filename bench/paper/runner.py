@@ -15,7 +15,8 @@ import time
 
 from bench import hx90, hx90_snapshot
 from . import inputs
-from .archive import check_decision, inspect, packed, read, remember, save, sha, specification
+from .archive import (check_decision, inspect, packed, read, record_round, remember, save, sha,
+                      specification)
 from .audit import command, executable, identity
 from .schedule import APPS, schedule
 from .stats import pooled, require
@@ -133,7 +134,8 @@ def freeze(base):
     require(m["build"] == identity(False, binary), "pilot executable changed")
     settings = decide(records)
     forecast = dict(study_seconds=math.ceil(sum(r["wall_ns"] for r in records.values())*39/SECOND),
-                    study_bytes=39*sum(p.stat().st_size for p in (pilot/"rounds").glob("*.gz")),
+                    study_bytes=39*sum(p.stat().st_size for d in ("rounds", "histograms")
+                                       for p in (pilot/d).glob("*.gz")),
                     retakes=sum(map(len, invalid.values())))
     settings.update(forecast=forecast, inputs=hashes, pilot=sha(packed(m)),
                     build=m["build"]["binary"], schedule=sha(packed(schedule("study"))))
@@ -155,7 +157,7 @@ def setup(base, stage):
             "different or missing recording audit")
     inputs.verify()
     machine = check()
-    m = dict(stage=stage, build=build, audit=sha(packed(audit)), cpu=machine,
+    m = dict(format=2, stage=stage, build=build, audit=sha(packed(audit)), cpu=machine,
              plan=schedule(stage), inputs={}, timeouts={}, python=platform.python_version(),
              source=inputs.REVISION, input_files=inputs.FILES)
     if stage in ("study", "diagnostic"):
@@ -251,7 +253,7 @@ def run(base, stage, limit, progress):
                     save(root/"failure"/f"{ordinal:06}.gz", rec | dict(error=str(e)))
                     raise
                 rec["wall_ns"] = time.monotonic_ns()-t0
-                save(root/"rounds"/f"{ordinal:06}.gz", rec)
+                record_round(root, rec)
                 ordinal += 1
                 status = row["status"]
                 if index == start or (index+1) % progress == 0 or status != "complete" or index+1 == stop:

@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from .schedule import schedule
-from .stats import require
+from .stats import pooled, require
 from .verify import validate
 
 
@@ -50,6 +50,61 @@ def read(path):
     return json.loads(body)
 
 
+def timing_summary(row):
+    return (pooled([row], row["case"]["mode"]) if row["status"] == "complete" else {})
+
+
+def record_round(root, rec):
+    """Keep permanent clock evidence independent of disposable histograms."""
+    row = rec["row"]
+    summary = timing_summary(row)
+    h = row["hist"].copy()
+    bins = h.pop("bins")
+    if bins:
+        h["digest"] = sha(packed(bins))
+        temp = root/"histograms"/(h["digest"]+".gz")
+        if temp.exists():
+            require(packed(read(temp)) == packed(bins), "different histogram under the same name")
+        else:
+            save(temp, bins)
+    save(root/"rounds"/f'{rec["ordinal"]:06}.gz',
+         rec | dict(row=row | dict(hist=h), summary=summary))
+
+
+def restore_round(root, rec):
+    h = rec["row"]["hist"]
+    digest = h.pop("digest", None)
+    require("bins" not in h and bool(digest) == bool(h["n"]), "wrong histogram reference")
+    if digest:
+        require(len(digest) == 64 and all(c in "0123456789abcdef" for c in digest),
+                "invalid histogram name")
+        bins = read(root/"histograms"/(digest+".gz"))
+        require(sha(packed(bins)) == digest, "histogram digest mismatch")
+        h["bins"] = bins
+    else:
+        h["bins"] = []
+    require(rec["summary"] == timing_summary(rec["row"]), "different round statistics")
+
+
+def clock_summary(traces):
+    points, rejected, longest = 0, 0, 0
+    for trace in traces:
+        last = None
+        start = points
+        for sample in trace["inspections"]:
+            b = sample["sample"]
+            ticks = abs(b["after"]["ticks"]-b["before"]["ticks"])
+            if ticks*10**9 > trace["config"]["max_width_ns"]*trace["hz"]:
+                rejected += 1
+                continue
+            points += 1
+            if last is not None:
+                longest = max(longest, b["raw"]-last)
+            last = b["raw"]
+        require(points-start == trace["accepted"], "different accepted clock count")
+    return dict(clock_points=points, wide_reads=rejected, max_gap_ns=longest)
+
+
 def specification(item, manifest):
     stage = manifest["stage"]
     return dict(app=item["app"], engine=item["engine"], workers=item["workers"],
@@ -82,7 +137,8 @@ def replay(binary, batch):
 def check_decision(item, row):
     if row["status"] == "environment":
         reason = row["clock_error"]
-        require(reason.startswith(("uncheckable:", "inconsistent:", "reference:"))
+        require(row.get("work_status") == "complete" and "uncovered RAW interval" not in reason
+                and reason.startswith(("uncheckable:", "inconsistent:", "reference:"))
                 and "Capacity" not in reason, "investigate environment or clock capacity")
     elif item["phase"] == "warm":
         require(row["status"] == "complete", "incomplete warm-up, stop before the study")
@@ -90,6 +146,7 @@ def check_decision(item, row):
 
 def inspect(root, binary=None, *, complete=True, retain=True):
     """Only a committed prefix is legal. Keep all invalid attempts."""
+    require(not (root/"seal.gz").exists(), "finalized series, use the published tables")
     m = read(root / "manifest.gz")
     plan = schedule(m["stage"])
     require(m["plan"] == plan, "different schedule")
@@ -121,6 +178,8 @@ def inspect(root, binary=None, *, complete=True, retain=True):
                         "failed session postflight")
             sessions[session] = data
         row, item = rec["row"], rec["item"]
+        if m.get("format") == 2:
+            restore_round(root, rec)
         require(rec["attempt"] == len(invalid[index])+1 <= 4, "retake bound")
         validate(row, specification(item, m), m["stage"] == "diagnostic",
                  initial_series=m.get("build", {}).get("binary") ==
@@ -138,7 +197,9 @@ def inspect(root, binary=None, *, complete=True, retain=True):
                 batch_bytes = 0
             batch.append(line)
             batch_bytes += len(line)
-        row.pop("traces")
+        traces = row.pop("traces")
+        if retain and traces and m.get("format") == 2:
+            rec["clock"] = clock_summary(traces)
         records[index] = rec if retain else None
     if binary:
         replay(binary, batch)
