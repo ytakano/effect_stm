@@ -72,11 +72,7 @@ pub(super) fn emit(
     grouping: Option<bool>,
     local_words: usize,
 ) -> TokenStream {
-    let context = if local_words == 0 {
-        quote!(__c::Context<B,R,W>)
-    } else {
-        quote!(__c::LocalContext<B,R,W,LOCAL_WORDS>)
-    };
+    let context = local::context(rt, local_words);
     let store = &m.store;
     let shape = store.shared_layout().unwrap();
     let hosted = shape.growable.is_some();
@@ -257,9 +253,7 @@ pub(super) fn emit(
         pub const PER_SEGMENT:__p::u32 = #per_segment;
         pub const READ_BOUND:__p::usize = #reads;
         pub const WRITE_BOUND:__p::usize = #writes;
-        pub type Context<B,const R:__p::usize=READ_BOUND,const W:__p::usize=WRITE_BOUND>
-            = #context;
-        pub const LOCAL_WORDS:__p::usize = #local_words;
+        #context
         pub struct Initial { #(#fields,)* }
         #default_impl
         #encoder

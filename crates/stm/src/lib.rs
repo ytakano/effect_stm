@@ -84,6 +84,43 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// a [container report](containers::Report). Execution retries conflicts
 /// only. Other STM faults are retained in [`containers::Failure::Stm`].
 ///
+/// A module with a `local` declaration reserves `LOCAL_WORDS` additional
+/// 32-bit words per context. The backing storage is private, including
+/// after an attempt aborts.
+///
+/// ```compile_fail,E0599
+/// use stm::{Backend, stm_module};
+/// stm_module! {
+///     pub mod search {
+///         pub shared { x: u32 = 0 }
+///         pub transaction stop() -> u32 {
+///             local { q: Queue<u32, 1> }
+///             q.push_back(read(x));
+///             abort(1);
+///         }
+///     }
+/// }
+/// fn leak<B: Backend>(cx: &mut search::Context<B>) -> &[u32] {
+///     cx.parts().1
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use stm::{Backend, stm_module};
+/// stm_module! {
+///     pub mod search {
+///         pub shared { x: u32 = 0 }
+///         pub transaction visit() -> bool {
+///             local { seen: BitSet<32> }
+///             seen.insert(read(x))
+///         }
+///     }
+/// }
+/// fn leak<B: Backend>(cx: &search::Context<B>) -> &[u32] {
+///     &cx.__words
+/// }
+/// ```
+///
 /// # Values and control flow
 ///
 /// Inputs and results can be `bool`, signed and unsigned 8-, 16-, 32- and

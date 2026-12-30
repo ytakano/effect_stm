@@ -2,6 +2,44 @@
 use super::*;
 use stm_ir::containers::{Local, LocalLayout, LocalMethod};
 
+// Define the backing array inside the generated module. Only its transaction
+// submodules may borrow the words, even when a caller owns the context.
+pub(super) fn context(rt: &TokenStream, words: usize) -> TokenStream {
+    if words == 0 {
+        return quote! {
+            pub type Context<B, const R:__p::usize=READ_BOUND, const W:__p::usize=WRITE_BOUND>
+                = __c::Context<B,R,W>;
+        };
+    }
+    quote! {
+        pub const LOCAL_WORDS: __p::usize = #words;
+        pub struct Context<B: #rt::Backend, const R:__p::usize=READ_BOUND, const W:__p::usize=WRITE_BOUND> {
+            __cx: __c::Context<B,R,W>,
+            __words: [__p::u32; LOCAL_WORDS],
+        }
+        impl<B: #rt::Backend, const R:__p::usize, const W:__p::usize>
+            #rt::__core::default::Default for Context<B,R,W>
+        {
+            fn default() -> Self { Self::new() }
+        }
+        impl<B: #rt::Backend, const R:__p::usize, const W:__p::usize> Context<B,R,W> {
+            pub fn new() -> Self {
+                Self { __cx: __c::Context::new(), __words: [0; LOCAL_WORDS] }
+            }
+            pub fn take_counters(&mut self) -> #rt::__core::option::Option<#rt::Counters> {
+                self.__cx.take_counters()
+            }
+            pub fn last_conflict_slot(&self) -> #rt::__core::option::Option<__p::usize> {
+                self.__cx.last_conflict_slot()
+            }
+            #[doc(hidden)]
+            pub fn scratch(&mut self) -> &mut B::Scratch<R,W> {
+                self.__cx.scratch()
+            }
+        }
+    }
+}
+
 pub(super) fn view(index: usize) -> Ident {
     format_ident!("__local{index}")
 }

@@ -282,3 +282,33 @@ fn stack_requires_completion_while_vector_results_and_array_writes_are_private()
         );
     }
 }
+
+effect_stm::stm_module! {
+    pub mod private_views {
+        pub shared { value: u32 = 9 }
+        pub transaction stop() -> u32 {
+            local { q: Queue<u32, 1> }
+            q.push_back(read(value));
+            abort(1);
+        }
+        pub transaction pass(LOCAL_WORDS: u32) -> u32 { LOCAL_WORDS }
+    }
+}
+
+#[test]
+fn generated_context_keeps_backend_access_and_dsl_parameter_names_work() {
+    use private_views::{Context, Stm, stop};
+    let db = Stm::<SsStm>::new().unwrap();
+    let mut cx: Context<SsStm> = Default::default();
+    assert_eq!(
+        stop::bind(&db)
+            .unwrap()
+            .run(&mut cx, policy(stop::K))
+            .result,
+        Err(Failure::Stm(Fault::Aborted(1)))
+    );
+    let _: &mut <SsStm as stm::Backend>::Scratch<1, 0> = cx.scratch();
+    let _: Option<stm::Counters> = cx.take_counters();
+    let _: Option<usize> = cx.last_conflict_slot();
+    assert_eq!(db.worker().pass(37), Ok(37));
+}

@@ -29,7 +29,6 @@ pub(super) fn reserved(text: &str) -> bool {
             | "PER_SEGMENT"
             | "READ_BOUND"
             | "WRITE_BOUND"
-            | "LOCAL_WORDS"
             | "Hosted"
             | "Builder"
     )

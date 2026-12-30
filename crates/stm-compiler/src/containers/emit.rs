@@ -120,7 +120,7 @@ pub(crate) fn codec_methods(i: usize, defs: &Definitions, words: usize) -> Token
     }
 }
 
-pub(super) fn module(checked: CheckedModule, rt: TokenStream, api: Api) -> TokenStream {
+pub(super) fn module(mut checked: CheckedModule, rt: TokenStream, api: Api) -> TokenStream {
     let m = &checked.module;
     let name = &m.name;
     let defs = m.store.definitions();
@@ -212,6 +212,15 @@ pub(super) fn module(checked: CheckedModule, rt: TokenStream, api: Api) -> Token
         };
         #[cfg(not(feature = "version-groups"))]
         let (groups, grouping) = (TokenStream::new(), None);
+        // A parameter pattern named LOCAL_WORDS would match the generated
+        // constant. Keep existing worker signatures when it is absent.
+        if local_words != 0 {
+            for arg in checked.parameter_names.iter_mut().flatten() {
+                if arg == "LOCAL_WORDS" {
+                    *arg = ident("__local_words");
+                }
+            }
+        }
         let api = storage::emit(m, &rt, api, &checked.parameter_names, grouping, local_words);
         let dispatch = dispatch::store(m, &rt);
         return quote! {
@@ -1003,8 +1012,8 @@ fn transaction(
     let hash = tx.program_hash(store);
     let (hints, finish) = attempt_hooks(tx, store, rt);
     let local_words = tx.local_words as usize;
-    let local_bound = shared.then(|| quote!(pub const LOCAL_WORDS:__p::usize=#local_words;));
-    let parts = local_context.then(|| quote!(let (cx, __words) = cx.parts();));
+    let local_bound = local_context.then(|| quote!(pub const LOCAL_WORDS:__p::usize=#local_words;));
+    let parts = local_context.then(|| quote!(let super::Context { __cx: cx, __words } = cx;));
     let words = (local_words != 0).then(|| quote!(, __words: &mut [__p::u32]));
     let invoke = local::invoke(tx);
     let context = quote!(super::Context<<S::Storage as __c::Storage>::Backend,R,W>);

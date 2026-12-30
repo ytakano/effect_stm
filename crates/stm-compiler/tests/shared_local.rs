@@ -140,7 +140,11 @@ fn hashes_use_positions_capacities_and_methods_but_not_local_names() {
     let original = generated_source(source("i").parse().unwrap())
         .unwrap()
         .to_string();
-    assert!(!original.contains("LocalContext") && !original.contains("parts ("));
+    assert!(!original.contains("LOCAL_WORDS") && !original.contains("parts ("));
+    parsed("let LOCAL_WORDS = read(x); LOCAL_WORDS");
+    parsed(
+        "local { q:Queue<u32,1> } let LOCAL_WORDS=read(x); q.push_back(LOCAL_WORDS); q.pop_front()",
+    );
 }
 
 #[test]

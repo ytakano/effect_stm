@@ -1,46 +1,7 @@
 //! Worker-owned storage for a single attempt's local containers.
 //! Generated code initializes each view again on every attempt.
 
-use super::{Backend, Context, Failure, Fault, Result};
-
-#[doc(hidden)]
-pub struct LocalContext<B: Backend, const R: usize, const W: usize, const L: usize> {
-    cx: Context<B, R, W>,
-    words: [u32; L],
-}
-
-impl<B: Backend, const R: usize, const W: usize, const L: usize> Default
-    for LocalContext<B, R, W, L>
-{
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<B: Backend, const R: usize, const W: usize, const L: usize> LocalContext<B, R, W, L> {
-    pub fn new() -> Self {
-        Self {
-            cx: Context::new(),
-            words: [0; L],
-        }
-    }
-
-    pub fn parts(&mut self) -> (&mut Context<B, R, W>, &mut [u32]) {
-        (&mut self.cx, &mut self.words)
-    }
-
-    pub fn take_counters(&mut self) -> Option<crate::Counters> {
-        self.cx.take_counters()
-    }
-
-    pub fn last_conflict_slot(&self) -> Option<usize> {
-        self.cx.last_conflict_slot()
-    }
-
-    pub fn scratch(&mut self) -> &mut B::Scratch<R, W> {
-        self.cx.scratch()
-    }
-}
+use super::{Failure, Fault, Result};
 
 fn capacity(words: &[u32], header: usize) -> Result<u32> {
     words
