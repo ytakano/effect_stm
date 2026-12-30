@@ -21,6 +21,29 @@ def features(engine):
     return all_ss or tag == "pf", both or tag == "ro", both or tag == "rw"
 
 
+def full_size(app, d):
+    """Check the selected input size again, independently of the smoke flag."""
+    units = d["units"]
+    if app == "bayes":
+        return d["records"] == 4096 and units == d["iterations"]*32
+    if app == "genome":
+        return units == 16777216 and d["reconstructed_bases"] == 16384 and d["exact"]
+    if app == "intruder":
+        return units == d["success"] == 262144
+    if app == "kmeans":
+        return (d["points"] == sum(d["counts"]) == 65536 and d["clusters"] == 15
+                and d["changes"][-1] == 0 and units == d["points"]*d["iterations"])
+    if app == "labyrinth":
+        return units == d["success"]+d["no_route"] == 512
+    if app == "ssca2":
+        return d["vertices"] == 1048576 and units == 22934058
+    if app == "vacation":
+        return units == 4194304 and d["remaining_bookings"]+d["canceled"] == d["booked"]
+    if app == "yada":
+        return d["initial_elements"] == 1999998 and d["bad"] == 0 and d["min_angle"] >= 15-1e-9
+    return False
+
+
 def configuration(row, engine, diagnostic):
     layout = row["layout"]
     require(row["diagnostic_build"] is diagnostic, "wrong binary type")
@@ -105,8 +128,11 @@ def validate(row, spec, diagnostic=False):
             (status == "exhausted") == bool(counts["exhausted"]), "exhaustion classification")
     if row["work_status"] == "complete":
         d = row["details"]
-        require(counts["requests"] > 0 and d["units"] > 0 and 0 <= d["success"] <= d["units"],
+        # A Yada work item can first split one or more boundary segments.
+        extra = d["boundary_splits"] if spec["app"] == "yada" else 0
+        require(counts["requests"] > 0 and d["units"] > 0 and 0 <= d["success"] <= d["units"]+extra,
                 "inconsistent workload")
+        require(spec["smoke"] or full_size(spec["app"], d), "incomplete ++ input")
     histogram(row["hist"])
     require(row["hist"]["n"] == (counts["completed"] if tx else 0), "latency coverage")
     require(len(row["diagnostics"]) == (spec["workers"] if diagnostic else 0),

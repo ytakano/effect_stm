@@ -9,7 +9,7 @@ from .archive import check_decision, inspect, packed, read, save, sha, specifica
 from .runner import decide, frequencies, health
 from .schedule import schedule
 from .test_stats import row
-from .verify import COUNT_KEYS, validate
+from .verify import COUNT_KEYS, full_size, validate
 
 
 class Journal(unittest.TestCase):
@@ -156,3 +156,12 @@ class Journal(unittest.TestCase):
         self.assertEqual(frequencies(before, {"2": [44, 28, 117, 117, 3300]})["2"], 4400)
         with self.assertRaisesRegex(ValueError, "CPPC"):
             frequencies(before, before)
+
+    def test_full_inputs_and_result_checks(self):
+        self.assertFalse(full_size("genome", dict(units=16384)))
+        self.assertTrue(full_size("genome", dict(units=16777216, reconstructed_bases=16384,
+                                                exact=True)))
+        self.assertFalse(full_size("yada", dict(units=3, initial_elements=1999998,
+                                               bad=0, min_angle=14.9)))
+        self.assertFalse(full_size("kmeans", dict(units=65536, points=65536, counts=[65536],
+                                                 clusters=15, changes=[1])))

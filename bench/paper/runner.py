@@ -65,6 +65,13 @@ def feedback(workers):
     return result
 
 
+def temperature():
+    return next((int(label.with_name(label.name.replace("_label", "_input")).read_text())
+                 for label in Path("/sys/class/hwmon").glob("hwmon*/temp*_label")
+                 if hx90_snapshot.optional(label.parent/"name") == "k10temp"
+                 and hx90_snapshot.optional(label) == "Tctl"), None)
+
+
 def frequencies(before, after):
     """Process-wide CPPC estimate, including worker preparation and teardown."""
     mhz = {}
@@ -203,11 +210,13 @@ def run(base, stage, limit, progress):
                 rec = dict(ordinal=ordinal, item=item, attempt=attempt, series=series, session=sid,
                            utc=utc())
                 if stage == "pilot":
+                    rec["tctl_before"] = temperature()
                     rec["before_cppc"] = feedback(spec["workers"])
                 try:
                     row = rec["row"] = execute(binary, spec, data)
                     if stage == "pilot":
                         rec["after_cppc"] = feedback(spec["workers"])
+                        rec["tctl_after"] = temperature()
                         rec["mhz"] = frequencies(rec["before_cppc"], rec["after_cppc"])
                     validate(row, spec, stage == "diagnostic")
                     remember(hashes, row)
