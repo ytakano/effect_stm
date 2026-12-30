@@ -1,0 +1,17 @@
+diff --git a/crates/stm-conformance/tests/opacity/segmented/rebase.rs b/crates/stm-conformance/tests/opacity/segmented/rebase.rs
+index 4a02b8d..3ab1c77 100644
+--- a/crates/stm-conformance/tests/opacity/segmented/rebase.rs
++++ b/crates/stm-conformance/tests/opacity/segmented/rebase.rs
+@@ -921,3 +921,12 @@ suite!(
+     exhaustive_rebase_ss_stm_grouped,
+     replay_rebase_ss_stm_grouped
+ );
++
++#[test]
++fn ss_writers_stage_updates_before_and_after_rebase() {
++    #[cfg(feature = "version32")]
++    targeted::<SsStmNarrow<Recorder>>();
++    targeted::<SsStm<Recorder>>();
++    #[cfg(feature = "version-groups")]
++    targeted::<PairedRecords<Recorder>>();
++}

@@ -55,6 +55,8 @@ cargo +stable test --locked -p stm-bench --test cli
 [自動拡張と条件待機](../effect-stm/tests/delegated.rs)では、区画を追加して起床しても
 条件が偽なら再び待つこと、キャンセル後に枠を再利用できることを版共有の有無ごとに検査する。
 [委譲先での更新](tests/async_delegation.rs)は加入を強制し、Global Lock と SS-STM の両方で検査する。
+[SS-STM の有限探索の記録](../../verification/ss-pair-ro/README.md)に、条件待機、版共有、
+末尾区画の回収、保守前後の探索範囲と再現方法をまとめた。
 
 ```sh
 cargo +stable test --locked -p stm-conformance --features version32,version64,version-groups --test ss_reread --test ss_shared_groups

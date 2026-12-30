@@ -1,0 +1,154 @@
+diff --git a/crates/stm-conformance/tests/opacity/segmented/rebase.rs b/crates/stm-conformance/tests/opacity/segmented/rebase.rs
+index c113bea..4a02b8d 100644
+--- a/crates/stm-conformance/tests/opacity/segmented/rebase.rs
++++ b/crates/stm-conformance/tests/opacity/segmented/rebase.rs
+@@ -896,3 +896,28 @@ suite!(
+     exhaustive_rebase_multiverse_wide,
+     replay_rebase_multiverse_wide
+ );
++
++#[cfg(feature = "version32")]
++suite!(SsStmNarrow, exhaustive_rebase_ss_stm, replay_rebase_ss_stm);
++suite!(
++    SsStm,
++    exhaustive_rebase_ss_stm_wide,
++    replay_rebase_ss_stm_wide
++);
++
++#[cfg(feature = "version-groups")]
++struct RecordPairs;
++#[cfg(feature = "version-groups")]
++impl stm_spi::VersionGroups for RecordPairs {
++    // Keep state and next separate in [state, left, right, next].
++    const NODE_HEADS: &'static [usize] = &[0, 1, 1, 3];
++}
++#[cfg(feature = "version-groups")]
++type PairedRecords<H> =
++    <stm_backends::GroupedSsStm<RecordPairs> as stm_backends::model::FixedFixture>::Instrumented<H>;
++#[cfg(feature = "version-groups")]
++suite!(
++    PairedRecords,
++    exhaustive_rebase_ss_stm_grouped,
++    replay_rebase_ss_stm_grouped
++);
+diff --git a/crates/stm-conformance/tests/trim_history/explore.rs b/crates/stm-conformance/tests/trim_history/explore.rs
+index dfdee2d..8345ee9 100644
+--- a/crates/stm-conformance/tests/trim_history/explore.rs
++++ b/crates/stm-conformance/tests/trim_history/explore.rs
+@@ -129,8 +129,9 @@ fn every_policy<B: SegmentedBackend>() {
+ }
+
+ macro_rules! backends {
+-    ($($test:ident: $b:ty),+) => {
++    ($($(#[$attr:meta])* $test:ident: $b:ty),+) => {
+         $(
++            $(#[$attr])*
+             #[test]
+             fn $test() {
+                 every_policy::<$b>();
+@@ -148,7 +149,13 @@ macro_rules! backends {
+             let case = *CASES.iter().find(|c| c.0 == name).unwrap();
+             let choices = decode(code);
+             match backend {
+-                $(<$b>::ID => replay_policy::<$b>(scheme, case, &choices),)+
++                $($(#[$attr])* <$b>::ID => replay_policy::<$b>(scheme, case, &choices),)+
++                #[cfg(feature = "version-groups")]
++                Grouped::<4>::ID => match scheme {
++                    "Index" | "Bits" => replay_policy::<Grouped<4>>(scheme, case, &choices),
++                    "Tree" => replay_policy::<Grouped<5>>(scheme, case, &choices),
++                    _ => panic!("no grouped payload for this policy"),
++                },
+                 _ => panic!("unknown backend"),
+             }
+         }
+@@ -169,6 +176,9 @@ fn replay_policy<B: SegmentedBackend>(scheme: &str, case: Case, choices: &str) {
+ }
+
+ backends!(
++    #[cfg(feature = "version32")]
++    exhaustive_trim_ss_stm: stm_backends::v32::model::SsStm<Recorder>,
++    exhaustive_trim_ss_stm_wide: stm_backends::model::SsStmWide<Recorder>,
+     global: Global<Recorder>,
+     tl2: Tl2<Recorder>,
+     norec: Norec<Recorder>,
+@@ -177,3 +187,29 @@ backends!(
+     two_plsf: TwoPlsf<Recorder>,
+     multiverse: Multiverse<Recorder>
+ );
++
++// Each segment contains one [state, value, next] node, then the metadata
++// bands. List and Worker reuse next as a free link, so omit them here.
++#[cfg(feature = "version-groups")]
++struct Payload<const WIDTH: usize>;
++#[cfg(feature = "version-groups")]
++impl<const WIDTH: usize> stm_spi::VersionGroups for Payload<WIDTH> {
++    const NODE_HEADS: &'static [usize] = match WIDTH {
++        4 => &[0, 1, 1, 3],
++        5 => &[0, 1, 1, 3, 4],
++        _ => panic!("unexpected segment width"),
++    };
++}
++#[cfg(feature = "version-groups")]
++type Grouped<const WIDTH: usize> =
++    <stm_backends::GroupedSsStm<Payload<WIDTH>> as stm_backends::model::FixedFixture>::Instrumented<
++        Recorder,
++    >;
++
++#[cfg(feature = "version-groups")]
++#[test]
++fn exhaustive_trim_ss_stm_grouped() {
++    model::<Grouped<4>, stm::Indexed>();
++    model::<Grouped<4>, stm::Bitmap>();
++    model::<Grouped<5>, stm::HierarchicalBitmap>();
++}
+diff --git a/crates/stm-conformance/tests/trim_history/instrument.rs b/crates/stm-conformance/tests/trim_history/instrument.rs
+index 9e1574f..3ff09df 100644
+--- a/crates/stm-conformance/tests/trim_history/instrument.rs
++++ b/crates/stm-conformance/tests/trim_history/instrument.rs
+@@ -217,7 +217,7 @@ impl<B: stm_spi::Rebase> stm_spi::Rebase for Observed<B> {
+     }
+ }
+
+-// These six backends check and reset per-cell metadata independently.
++// These backends check and reset per-cell metadata independently.
+ // Forward each tagged cell without copying or moving its wrapped value.
+ impl<B: stm_spi::SegmentedRebase> stm_spi::SegmentedRebase for Observed<B> {
+     fn fixed_word<const N: usize>(store: &mut B::Store<N>, slot: usize) -> Option<u32> {
+@@ -259,20 +259,30 @@ impl<T: Attempt> Attempt for Live<T> {
+     }
+
+     fn commit(self) -> Result<(), Fault> {
++        self.finish(T::commit)
++    }
++
++    fn commit_read_only(self) -> Result<(), Fault> {
++        self.finish(T::commit_read_only)
++    }
++
++    fn abort(self) {
++        emit(Mark::Spi(Event::Abort));
++        self.0.abort();
++        emit(Mark::Spi(Event::Aborted));
++    }
++}
++
++impl<T: Attempt> Live<T> {
++    fn finish(self, commit: impl FnOnce(T) -> Result<(), Fault>) -> Result<(), Fault> {
+         emit(Mark::Spi(Event::Commit));
+         let result = if matches!(FAULT.get(), Some(TrimCommitFault | Publish(true))) {
+             self.0.abort();
+             Err(Fault::Conflict(ConflictReason::Validation))
+         } else {
+-            self.0.commit()
++            commit(self.0)
+         };
+         emit(Mark::Spi(Event::Committed(result)));
+         result
+     }
+-
+-    fn abort(self) {
+-        emit(Mark::Spi(Event::Abort));
+-        self.0.abort();
+-        emit(Mark::Spi(Event::Aborted));
+-    }
+ }

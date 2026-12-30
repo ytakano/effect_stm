@@ -1,0 +1,137 @@
+condition	A	schedules	prefixes	atomics	producer	consumer	aborted_read	before_arm	before_hit	resumed	resumed_hit	terminal_conflict
+fixed/model :: Global < Recorder >	1	67	3743	876	43	24	40	1	1	3	3	43
+segmented/model :: Global < Recorder >	1	67	3441	934	39	18	41	1	1	3	3	49
+fixed/model :: Tl2 < Recorder >	1	89	9803	4606	89	51	64	1	1	24	24	38
+segmented/model :: Tl2 < Recorder >	1	96	10831	5698	96	47	91	1	1	28	28	49
+fixed/model :: Norec < Recorder >	1	72	6769	2136	72	56	56	1	1	21	21	16
+segmented/model :: Norec < Recorder >	1	75	7212	2725	75	59	58	1	1	24	24	16
+fixed/model :: Dctl < Recorder >	1	101	9309	4686	101	0	67	1	0	26	0	101
+fixed/model :: Dctl < Recorder >	2	101	15256	8431	101	81	69	1	1	26	26	20
+segmented/model :: Dctl < Recorder >	1	112	11670	6685	112	0	112	1	0	31	0	112
+segmented/model :: Dctl < Recorder >	2	112	18759	11471	112	90	112	1	1	31	31	22
+fixed/model :: Dcotl < Recorder >	1	101	9309	4686	101	0	67	1	0	26	0	101
+fixed/model :: Dcotl < Recorder >	2	101	15256	8431	101	81	69	1	1	26	26	20
+segmented/model :: Dcotl < Recorder >	1	112	11670	6685	112	0	112	1	0	31	0	112
+segmented/model :: Dcotl < Recorder >	2	112	18759	11471	112	90	112	1	1	31	31	22
+fixed/model :: TwoPlsf < Recorder >	1	103	13300	7106	73	60	78	1	1	26	26	43
+segmented/model :: TwoPlsf < Recorder >	1	115	16302	9732	85	71	95	1	1	31	31	44
+fixed/model :: Multiverse < Recorder >	1	83	8272	3538	83	48	56	1	1	21	21	35
+segmented/model :: Multiverse < Recorder >	1	86	8417	3955	86	43	62	1	1	24	24	43
+fixed/stm_backends :: v32 :: model :: Tl2 < Recorder >	1	89	9803	4606	89	51	64	1	1	24	24	38
+segmented/stm_backends :: v32 :: model :: Tl2 < Recorder >	1	96	10831	5698	96	47	91	1	1	28	28	49
+fixed/stm_backends :: v32 :: model :: Norec < Recorder >	1	72	6769	2136	72	56	56	1	1	21	21	16
+segmented/stm_backends :: v32 :: model :: Norec < Recorder >	1	75	7212	2725	75	59	58	1	1	24	24	16
+fixed/stm_backends :: v32 :: model :: Dctl < Recorder >	1	101	9309	4686	101	0	67	1	0	26	0	101
+fixed/stm_backends :: v32 :: model :: Dctl < Recorder >	2	101	15256	8431	101	81	69	1	1	26	26	20
+segmented/stm_backends :: v32 :: model :: Dctl < Recorder >	1	112	11670	6685	112	0	112	1	0	31	0	112
+segmented/stm_backends :: v32 :: model :: Dctl < Recorder >	2	112	18759	11471	112	90	112	1	1	31	31	22
+fixed/stm_backends :: v32 :: model :: Dcotl < Recorder >	1	101	9309	4686	101	0	67	1	0	26	0	101
+fixed/stm_backends :: v32 :: model :: Dcotl < Recorder >	2	101	15256	8431	101	81	69	1	1	26	26	20
+segmented/stm_backends :: v32 :: model :: Dcotl < Recorder >	1	112	11670	6685	112	0	112	1	0	31	0	112
+segmented/stm_backends :: v32 :: model :: Dcotl < Recorder >	2	112	18759	11471	112	90	112	1	1	31	31	22
+fixed/stm_backends :: v32 :: model :: TwoPlsf < Recorder >	1	103	13300	7106	73	60	78	1	1	26	26	43
+segmented/stm_backends :: v32 :: model :: TwoPlsf < Recorder >	1	115	16302	9732	85	71	95	1	1	31	31	44
+fixed/stm_backends :: v32 :: model :: Multiverse < Recorder >	1	83	8272	3538	83	48	56	1	1	21	21	35
+segmented/stm_backends :: v32 :: model :: Multiverse < Recorder >	1	86	8417	3955	86	43	62	1	1	24	24	43
+fixed_pair/both/model :: Global < Recorder >	1	91	5963	1225	53	25	54	1	1	3	3	66
+segmented_pair/both/model :: Global < Recorder >	1	226	37064	9211	184	18	55	1	1	3	3	208
+fixed_pair/both/model :: Tl2 < Recorder >	1	122	16633	7430	122	68	84	1	1	36	36	54
+segmented_pair/both/model :: Tl2 < Recorder >	1	355	161971	87933	355	214	343	1	1	186	186	141
+fixed_pair/both/model :: Norec < Recorder >	1	98	11348	3296	98	79	75	1	1	31	31	19
+segmented_pair/both/model :: Norec < Recorder >	1	250	87491	29942	250	213	209	1	1	166	166	37
+fixed_pair/both/model :: Dctl < Recorder >	1	139	17807	8810	139	0	90	1	0	40	0	139
+fixed_pair/both/model :: Dctl < Recorder >	2	139	25793	13410	139	112	91	1	1	40	40	27
+segmented_pair/both/model :: Dctl < Recorder >	1	427	180293	107687	427	0	427	1	0	205	0	427
+segmented_pair/both/model :: Dctl < Recorder >	2	427	250259	155233	427	285	427	1	1	205	205	142
+fixed_pair/both/model :: Dcotl < Recorder >	1	139	17807	8810	139	0	90	1	0	40	0	139
+fixed_pair/both/model :: Dcotl < Recorder >	2	139	25793	13410	139	112	91	1	1	40	40	27
+segmented_pair/both/model :: Dcotl < Recorder >	1	427	180293	107687	427	0	427	1	0	205	0	427
+segmented_pair/both/model :: Dcotl < Recorder >	2	427	250259	155233	427	285	427	1	1	205	205	142
+fixed_pair/both/model :: TwoPlsf < Recorder >	1	138	21811	10936	104	87	100	1	1	40	40	51
+segmented_pair/both/model :: TwoPlsf < Recorder >	1	380	188154	106483	346	250	337	1	1	195	195	130
+fixed_pair/both/model :: Multiverse < Recorder >	1	110	13305	5181	110	61	75	1	1	31	31	49
+segmented_pair/both/model :: Multiverse < Recorder >	1	280	102115	42200	280	187	218	1	1	166	166	93
+fixed_pair/both/stm_backends :: v32 :: model :: Tl2 < Recorder >	1	122	16633	7430	122	68	84	1	1	36	36	54
+segmented_pair/both/stm_backends :: v32 :: model :: Tl2 < Recorder >	1	355	161971	87933	355	214	343	1	1	186	186	141
+fixed_pair/both/stm_backends :: v32 :: model :: Norec < Recorder >	1	98	11348	3296	98	79	75	1	1	31	31	19
+segmented_pair/both/stm_backends :: v32 :: model :: Norec < Recorder >	1	250	87491	29942	250	213	209	1	1	166	166	37
+fixed_pair/both/stm_backends :: v32 :: model :: Dctl < Recorder >	1	139	17807	8810	139	0	90	1	0	40	0	139
+fixed_pair/both/stm_backends :: v32 :: model :: Dctl < Recorder >	2	139	25793	13410	139	112	91	1	1	40	40	27
+segmented_pair/both/stm_backends :: v32 :: model :: Dctl < Recorder >	1	427	180293	107687	427	0	427	1	0	205	0	427
+segmented_pair/both/stm_backends :: v32 :: model :: Dctl < Recorder >	2	427	250259	155233	427	285	427	1	1	205	205	142
+fixed_pair/both/stm_backends :: v32 :: model :: Dcotl < Recorder >	1	139	17807	8810	139	0	90	1	0	40	0	139
+fixed_pair/both/stm_backends :: v32 :: model :: Dcotl < Recorder >	2	139	25793	13410	139	112	91	1	1	40	40	27
+segmented_pair/both/stm_backends :: v32 :: model :: Dcotl < Recorder >	1	427	180293	107687	427	0	427	1	0	205	0	427
+segmented_pair/both/stm_backends :: v32 :: model :: Dcotl < Recorder >	2	427	250259	155233	427	285	427	1	1	205	205	142
+fixed_pair/both/stm_backends :: v32 :: model :: TwoPlsf < Recorder >	1	138	21811	10936	104	87	100	1	1	40	40	51
+segmented_pair/both/stm_backends :: v32 :: model :: TwoPlsf < Recorder >	1	380	188154	106483	346	250	337	1	1	195	195	130
+fixed_pair/both/stm_backends :: v32 :: model :: Multiverse < Recorder >	1	110	13305	5181	110	61	75	1	1	31	31	49
+segmented_pair/both/stm_backends :: v32 :: model :: Multiverse < Recorder >	1	280	102115	42200	280	187	218	1	1	166	166	93
+fixed_pair/left/model :: Global < Recorder >	1	77	4777	899	39	23	54	1	1	3	3	54
+segmented_pair/left/model :: Global < Recorder >	1	148	15146	3871	106	18	55	1	1	3	3	130
+fixed_pair/left/model :: Tl2 < Recorder >	1	96	11453	4696	96	66	70	1	1	22	22	30
+segmented_pair/left/model :: Tl2 < Recorder >	1	226	74338	40684	226	139	221	1	1	102	102	87
+fixed_pair/left/model :: Norec < Recorder >	1	82	7976	2246	82	65	63	1	1	19	19	17
+segmented_pair/left/model :: Norec < Recorder >	1	164	42329	15158	164	137	133	1	1	90	90	27
+fixed_pair/left/model :: Dctl < Recorder >	1	106	10541	4402	106	0	74	1	0	24	0	106
+fixed_pair/left/model :: Dctl < Recorder >	2	106	16994	8150	106	92	75	1	1	24	24	14
+segmented_pair/left/model :: Dctl < Recorder >	1	269	71093	41505	269	0	269	1	0	113	0	269
+segmented_pair/left/model :: Dctl < Recorder >	2	269	116607	72493	269	186	269	1	1	113	113	83
+fixed_pair/left/model :: Dcotl < Recorder >	1	106	10541	4402	106	0	74	1	0	24	0	106
+fixed_pair/left/model :: Dcotl < Recorder >	2	106	16994	8150	106	92	75	1	1	24	24	14
+segmented_pair/left/model :: Dcotl < Recorder >	1	269	71093	41505	269	0	269	1	0	113	0	269
+segmented_pair/left/model :: Dcotl < Recorder >	2	269	116607	72493	269	186	269	1	1	113	113	83
+fixed_pair/left/model :: TwoPlsf < Recorder >	1	110	14470	6911	78	69	84	1	1	24	24	41
+segmented_pair/left/model :: TwoPlsf < Recorder >	1	249	90001	51999	217	161	218	1	1	109	109	88
+fixed_pair/left/model :: Multiverse < Recorder >	1	92	9127	3485	92	47	63	1	1	19	19	45
+segmented_pair/left/model :: Multiverse < Recorder >	1	184	47195	20168	184	111	142	1	1	90	90	73
+fixed_pair/left/stm_backends :: v32 :: model :: Tl2 < Recorder >	1	96	11453	4696	96	66	70	1	1	22	22	30
+segmented_pair/left/stm_backends :: v32 :: model :: Tl2 < Recorder >	1	226	74338	40684	226	139	221	1	1	102	102	87
+fixed_pair/left/stm_backends :: v32 :: model :: Norec < Recorder >	1	82	7976	2246	82	65	63	1	1	19	19	17
+segmented_pair/left/stm_backends :: v32 :: model :: Norec < Recorder >	1	164	42329	15158	164	137	133	1	1	90	90	27
+fixed_pair/left/stm_backends :: v32 :: model :: Dctl < Recorder >	1	106	10541	4402	106	0	74	1	0	24	0	106
+fixed_pair/left/stm_backends :: v32 :: model :: Dctl < Recorder >	2	106	16994	8150	106	92	75	1	1	24	24	14
+segmented_pair/left/stm_backends :: v32 :: model :: Dctl < Recorder >	1	269	71093	41505	269	0	269	1	0	113	0	269
+segmented_pair/left/stm_backends :: v32 :: model :: Dctl < Recorder >	2	269	116607	72493	269	186	269	1	1	113	113	83
+fixed_pair/left/stm_backends :: v32 :: model :: Dcotl < Recorder >	1	106	10541	4402	106	0	74	1	0	24	0	106
+fixed_pair/left/stm_backends :: v32 :: model :: Dcotl < Recorder >	2	106	16994	8150	106	92	75	1	1	24	24	14
+segmented_pair/left/stm_backends :: v32 :: model :: Dcotl < Recorder >	1	269	71093	41505	269	0	269	1	0	113	0	269
+segmented_pair/left/stm_backends :: v32 :: model :: Dcotl < Recorder >	2	269	116607	72493	269	186	269	1	1	113	113	83
+fixed_pair/left/stm_backends :: v32 :: model :: TwoPlsf < Recorder >	1	110	14470	6911	78	69	84	1	1	24	24	41
+segmented_pair/left/stm_backends :: v32 :: model :: TwoPlsf < Recorder >	1	249	90001	51999	217	161	218	1	1	109	109	88
+fixed_pair/left/stm_backends :: v32 :: model :: Multiverse < Recorder >	1	92	9127	3485	92	47	63	1	1	19	19	45
+segmented_pair/left/stm_backends :: v32 :: model :: Multiverse < Recorder >	1	184	47195	20168	184	111	142	1	1	90	90	73
+fixed_pair/right/model :: Global < Recorder >	1	77	4915	922	39	23	54	1	1	3	3	54
+segmented_pair/right/model :: Global < Recorder >	1	148	15254	3889	106	18	55	1	1	3	3	130
+fixed_pair/right/model :: Tl2 < Recorder >	1	96	11063	4506	96	50	89	1	1	22	22	46
+segmented_pair/right/model :: Tl2 < Recorder >	1	226	73021	39565	226	123	221	1	1	102	102	103
+fixed_pair/right/model :: Norec < Recorder >	1	82	8851	2572	82	79	56	1	1	19	19	3
+segmented_pair/right/model :: Norec < Recorder >	1	164	44814	16146	164	151	126	1	1	90	90	13
+fixed_pair/right/model :: Dctl < Recorder >	1	106	10874	4664	106	0	106	1	0	24	0	106
+fixed_pair/right/model :: Dctl < Recorder >	2	106	18447	9020	106	92	106	1	1	24	24	14
+segmented_pair/right/model :: Dctl < Recorder >	1	269	72848	42347	269	0	269	1	0	113	0	269
+segmented_pair/right/model :: Dctl < Recorder >	2	269	121137	74783	269	186	269	1	1	113	113	83
+fixed_pair/right/model :: Dcotl < Recorder >	1	106	10874	4664	106	0	106	1	0	24	0	106
+fixed_pair/right/model :: Dcotl < Recorder >	2	106	18447	9020	106	92	106	1	1	24	24	14
+segmented_pair/right/model :: Dcotl < Recorder >	1	269	72848	42347	269	0	269	1	0	113	0	269
+segmented_pair/right/model :: Dcotl < Recorder >	2	269	121137	74783	269	186	269	1	1	113	113	83
+fixed_pair/right/model :: TwoPlsf < Recorder >	1	110	15363	7427	94	85	81	1	1	24	24	25
+segmented_pair/right/model :: TwoPlsf < Recorder >	1	249	94981	55208	233	177	209	1	1	109	109	72
+fixed_pair/right/model :: Multiverse < Recorder >	1	92	9456	3579	92	47	63	1	1	19	19	45
+segmented_pair/right/model :: Multiverse < Recorder >	1	184	47972	20390	184	111	142	1	1	90	90	73
+fixed_pair/right/stm_backends :: v32 :: model :: Tl2 < Recorder >	1	96	11063	4506	96	50	89	1	1	22	22	46
+segmented_pair/right/stm_backends :: v32 :: model :: Tl2 < Recorder >	1	226	73021	39565	226	123	221	1	1	102	102	103
+fixed_pair/right/stm_backends :: v32 :: model :: Norec < Recorder >	1	82	8851	2572	82	79	56	1	1	19	19	3
+segmented_pair/right/stm_backends :: v32 :: model :: Norec < Recorder >	1	164	44814	16146	164	151	126	1	1	90	90	13
+fixed_pair/right/stm_backends :: v32 :: model :: Dctl < Recorder >	1	106	10874	4664	106	0	106	1	0	24	0	106
+fixed_pair/right/stm_backends :: v32 :: model :: Dctl < Recorder >	2	106	18447	9020	106	92	106	1	1	24	24	14
+segmented_pair/right/stm_backends :: v32 :: model :: Dctl < Recorder >	1	269	72848	42347	269	0	269	1	0	113	0	269
+segmented_pair/right/stm_backends :: v32 :: model :: Dctl < Recorder >	2	269	121137	74783	269	186	269	1	1	113	113	83
+fixed_pair/right/stm_backends :: v32 :: model :: Dcotl < Recorder >	1	106	10874	4664	106	0	106	1	0	24	0	106
+fixed_pair/right/stm_backends :: v32 :: model :: Dcotl < Recorder >	2	106	18447	9020	106	92	106	1	1	24	24	14
+segmented_pair/right/stm_backends :: v32 :: model :: Dcotl < Recorder >	1	269	72848	42347	269	0	269	1	0	113	0	269
+segmented_pair/right/stm_backends :: v32 :: model :: Dcotl < Recorder >	2	269	121137	74783	269	186	269	1	1	113	113	83
+fixed_pair/right/stm_backends :: v32 :: model :: TwoPlsf < Recorder >	1	110	15363	7427	94	85	81	1	1	24	24	25
+segmented_pair/right/stm_backends :: v32 :: model :: TwoPlsf < Recorder >	1	249	94981	55208	233	177	209	1	1	109	109	72
+fixed_pair/right/stm_backends :: v32 :: model :: Multiverse < Recorder >	1	92	9456	3579	92	47	63	1	1	19	19	45
+segmented_pair/right/stm_backends :: v32 :: model :: Multiverse < Recorder >	1	184	47972	20390	184	111	142	1	1	90	90	73

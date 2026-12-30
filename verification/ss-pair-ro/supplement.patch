@@ -1,0 +1,1079 @@
+diff --git a/crates/stm-conformance/tests/opacity/segmented/guarded_exploration.rs b/crates/stm-conformance/tests/opacity/segmented/guarded_exploration.rs
+new file mode 100644
+index 0000000..8bdf4f0
+--- /dev/null
++++ b/crates/stm-conformance/tests/opacity/segmented/guarded_exploration.rs
+@@ -0,0 +1,451 @@
++//! Supplemental bounded exploration of generated check/retry transactions.
++use super::instrument::{
++    guarded::{Context, Stm, Storage, add, get},
++    request,
++};
++use crate::{
++    explore::{LIMIT, Schedule, drive},
++    history::{self, Event},
++    observe::{Hint, Observed, Recorder, dispatch},
++};
++use std::{
++    fs,
++    io::{BufWriter, Write},
++    path::Path,
++    sync::Mutex,
++};
++use stm::{ConflictReason, Error, Fault, Policy, SegmentedError, SegmentedReport};
++use stm_backends::model::Step;
++use stm_spi::SegmentedRebase;
++
++type Narrow = stm_backends::v32::model::SsStm<Recorder>;
++type Wide = stm_backends::model::SsStmWide<Recorder>;
++struct Siblings;
++impl stm_spi::VersionGroups for Siblings {
++    const FIXED: &'static [(usize, usize)] = &[(1, 0)];
++}
++type Grouped =
++    <stm_backends::GroupedSsStm<Siblings> as stm_backends::model::FixedFixture>::Instrumented<
++        Recorder,
++    >;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Action {
++    Add,
++    Get,
++    Short,
++}
++use Action::*;
++
++#[derive(Clone, Copy, Debug)]
++struct Case(&'static str, [u32; 2], Action, usize);
++
++// Worker zero always adds to logical marker 1, represented by 0 in Grouped.
++// Marker 0 and the table generation (slot 15) stay distinct in all layouts.
++const CASES: [Case; 6] = [
++    Case("same", [10, 20], Add, 1),
++    Case("siblings", [10, 20], Add, 0),
++    Case("reader", [10, 20], Get, 1),
++    Case("budget", [10, 20], Short, 1),
++    Case("check", [0, 20], Add, 0),
++    Case("retry", [0, 20], Get, 0),
++];
++
++fn image(markers: [u32; 2]) -> [u32; 16] {
++    // Only the two markers and the initial zero generation are accessed.
++    let mut cells = [0; 16];
++    cells[..2].copy_from_slice(&markers);
++    cells
++}
++
++#[derive(Debug, PartialEq, Eq)]
++struct Run {
++    grouped: bool,
++    schedule: Schedule,
++    reports: [(SegmentedReport<u32>, Vec<Hint>); 2],
++    values: [u32; 2],
++}
++
++fn execute<B: SegmentedRebase>(
++    case: Case,
++    prefix: &str,
++    branches: Option<&mut Vec<String>>,
++) -> Run {
++    let mut db =
++        Stm::<Observed<B>>::with_layout(stm_host::segmented(Storage::new(case.1))).unwrap();
++    let workers = [0, 1].map(|_| Mutex::new(Context::<Observed<B>, 2, 2>::new()));
++    let once = Policy::max_attempts(1).unwrap();
++    let (schedule, reports) = drive(prefix, branches, &|id| {
++        let (op, slot) = if id == 0 { (Add, 1) } else { (case.2, case.3) };
++        let mut cx = workers[id].lock().unwrap();
++        let marker = db.markers().at(slot).unwrap();
++        dispatch(|| {
++            request(false, || match op {
++                Get => get::bind(&db, db.nodes(), marker)
++                    .unwrap()
++                    .run(&mut cx, once),
++                Add | Short => add::bind(&db, db.nodes(), marker).unwrap().run(
++                    &mut cx,
++                    if op == Short {
++                        once.with_instruction_budget(add::K - 1)
++                    } else {
++                        once
++                    },
++                ),
++            })
++        })
++    });
++    // Reuse each scratch before maintenance could reset any leaked metadata.
++    let probes = workers.map(|worker| {
++        let mut cx = worker.into_inner().unwrap();
++        get::bind(&db, db.nodes(), db.markers().at(1).unwrap())
++            .unwrap()
++            .run(&mut cx, once)
++    });
++    db.rebase().unwrap();
++    let values = db.into_values().unwrap().markers;
++    for probe in probes {
++        assert_eq!(
++            (probe.result, probe.attempts, probe.conflicts),
++            (Ok(values[1]), 1, 0),
++            "{case:?} {}",
++            schedule.choices
++        );
++    }
++    Run {
++        grouped: B::ID == <Grouped as stm::Backend>::ID,
++        schedule,
++        reports,
++        values,
++    }
++}
++
++// The prefix checker establishes the read value and final state. Additionally
++// bind each complete operation sequence to its public result and dispatch.
++fn check_worker(run: &Run, id: usize, op: Action, slot: usize) {
++    use Event::*;
++    let events: Vec<_> = run
++        .schedule
++        .trace
++        .iter()
++        .filter_map(|&(worker, event)| {
++            (worker == id && !matches!(event, Atomic(_))).then_some(event)
++        })
++        .collect();
++    let (report, hints) = &run.reports[id];
++    let [
++        Begin,
++        TableAcquired,
++        Began(Ok(())),
++        Read(15),
++        ReadOut(Ok(0)),
++        Read(pos),
++        ReadOut(read),
++        tail @ ..,
++    ] = events.as_slice()
++    else {
++        panic!("unexpected admission or reads: {events:?}");
++    };
++    assert_eq!(*pos, slot);
++    let aborted = [Abort, TableReleased(false), Aborted];
++    let retry = |last| Err(SegmentedError::Stm(Error::RetryLimit { last }));
++    let expected = match *read {
++        Err(Fault::Conflict(ConflictReason::Read)) => {
++            assert_eq!(hints, &[Hint::Single]);
++            assert_eq!(tail, aborted);
++            retry(ConflictReason::Read)
++        }
++        Err(fault) => panic!("unexpected read failure {fault:?}"),
++        Ok(0) => {
++            assert_eq!(hints, &[Hint::Single]);
++            assert_eq!(tail, aborted);
++            Err(SegmentedError::Stm(Error::WouldBlock))
++        }
++        Ok(value) if op == Get => {
++            assert_eq!(hints, &[Hint::Single, Hint::ReadOnly]);
++            assert_eq!(tail, [Commit, TableReleased(true), Committed(Ok(()))]);
++            Ok(value)
++        }
++        Ok(value) => {
++            assert_eq!(tail[..2], [Write(slot, value + 1), Wrote(Ok(()))]);
++            if op == Short {
++                assert_eq!(hints, &[Hint::Single, Hint::Pair]);
++                assert_eq!(tail[2..], aborted);
++                Err(SegmentedError::Stm(Error::Budget))
++            } else {
++                assert_eq!(hints, &[Hint::Single, Hint::Pair, Hint::Commit]);
++                match &tail[2..] {
++                    [Commit, TableReleased(true), Committed(Ok(()))] => Ok(value + 1),
++                    [
++                        Commit,
++                        TableReleased(false),
++                        Committed(Err(Fault::Conflict(ConflictReason::WriteLock))),
++                    ] => retry(ConflictReason::WriteLock),
++                    _ => panic!("unexpected write completion: {tail:?}"),
++                }
++            }
++        }
++    };
++    // A successful single update has exactly one lock CAS, a value store,
++    // and a version release. A losing CAS must publish nothing.
++    let mut cas = Vec::new();
++    let mut stores = Vec::new();
++    for &(worker, event) in &run.schedule.trace {
++        if worker == id {
++            match event {
++                Atomic(Step::Cas(result)) => cas.push(result.map(u64::from).map_err(u64::from)),
++                Atomic(Step::Cas64(result)) => cas.push(result),
++                Atomic(Step::Store(value)) => stores.push(u64::from(value)),
++                Atomic(Step::Store64(value)) => stores.push(value),
++                _ => {}
++            }
++        }
++    }
++    match expected {
++        Ok(value) if op == Add => {
++            let [Ok(old)] = cas.as_slice() else {
++                panic!("expected exactly one successful CAS, got {cas:?}");
++            };
++            assert_eq!(stores.len(), 2);
++            assert_eq!(stores[0], u64::from(value));
++            assert_eq!(stores[1], old + 2);
++        }
++        Err(SegmentedError::Stm(Error::RetryLimit {
++            last: ConflictReason::WriteLock,
++        })) => {
++            assert!(matches!(cas.as_slice(), [Err(1 | 2)]), "{cas:?}");
++            assert!(stores.is_empty());
++        }
++        _ => assert!(cas.is_empty() && stores.is_empty()),
++    }
++    let conflicts = u32::from(matches!(
++        expected,
++        Err(SegmentedError::Stm(Error::RetryLimit { .. }))
++    ));
++    assert_eq!(
++        (report.result, report.attempts, report.conflicts),
++        (expected, 1, conflicts)
++    );
++}
++
++// Count paths per worker. Marker 1 starts positive in every case, and
++// worker zero cannot fail unless the other worker can commit an update.
++#[derive(Default, Debug)]
++struct Outcomes {
++    success: usize,
++    read: usize,
++    lock: usize,
++    blocked: usize,
++    budget: usize,
++}
++
++impl Outcomes {
++    fn record(&mut self, report: &SegmentedReport<u32>) {
++        match report.result {
++            Ok(_) => self.success += 1,
++            Err(SegmentedError::Stm(Error::RetryLimit {
++                last: ConflictReason::Read,
++            })) => self.read += 1,
++            Err(SegmentedError::Stm(Error::RetryLimit {
++                last: ConflictReason::WriteLock,
++            })) => self.lock += 1,
++            Err(SegmentedError::Stm(Error::WouldBlock)) => self.blocked += 1,
++            Err(SegmentedError::Stm(Error::Budget)) => self.budget += 1,
++            other => panic!("unexpected result {other:?}"),
++        }
++    }
++}
++
++fn check_outcomes(case: Case, grouped: bool, completed: usize, counts: &[Outcomes; 2]) {
++    let [left, right] = counts;
++    let competing = case.3 == 1 || grouped;
++    let writers = competing && case.2 == Add && case.1[case.3] > 0;
++    assert_eq!(left.read > 0, writers);
++    assert_eq!(left.lock > 0, writers);
++    assert_eq!(right.read > 0, competing);
++    assert_eq!(right.lock > 0, writers);
++    assert!(left.success > 0);
++    if !writers {
++        assert_eq!(left.success, completed);
++    }
++    if case.1[case.3] == 0 {
++        assert!(right.blocked > 0);
++    } else if case.2 == Short {
++        assert!(right.budget > 0);
++    } else {
++        assert!(right.success > 0);
++    }
++}
++
++fn check(case: Case, run: &Run) -> Option<usize> {
++    let failure = history::failure(image(case.1), &run.schedule.trace, Some(image(run.values)));
++    if failure.is_none() {
++        // Each representative starts at zero. The next successful CAS
++        // must have sampled the previous release, including a sibling's.
++        let mut versions = [0_u64; 2];
++        for &(id, event) in &run.schedule.trace {
++            let old = match event {
++                Event::Atomic(Step::Cas(Ok(old))) => u64::from(old),
++                Event::Atomic(Step::Cas64(Ok(old))) => old,
++                _ => continue,
++            };
++            let slot = if id == 0 { 1 } else { case.3 };
++            let head = if run.grouped { 0 } else { slot };
++            assert_eq!(old, versions[head]);
++            versions[head] += 2;
++        }
++        check_worker(run, 0, Add, 1);
++        check_worker(run, 1, case.2, case.3);
++        assert!(run.reports.iter().any(|(report, _)| report.result.is_ok()));
++    }
++    failure
++}
++
++fn exhaust<B: SegmentedRebase>(grouped: bool) {
++    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/stm-opacity");
++    fs::create_dir_all(&dir).unwrap();
++    let file = dir.join(format!("guarded-{}.txt", B::ID));
++    let mut log = BufWriter::new(fs::File::create(&file).unwrap());
++    writeln!(log, "# {} SeqCst grouped={grouped} workers=2 attempts=1 retries=0 max_preemptions={LIMIT} forced_switches_excluded=true R=2 W=2 generation=15 markers=0,1", B::ID).unwrap();
++    let mut total = 0;
++    let mut shortest = None;
++    for case in CASES {
++        let name = case.0;
++        let mut queue = vec![String::new()];
++        let mut counts = [0; LIMIT + 1];
++        let mut outcomes = [Outcomes::default(), Outcomes::default()];
++        writeln!(log, "# {name} {case:?} worker0=Add(1)").unwrap();
++        while let Some(prefix) = queue.pop() {
++            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++                execute::<B>(case, &prefix, Some(&mut queue))
++            }))
++            .unwrap_or_else(|err| {
++                fs::write(
++                    file.with_extension("failure.txt"),
++                    format!("{case:?} execution prefix={prefix}\n"),
++                )
++                .unwrap();
++                std::panic::resume_unwind(err)
++            });
++            let choices = &run.schedule.choices;
++            writeln!(log, "{name} {choices}").unwrap();
++            let count = &mut counts[run.schedule.switches];
++            let failure = std::panic::catch_unwind(|| {
++                if *count == 0 {
++                    assert_eq!(execute::<B>(case, choices, None), run);
++                }
++                check(case, &run)
++            })
++            .unwrap_or_else(|err| {
++                fs::write(
++                    file.with_extension("failure.txt"),
++                    format!("{name} {choices}\n{run:#?}\n"),
++                )
++                .unwrap();
++                std::panic::resume_unwind(err)
++            });
++            if let Some(n) = failure {
++                if shortest.is_none_or(|previous| n < previous) {
++                    shortest = Some(n);
++                    fs::write(
++                        file.with_extension("failure.txt"),
++                        format!("{name} {choices}\nprefix={n} {case:?}\n{run:#?}\n"),
++                    )
++                    .unwrap();
++                }
++            } else {
++                for (outcome, (report, _)) in outcomes.iter_mut().zip(&run.reports) {
++                    outcome.record(report);
++                }
++            }
++            *count += 1;
++        }
++        assert!(counts.iter().all(|&n| n > 0));
++        let completed = counts.iter().sum::<usize>();
++        writeln!(
++            log,
++            "# {name} completed={completed} by_preemptions={counts:?} outcomes={outcomes:?}"
++        )
++        .unwrap();
++        log.flush().unwrap();
++        if shortest.is_none() {
++            check_outcomes(case, grouped, completed, &outcomes);
++        }
++        total += completed;
++    }
++    writeln!(
++        log,
++        "# completed={total} cutoff=0 shortest_failure={shortest:?}"
++    )
++    .unwrap();
++    log.flush().unwrap();
++    eprintln!(
++        "{} completed={total} shortest_failure={shortest:?}",
++        file.display()
++    );
++    assert_eq!(shortest, None, "see {}", file.display());
++}
++
++#[test]
++fn exhaustive_guarded_matrix() {
++    exhaust::<Narrow>(false);
++    exhaust::<Wide>(false);
++    exhaust::<Grouped>(true);
++}
++
++#[test]
++fn exhaustive_guarded_smoke() {
++    fn smoke<B: SegmentedRebase>() {
++        for case in CASES {
++            let serial = execute::<B>(case, "1", None);
++            assert_eq!(check(case, &serial), None);
++            let cut = serial
++                .schedule
++                .trace
++                .iter()
++                .position(|&(id, e)| {
++                    id == 1
++                        && matches!(e, Event::Atomic(Step::Candidate(slot, _)) if slot == case.3)
++                })
++                .unwrap();
++            for cut in [
++                cut,
++                serial
++                    .schedule
++                    .trace
++                    .iter()
++                    .rposition(|&(id, e)| id == 1 && matches!(e, Event::ReadOut(Ok(_))))
++                    .unwrap(),
++            ] {
++                let prefix = format!("{}0", &serial.schedule.choices[..=cut]);
++                let overlap = execute::<B>(case, &prefix, Some(&mut Vec::new()));
++                assert_eq!(check(case, &overlap), None);
++                assert_eq!(overlap, execute::<B>(case, &overlap.schedule.choices, None));
++            }
++        }
++    }
++    smoke::<Narrow>();
++    smoke::<Wide>();
++    smoke::<Grouped>();
++}
++
++#[test]
++#[ignore = "set STM_GUARDED_BACKEND and STM_REPLAY from guarded-<backend>.txt"]
++fn exhaustive_guarded_replay() {
++    fn replay<B: SegmentedRebase>() {
++        let line = std::env::var("STM_REPLAY").unwrap();
++        let (name, choices) = line.trim().split_once(' ').unwrap();
++        let case = CASES.into_iter().find(|case| case.0 == name).unwrap();
++        let run = execute::<B>(case, choices, None);
++        eprintln!("{run:#?}");
++        assert_eq!(run.schedule.choices, choices);
++        assert_eq!(check(case, &run), None);
++    }
++    use stm::Backend;
++    match std::env::var("STM_GUARDED_BACKEND").unwrap().as_str() {
++        Narrow::ID => replay::<Narrow>(),
++        Wide::ID => replay::<Wide>(),
++        Grouped::ID => replay::<Grouped>(),
++        other => panic!("unknown backend {other}"),
++    }
++}
+diff --git a/crates/stm-conformance/tests/opacity/segmented.rs b/crates/stm-conformance/tests/opacity/segmented.rs
+index d95ff92..d8b4ed0 100644
+--- a/crates/stm-conformance/tests/opacity/segmented.rs
++++ b/crates/stm-conformance/tests/opacity/segmented.rs
+@@ -544,3 +544,24 @@ suite!(
+     exhaustive_segmented_multiverse_wide,
+     replay_segmented_multiverse_wide
+ );
++
++#[cfg(all(feature = "version32", feature = "version-groups"))]
++#[path = "segmented/guarded_exploration.rs"]
++mod guarded_exploration;
++
++#[cfg(feature = "version-groups")]
++struct RecordPairs;
++#[cfg(feature = "version-groups")]
++impl stm_spi::VersionGroups for RecordPairs {
++    // The physical node layout is [state, left, right, next].
++    const NODE_HEADS: &'static [usize] = &[0, 1, 1, 3];
++}
++#[cfg(feature = "version-groups")]
++type PairedRecords<H> =
++    <stm_backends::GroupedSsStm<RecordPairs> as stm_backends::model::FixedFixture>::Instrumented<H>;
++#[cfg(feature = "version-groups")]
++suite!(
++    PairedRecords,
++    exhaustive_segmented_ss_stm_grouped,
++    replay_segmented_ss_stm_grouped
++);
+diff --git a/crates/stm-conformance/tests/retry_history/record.rs b/crates/stm-conformance/tests/retry_history/record.rs
+index ee2cb8d..8da721e 100644
+--- a/crates/stm-conformance/tests/retry_history/record.rs
++++ b/crates/stm-conformance/tests/retry_history/record.rs
+@@ -4,7 +4,8 @@ use super::{Actor, Event, Trace};
+ use std::{cell::RefCell, marker::PhantomData, sync::mpsc, thread};
+ use stm_backends::model::{Observer, Step};
+ use stm_spi::{
+-    Attempt, AttemptLog, Backend, Fault, SegmentGuard, SegmentedBackend, WaitInterrupt, WaitPort,
++    Attempt, AttemptAccess, AttemptLog, Backend, Fault, SegmentGuard, SegmentedBackend,
++    WaitInterrupt, WaitPort,
+ };
+
+ struct Pause {
+@@ -19,7 +20,33 @@ struct Recording {
+     trace: Trace,
+ }
+
++#[derive(Debug, Clone, Copy, Eq, PartialEq)]
++pub(super) enum Hint {
++    Single,
++    Pair,
++    Commit,
++    ReadOnly,
++}
++
++pub(super) fn dispatch<T>(word: Option<bool>, f: impl FnOnce() -> T) -> (T, Vec<Hint>) {
++    WORD.set(word);
++    assert!(HINTS.replace(Some(Vec::new())).is_none());
++    let result = f();
++    WORD.set(None);
++    (result, HINTS.take().unwrap())
++}
++
++fn hint(h: Hint) {
++    HINTS.with_borrow_mut(|hints| {
++        if let Some(hints) = hints {
++            hints.push(h);
++        }
++    });
++}
++
+ thread_local! {
++    static WORD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
++    static HINTS: RefCell<Option<Vec<Hint>>> = const { RefCell::new(None) };
+     static CURRENT: RefCell<Option<Recording>> = const { RefCell::new(None) };
+     static IMAGE: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+ }
+@@ -176,11 +203,32 @@ impl<B: SegmentedBackend> SegmentedBackend for Observed<B> {
+     }
+ }
+
++// Word calls have one body slot. The segmented owner has already read
++// the table generation when the watch asks for the initial read count.
++fn check_word_log(tx: &impl AttemptLog) {
++    let Some(selective) = WORD.get() else {
++        return;
++    };
++    let before = usize::from(!selective);
++    let (reads, writes) = (tx.read_count(), tx.write_count());
++    assert!((before..=before + 1).contains(&reads) && writes <= 1);
++    let slots = tx.access().unwrap();
++    if reads > before {
++        assert_eq!(slots.read_slot(before), Some(1));
++    }
++    if writes == 1 {
++        assert_eq!(reads, before + 1);
++        assert_eq!(slots.write_slot(0), Some(1));
++    }
++}
++
+ impl<T: AttemptLog> AttemptLog for Tx<T> {
+     fn read_count(&self) -> usize {
++        check_word_log(&self.0);
+         self.0.read_count()
+     }
+     fn write_count(&self) -> usize {
++        check_word_log(&self.0);
+         self.0.write_count()
+     }
+     fn access(&self) -> Option<&(impl stm_spi::AttemptAccess + ?Sized)> {
+@@ -192,19 +240,41 @@ impl<T: AttemptLog> AttemptLog for Tx<T> {
+ }
+
+ impl<T: Attempt> Attempt for Tx<T> {
++    fn read_single(&mut self, slot: usize) -> Result<u32, Fault> {
++        hint(Hint::Single);
++        emit(Event::Read(slot));
++        let result = self.0.read_single(slot);
++        emit(Event::ReadOut(result));
++        result
++    }
+     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
+         emit(Event::Read(slot));
+         let result = self.0.read(slot);
+         emit(Event::ReadOut(result));
+         result
+     }
++    fn write_after_single(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
++        hint(Hint::Pair);
++        emit(Event::Write(slot, value));
++        let result = self.0.write_after_single(slot, value);
++        emit(Event::Wrote(result));
++        result
++    }
+     fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
+         emit(Event::Write(slot, value));
+         let result = self.0.write(slot, value);
+         emit(Event::Wrote(result));
+         result
+     }
++    fn commit_read_only(self) -> Result<(), Fault> {
++        hint(Hint::ReadOnly);
++        emit(Event::Commit);
++        let result = self.0.commit_read_only();
++        emit(Event::Committed(result));
++        result
++    }
+     fn commit(self) -> Result<(), Fault> {
++        hint(Hint::Commit);
+         emit(Event::Commit);
+         let result = self.0.commit();
+         emit(Event::Committed(result));
+diff --git a/crates/stm-conformance/tests/retry_history/ss_waits.rs b/crates/stm-conformance/tests/retry_history/ss_waits.rs
+new file mode 100644
+index 0000000..b042a5f
+--- /dev/null
++++ b/crates/stm-conformance/tests/retry_history/ss_waits.rs
+@@ -0,0 +1,141 @@
++//! Additional SS-STM coverage with the original one-preemption scheduler.
++use super::*;
++
++type Narrow = stm_backends::v32::model::SsStm<Recorder>;
++type Wide = model::SsStmWide<Recorder>;
++struct Siblings;
++impl stm_spi::VersionGroups for Siblings {
++    const FIXED: &'static [(usize, usize)] = &[(1, 0)];
++}
++type Grouped =
++    <stm_backends::GroupedSsStm<Siblings> as model::FixedFixture>::Instrumented<Recorder>;
++
++macro_rules! word {
++    ($name:ident, {$($body:tt)*}, $($extra:tt)*) => {
++        stm::stm_module! {
++            pub mod $name {
++                pub shared { head: u32 = 5, marker: u32 = 0, $($extra)* }
++                pub transaction take() -> u32 { $($body)* }
++                pub transaction put() -> u32 {
++                    let n = read(marker);
++                    write(marker, n + 42);
++                    1
++                }
++            }
++        }
++    };
++}
++macro_rules! words {
++    ($reader:ident, $writer:ident, $($extra:tt)*) => {
++        word!($reader, {
++            let n = read(marker);
++            check(n > 0);
++            n
++        }, $($extra)*);
++        word!($writer, {
++            let n = read(marker);
++            if n == 0 { retry(); }
++            write(marker, n + 1);
++            n
++        }, $($extra)*);
++    }
++}
++words!(fixed_reader, fixed_writer,);
++words!(segmented_reader, segmented_writer, #[growable] list: List<u32, 1>);
++
++macro_rules! word_cases {
++    ($backend:ty, $fixed:ident, $seg:ident, $readonly:literal) => {{
++        sample!(@mode Some($readonly), $fixed, $backend, true, Stm::<B>::new().unwrap(),
++            |db| db.into_values(), "", 42, [],
++            |values, produced, consumed, _trace| {
++                assert!(produced);
++                assert_eq!(values.head, 5);
++                assert_eq!(values.marker, 42 + u32::from(consumed && !$readonly));
++            });
++        sample!(@mode Some($readonly), $seg, $backend, false, {
++            let builder = Stm::<B>::hosted(stm_host::Host);
++            let bytes = builder.maximum_bytes().unwrap();
++            builder.budget(bytes).new().unwrap()
++        }, |db| db.into_values().unwrap(), "", 42, [],
++            |values, produced, consumed, _trace| {
++                assert!(produced);
++                assert_eq!(values.head, 5);
++                assert_eq!(values.marker, 42 + u32::from(consumed && !$readonly));
++            });
++    }};
++}
++
++macro_rules! ss_backends {
++    ($($case:tt)*) => {{
++        check!(Narrow, $($case)*);
++        check!(Wide, $($case)*);
++        check!(Grouped, $($case)*);
++    }};
++}
++
++#[test]
++fn exhaustive_ss_poll_word() {
++    word_cases!(Narrow, fixed_reader, segmented_reader, true);
++    word_cases!(Wide, fixed_reader, segmented_reader, true);
++    word_cases!(Grouped, fixed_reader, segmented_reader, true);
++    word_cases!(Narrow, fixed_writer, segmented_writer, false);
++    word_cases!(Wide, fixed_writer, segmented_writer, false);
++    word_cases!(Grouped, fixed_writer, segmented_writer, false);
++}
++
++#[test]
++fn exhaustive_ss_poll_queue() {
++    ss_backends!(
++        fixed,
++        segmented,
++        "",
++        42,
++        [],
++        |values, produced, consumed, _trace| {
++            assert_eq!(
++                values.marker,
++                if consumed {
++                    8
++                } else if produced {
++                    7
++                } else {
++                    0
++                }
++            );
++            assert!(values.q().eq((produced && !consumed).then_some(42)));
++        }
++    );
++}
++
++#[test]
++fn exhaustive_ss_poll_or_else() {
++    for (label, left, right) in [
++        ("/both", true, true),
++        ("/left", true, false),
++        ("/right", false, true),
++    ] {
++        let expected = if left { 41 } else { 42 };
++        let marker = if left { 20 } else { 10 };
++        ss_backends!(
++            fixed_pair,
++            segmented_pair,
++            label,
++            expected,
++            [left, right],
++            |values, produced, consumed, trace| {
++                assert!(oracle::valid_choices(trace, left), "{trace:?}");
++                assert_eq!(values.marker, if consumed { marker } else { 0 });
++                assert!(
++                    values
++                        .left()
++                        .eq((produced && left && !consumed).then_some(41))
++                );
++                assert!(
++                    values
++                        .right()
++                        .eq((produced && right && (!consumed || left)).then_some(42))
++                );
++            }
++        );
++    }
++}
+diff --git a/crates/stm-conformance/tests/retry_history.rs b/crates/stm-conformance/tests/retry_history.rs
+index 684f91d..b570736 100644
+--- a/crates/stm-conformance/tests/retry_history.rs
++++ b/crates/stm-conformance/tests/retry_history.rs
+@@ -122,6 +122,14 @@ struct Coverage {
+     resumed: usize,
+     resumed_hit: usize,
+     conflicts: usize,
++    word_retry_success: usize,
++    word_retry_limit: usize,
++}
++
++enum WordPath {
++    NoConflict,
++    RetrySuccess,
++    RetryLimit,
+ }
+
+ fn lost_wake(produced: bool, armed: bool, notified: bool) -> bool {
+@@ -135,6 +143,7 @@ struct Sample {
+     produced: bool,
+     consumed: bool,
+     resumed: bool,
++    word_path: Option<WordPath>,
+ }
+
+ impl Sample {
+@@ -153,6 +162,11 @@ impl Sample {
+         assert_eq!(self.consumed, has(Actor::Take, Event::Committed(Ok(()))));
+         assert!(self.produced || !self.consumed);
+         counts.schedules += 1;
++        match self.word_path {
++            Some(WordPath::RetrySuccess) => counts.word_retry_success += 1,
++            Some(WordPath::RetryLimit) => counts.word_retry_limit += 1,
++            Some(WordPath::NoConflict) | None => {}
++        }
+         counts.prefixes += trace.len();
+         counts.atomic += trace
+             .iter()
+@@ -188,8 +202,10 @@ fn explore(name: &str, backend: &str, mut replay: impl FnMut(Actor, usize, u32)
+     // clock tick. Keep the one-attempt pass and also allow the consumer
+     // to retry once, after the read conflict advances the clock.
+     let same_tick = backend.starts_with("dctl-") || backend.starts_with("dcotl-");
+-    for attempts in 1..=if same_tick { 2 } else { 1 } {
++    let ss = backend.starts_with("ss-stm");
++    for attempts in 1..=if same_tick || ss { 2 } else { 1 } {
+         let mut counts = Coverage::default();
++        let (mut take_cuts, mut put_cuts) = (0, 0);
+         for first in [Actor::Take, Actor::Put] {
+             for at in 1.. {
+                 let sample = replay(first, at, attempts);
+@@ -197,10 +213,16 @@ fn explore(name: &str, backend: &str, mut replay: impl FnMut(Actor, usize, u32)
+                 // Before the first switch this actor runs in isolation. The Done
+                 // boundary therefore also covers the corresponding serial order.
+                 if sample.trace[at - 1].1 == Event::Done {
++                    match first {
++                        Actor::Take => take_cuts = at,
++                        Actor::Put => put_cuts = at,
++                    }
+                     break;
+                 }
+             }
+         }
++        assert!(take_cuts > 0 && put_cuts > 0);
++        assert_eq!(take_cuts + put_cuts, counts.schedules, "{name}");
+         assert!(counts.atomic > 0 && counts.aborted_after_read > 0);
+         assert!(counts.before_arm > 0 && counts.resumed > 0);
+         if !same_tick || attempts == 2 {
+@@ -208,7 +230,7 @@ fn explore(name: &str, backend: &str, mut replay: impl FnMut(Actor, usize, u32)
+             assert_eq!(counts.resumed_hit, counts.resumed, "{name}");
+         }
+         println!(
+-            "{name} A={attempts} schedules={} prefixes={} atomics={} producer={} consumer={} aborted_read={} before_arm={} before_hit={} resumed={} resumed_hit={} terminal_conflict={}",
++            "{name} A={attempts} schedules={} prefixes={} atomics={} producer={} consumer={} aborted_read={} before_arm={} before_hit={} resumed={} resumed_hit={} terminal_conflict={} take_cuts={take_cuts} put_cuts={put_cuts} word_retry_success={} word_retry_limit={}",
+             counts.schedules,
+             counts.prefixes,
+             counts.atomic,
+@@ -219,13 +241,18 @@ fn explore(name: &str, backend: &str, mut replay: impl FnMut(Actor, usize, u32)
+             counts.before_hit,
+             counts.resumed,
+             counts.resumed_hit,
+-            counts.conflicts
++            counts.conflicts,
++            counts.word_retry_success,
++            counts.word_retry_limit
+         );
+     }
+ }
+
+ macro_rules! sample {
+-    ($module:ident, $backend:ty, $selective:expr, $constructor:expr, |$db:ident| $finish:expr,
++    ($module:ident, $($args:tt)*) => {
++        sample!(@mode None, $module, $($args)*)
++    };
++    (@mode $mode:expr, $module:ident, $backend:ty, $selective:expr, $constructor:expr, |$db:ident| $finish:expr,
+      $label:expr, $expected:expr, [$($arg:expr),*],
+      |$values:ident, $produced:ident, $consumed:ident, $trace:ident| $verify:block) => {{
+         use $module::*;
+@@ -237,7 +264,7 @@ macro_rules! sample {
+                 let db = ($constructor).with_waiters::<1, _>(Port::default());
+                 assert_eq!(db.wait_buckets() != 0, $selective);
+                 let initial = record::image();
+-                let (trace, produced, consumed, resumed) = {
++                let (trace, produced, consumed, resumed, word_path) = {
+                     let mut reader = Context::<B>::new();
+                     let mut writer = Context::<B>::new();
+                     let policy = Policy::max_attempts(1)
+@@ -248,9 +275,11 @@ macro_rules! sample {
+                     let read_policy = Policy::max_attempts(attempts)
+                         .unwrap()
+                         .with_instruction_budget(u32::MAX);
+-                    let read = || take.poll(&mut reader, read_policy, WAIT);
+-                    let write = || put.run(&mut writer, policy);
+-                    let (poll, published, mut trace) = match first {
++                    let mode: Option<bool> = $mode;
++                    let word = mode.map(|_| $selective);
++                    let read = || record::dispatch(word, || take.poll(&mut reader, read_policy, WAIT));
++                    let write = || record::dispatch(word, || put.run(&mut writer, policy));
++                    let ((poll, mut take_hints), (published, put_hints), mut trace) = match first {
+                         Actor::Take => record::split(first, at, read, write),
+                         Actor::Put => {
+                             let (p, c, t) = record::split(first, at, write, read);
+@@ -274,7 +303,8 @@ macro_rules! sample {
+                             );
+                             if produced {
+                                 resumed = true;
+-                                let (wake, tail) = record::resume(|| pending.resume());
++                                let ((wake, hints), tail) = record::resume(|| record::dispatch(word, || pending.resume()));
++                                take_hints.extend(hints);
+                                 trace.extend(tail);
+                                 let WaitPoll::Ready(report) = wake else {
+                                     panic!("suspended after notified update: {trace:?}")
+@@ -287,6 +317,35 @@ macro_rules! sample {
+                             }
+                         }
+                     };
++                    let word_path = mode.map(|read_only| {
++                        let (retries, conflicts, success) =
++                            word_hints(&trace, $selective, read_only, take_hints, put_hints, attempts);
++                        let report = result.as_ref().expect("the only producer must succeed");
++                        assert_eq!(
++                            (report.stats.retries, report.stats.conflicts, u64::from(report.stats.resubmissions)),
++                            (retries, u64::from(conflicts), retries),
++                            "first={first:?} cut={at} {trace:?}"
++                        );
++                        // All zero reads precede any read conflict, so the last
++                        // request accounts for every conflict but no zero reads.
++                        let last = report.last.as_ref().unwrap();
++                        let mut reasons = [0; 5];
++                        reasons[stm::ConflictReason::Read as usize] = conflicts;
++                        assert_eq!(
++                            (last.attempts, last.conflicts, last.reasons),
++                            (conflicts + u32::from(success), conflicts, reasons),
++                            "first={first:?} cut={at} {trace:?}"
++                        );
++                        if success {
++                            assert!(conflicts < attempts);
++                            assert_eq!(last.result, Ok($expected));
++                            if conflicts == 0 { WordPath::NoConflict } else { WordPath::RetrySuccess }
++                        } else {
++                            assert_eq!(conflicts, attempts);
++                            assert_eq!(last.result, Err(Failure::RetryLimit { last: stm::ConflictReason::Read }));
++                            WordPath::RetryLimit
++                        }
++                    });
+                     let consumed = result.is_some_and(|report| {
+                         assert_eq!(report.error, None, "first={first:?} cut={at} {trace:?}");
+                         assert!(
+@@ -308,8 +367,13 @@ macro_rules! sample {
+                         );
+                         result.is_ok()
+                     });
+-                    assert!(oracle::valid_summaries(&trace, $selective), "{trace:?}");
+-                    (trace, produced, consumed, resumed)
++                    if mode == Some(true) && $selective {
++                        // This extra fixed-layout reader commits without a write summary.
++                        assert!(read_only_summaries(&trace), "{trace:?}");
++                    } else {
++                        assert!(oracle::valid_summaries(&trace, $selective), "{trace:?}");
++                    }
++                    (trace, produced, consumed, resumed, word_path)
+                 };
+                 let $db = db;
+                 let $values = $finish;
+@@ -322,6 +386,7 @@ macro_rules! sample {
+                     produced,
+                     consumed,
+                     resumed,
++                    word_path,
+                 }
+             },
+         );
+@@ -452,3 +517,130 @@ fn omitting_the_recheck_strands_a_real_item() {
+     assert!(lost_wake(true, waiter.is_armed().unwrap(), notified));
+     assert_eq!(take.run(&mut cx, policy).result, Ok(42));
+ }
++
++// The existing queue oracle requires writes by both actors. The extra
++// read-only consumer summarizes retry dependencies but never a commit.
++fn read_only_summaries(trace: &Trace) -> bool {
++    for actor in [Actor::Take, Actor::Put] {
++        let mut failed = false;
++        let mut summary = false;
++        for &(_, event) in trace.iter().filter(|(who, _)| *who == actor) {
++            match event {
++                Event::Commit | Event::Abort => {
++                    let required = !failed && (actor == Actor::Put || event == Event::Abort);
++                    if summary != required {
++                        return false;
++                    }
++                    summary = false;
++                }
++                _ if summary => return false,
++                Event::Summary => summary = true,
++                Event::Begin => failed = false,
++                Event::ReadOut(Err(_)) | Event::Wrote(Err(_)) => failed = true,
++                _ => {}
++            }
++        }
++        if summary {
++            return false;
++        }
++    }
++    true
++}
++
++// Derive the only permitted body, outcome and hints from the returned
++// marker value in this attempt. A retry starts a new, independent check.
++fn word_hints(
++    trace: &Trace,
++    selective: bool,
++    read_only: bool,
++    take: Vec<record::Hint>,
++    put: Vec<record::Hint>,
++    attempts: u32,
++) -> (u64, u32, bool) {
++    use Event::*;
++    use record::Hint;
++    let (mut retries, mut conflicts, mut success) = (0, 0, false);
++    for (actor, hints) in [(Actor::Take, take), (Actor::Put, put)] {
++        let events: Vec<_> = trace
++            .iter()
++            .filter_map(|&(who, e)| {
++                (who == actor
++                    && !matches!(
++                        e,
++                        Atomic(_)
++                            | Summary
++                            | Storage
++                            | Register
++                            | Status
++                            | Wake
++                            | Unregister
++                            | Done
++                    ))
++                .then_some(e)
++            })
++            .collect();
++        let mut expected = Vec::new();
++        for attempt in events.split_inclusive(|e| matches!(e, Committed(_) | Aborted)) {
++            if actor == Actor::Take {
++                assert!(
++                    !success && conflicts < attempts,
++                    "unexpected retry {trace:?}"
++                );
++            }
++            let [Begin, Began(Ok(())), entered @ ..] = attempt else {
++                panic!("unexpected admission {attempt:?}");
++            };
++            let mut body = entered;
++            if !selective {
++                let [Read(generation), ReadOut(Ok(0)), rest @ ..] = body else {
++                    panic!("missing table generation {attempt:?}");
++                };
++                assert!(*generation > 1);
++                body = rest;
++            }
++            let [Read(1), ReadOut(result), tail @ ..] = body else {
++                panic!("missing marker read {attempt:?}");
++            };
++            expected.push(Hint::Single);
++            match (actor, result) {
++                (Actor::Take, Ok(0)) => {
++                    // Once the sole producer invalidates a read, it either
++                    // holds the lock or has published 42. It never restores 0.
++                    assert_eq!(conflicts, 0);
++                    retries += 1;
++                    assert_eq!(tail, [Abort, Aborted]);
++                }
++                (Actor::Take, Err(Fault::Conflict(stm::ConflictReason::Read))) => {
++                    conflicts += 1;
++                    assert_eq!(tail, [Abort, Aborted]);
++                }
++                (Actor::Take, Ok(42)) if read_only => {
++                    success = true;
++                    assert_eq!(tail, [Commit, Committed(Ok(()))]);
++                    expected.push(Hint::ReadOnly);
++                }
++                (Actor::Put, Ok(0)) | (Actor::Take, Ok(42)) => {
++                    let value = if actor == Actor::Take {
++                        success = true;
++                        43
++                    } else {
++                        42
++                    };
++                    assert_eq!(
++                        tail,
++                        [Write(1, value), Wrote(Ok(())), Commit, Committed(Ok(()))]
++                    );
++                    expected.extend([Hint::Pair, Hint::Commit]);
++                }
++                _ => panic!("unexpected marker result {actor:?} {attempt:?}"),
++            }
++        }
++        assert!(!expected.is_empty());
++        assert_eq!(hints, expected, "{actor:?} {trace:?}");
++    }
++    (retries, conflicts, success)
++}
++
++#[cfg(all(feature = "model", feature = "version32", feature = "version-groups"))]
++#[path = "retry_history/ss_waits.rs"]
++mod ss_waits;
