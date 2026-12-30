@@ -252,6 +252,14 @@ impl<S: Store, D: Delegation> RuntimeWorker<'_, S, D> {
         self.worker.reply_wait
     }
 
+    /// Outcome of the last attempt to append to an additional lane.
+    /// None if no such CAS was attempted, including a primary-key join.
+    /// Like reply timing, foreign calls leave this observation unchanged.
+    #[cfg(feature = "wait-timing")]
+    pub fn last_alternate_join(&self) -> Option<bool> {
+        self.worker.alternate
+    }
+
     /// Return the committed value or the store-specific terminal error.
     /// Preparation errors are converted from [`Error`] into that same type.
     ///
