@@ -68,10 +68,16 @@ struct Counts {
     requests: u64,
     completed: u64,
     calls: u64,
+    max_calls: u64,
     attempts: u64,
     conflicts: u64,
     hit_limit: u64,
     limits: u64,
+    limit_begin: u64,
+    limit_read: u64,
+    limit_validation: u64,
+    limit_write: u64,
+    limit_clock: u64,
     resubmitted: u64,
     exhausted: u64,
     active: u64,
@@ -86,6 +92,18 @@ struct Counts {
     followers: u64,
     waits: u64,
     wait_ns: u64,
+}
+
+// The low 48 bits cover up to 2^32 requests of 2^10 calls per issuer.
+// SplitMix64 uses the same constants as the STAMP benchmark.
+fn backoff_spins(issuer: usize, calls: u64, retry: u32) -> u64 {
+    let mut x = ((issuer as u64) << 48) | calls;
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    let jitter = x ^ (x >> 31);
+    let base = 1u64 << (9 + retry.min(3));
+    base + (jitter & (base - 1))
 }
 
 const BINS: usize = 57 * 256;
@@ -140,6 +158,7 @@ impl Histogram {
 #[repr(align(128))]
 pub(super) struct Meter {
     gate: Arc<Gate>,
+    issuer: usize,
     clock: Option<Monitor>,
     tx: bool,
     hist: Histogram,
@@ -186,20 +205,41 @@ impl Meter {
         self.counts.conflicts += u64::from(conflicts);
     }
     pub fn request<T>(&mut self, mut issue: impl FnMut(&mut Self, u64) -> Step<T>) -> Step<T> {
+        use stm::ConflictReason;
+        let previous_calls = self.counts.calls;
         let start = self.begin()?;
         for call in 1..=LIMIT {
             // The issuer stops the clock on success before counting roles or attempts.
-            match issue(self, start) {
-                Ok(output) => return Ok(output),
-                Err(Fault::Tx(SharedError::Stm(stm::Error::RetryLimit { .. }))) => {
+            let result = issue(self, start);
+            self.counts.max_calls = self
+                .counts
+                .max_calls
+                .max(self.counts.calls - previous_calls);
+            match result {
+                Ok(output) => {
+                    if call > 1
+                        && let Some(clock) = &mut self.clock
+                    {
+                        clock.poll(self.counts.completed as usize);
+                    }
+                    return Ok(output);
+                }
+                Err(Fault::Tx(SharedError::Stm(stm::Error::RetryLimit { last }))) => {
                     self.counts.limits += 1;
+                    match last {
+                        ConflictReason::Begin => self.counts.limit_begin += 1,
+                        ConflictReason::Read => self.counts.limit_read += 1,
+                        ConflictReason::Validation => self.counts.limit_validation += 1,
+                        ConflictReason::WriteLock => self.counts.limit_write += 1,
+                        ConflictReason::ClockReservation => self.counts.limit_clock += 1,
+                    }
                     self.counts.hit_limit += u64::from(call == 1);
                     if call == LIMIT {
                         self.counts.exhausted += 1;
                         return Err(Fault::Starved);
                     }
                     self.counts.resubmitted += 1;
-                    for _ in 0..(1u32 << call.min(10)) {
+                    for _ in 0..backoff_spins(self.issuer, self.counts.calls, call) {
                         spin_loop();
                     }
                 }
@@ -345,6 +385,7 @@ pub(super) fn measure<C, L: Send>(
                         };
                         let mut m = Meter {
                             gate: gate.clone(),
+                            issuer: id,
                             clock,
                             tx,
                             hist: Histogram::new(),
@@ -501,15 +542,73 @@ mod tests {
         assert_eq!(h.n, 10);
         assert_eq!((h.min, h.max), (0, u64::MAX));
     }
-    #[test]
-    fn retry_limit_is_counted_once_and_terminal_failures_are_never_replayed() {
-        let mut m = Meter {
+    fn meter() -> Meter {
+        Meter {
             gate: Arc::default(),
+            issuer: 0,
             clock: None,
             tx: true,
             hist: Histogram::new(),
             counts: Counts::default(),
-        };
+        }
+    }
+
+    #[test]
+    fn deterministic_backoff_uses_the_issuer_and_cumulative_calls_and_caps_at_retry_three() {
+        assert_eq!(backoff_spins(0, 1, 1), 1217);
+        assert_eq!(backoff_spins(1, 1, 1), 1257);
+        assert_eq!(backoff_spins(1, 2, 1), 1814);
+        assert_eq!(backoff_spins(1, 2, 2), 3862);
+        assert_eq!(backoff_spins(1, 3, 3), 4402);
+        assert_eq!(backoff_spins(6, (1 << 42) - 1, LIMIT - 1), 4246);
+        for issuer in 0..7 {
+            for retry in 1..LIMIT {
+                let calls = u64::from(retry);
+                let spins = backoff_spins(issuer, calls, retry);
+                let base = 1 << (9 + retry).min(12);
+                assert!((base..2 * base).contains(&spins));
+                assert_eq!(spins, backoff_spins(issuer, calls, retry.min(3)));
+            }
+        }
+    }
+
+    #[test]
+    fn only_stm_calls_contribute_to_the_maximum_and_each_limit_has_one_reason() {
+        use stm::ConflictReason::*;
+        let mut m = meter();
+        let start = m.begin().unwrap();
+        m.finish(start);
+        assert_eq!(m.counts.max_calls, 0);
+
+        let mut reasons = [Read, Validation, WriteLock, ClockReservation, Begin, Read].into_iter();
+        m.request(|m, start| {
+            if let Some(last) = reasons.next() {
+                m.call(LIMIT, LIMIT);
+                Err(Fault::Tx(SharedError::Stm(stm::Error::RetryLimit { last })))
+            } else {
+                m.finish(start);
+                m.call(1, 0);
+                Ok(())
+            }
+        })
+        .unwrap();
+        let c = &m.counts;
+        assert_eq!((c.limits, c.hit_limit, c.max_calls), (6, 1, 7));
+        assert_eq!(
+            (
+                c.limit_begin,
+                c.limit_read,
+                c.limit_validation,
+                c.limit_write,
+                c.limit_clock
+            ),
+            (1, 2, 1, 1, 1)
+        );
+    }
+
+    #[test]
+    fn retry_limit_is_counted_once_and_terminal_failures_are_never_replayed() {
+        let mut m = meter();
         let limit = Fault::Tx(SharedError::Stm(stm::Error::RetryLimit {
             last: stm::ConflictReason::Begin,
         }));
@@ -531,15 +630,32 @@ mod tests {
             (1, 3, 3)
         );
         assert_eq!((m.counts.calls, m.counts.attempts, m.hist.n), (4, 3073, 1));
+        assert_eq!(m.counts.max_calls, 4);
         assert_eq!(
             m.request::<()>(|_, _| Err(Fault::Invalid)),
             Err(Fault::Invalid)
         );
-        assert_eq!(m.request::<()>(|_, _| Err(limit)), Err(Fault::Starved));
+        let exhausted = m.request::<()>(|m, _| {
+            m.call(LIMIT, LIMIT);
+            Err(limit)
+        });
+        assert_eq!(exhausted, Err(Fault::Starved));
         assert_eq!(
             (m.counts.hit_limit, m.counts.exhausted, m.hist.n),
             (2, 1, 1)
         );
         assert_eq!(m.counts.resubmitted, 1026);
+        assert_eq!((m.counts.limits, m.counts.limit_begin), (1027, 1027));
+        assert_eq!(m.counts.max_calls, 1024);
+        m.request(|m, start| {
+            m.finish(start);
+            m.call(1, 0);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            (m.counts.calls, m.counts.max_calls, m.hist.n),
+            (1029, 1024, 2)
+        );
     }
 }
