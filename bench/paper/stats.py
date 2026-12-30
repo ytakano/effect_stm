@@ -2,7 +2,6 @@
 from bisect import bisect_left
 from collections import Counter
 from itertools import accumulate
-from math import isfinite
 
 
 def require(ok, message):
@@ -30,21 +29,26 @@ def histogram(data):
     n, total, lo, hi = (data[k] for k in ("n", "sum", "min", "max"))
     require(type(n) is int and 0 <= n <= 7 * 2**32 and type(total) is int, "invalid count")
     bins = Counter()
-    lower = upper = 0
     last = -1
     for i, count in data["bins"]:
         require(type(i) is int and last < i < 57*256 and type(count) is int
                 and 0 < count <= n, "duplicate, negative or unordered bucket")
         last = i
         bins[i] = count
-        a, b = interval(i)
-        lower += a * count
-        upper += b * count
     require(bins.total() == n, "inconsistent histogram")
     if n:
         require(type(lo) is int and type(hi) is int and 0 <= lo <= hi < 2**64
                 and index(lo) == min(bins) and index(hi) == max(bins)
-                and max(n*lo, lower) <= total <= min(n*hi, upper), "invalid moments")
+                and (n > 1 or lo == hi), "invalid extrema")
+        # Reserve one occurrence of each exact extremum. Both may fall
+        # in the same bucket, including a singleton distribution.
+        lower = upper = lo + (hi if n > 1 else 0)
+        for i, count in bins.items():
+            a, b = interval(i)
+            other = count - (i == index(lo)) - (n > 1 and i == index(hi))
+            lower += max(a, lo) * other
+            upper += min(b, hi) * other
+        require(lower <= total <= upper, "invalid moments")
     else:
         require(lo is hi is None and total == 0, "invalid empty histogram")
     return bins
@@ -137,7 +141,3 @@ def diagnostics(row):
             "ro_per_attempt": ratio(totals["read_only"], totals["attempts"]),
             "read_hit_rate": ratio(totals["single_reads"], totals["single_read_hints"]),
             "write_hit_rate": ratio(totals["single_writes"], totals["single_write_hints"])}
-
-
-def check_number(x):
-    return type(x) in (int, float) and isfinite(x)

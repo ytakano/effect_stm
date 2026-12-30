@@ -48,6 +48,12 @@ class Tests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 histogram(h | change)
 
+    def test_extrema_inside_one_bucket(self):
+        for n, total in ((1, 512), (2, 1026)):
+            with self.assertRaises(ValueError):
+                histogram(dict(n=n, sum=total, min=512, max=513, bins=[[512, n]]))
+        self.assertEqual(histogram(row(512, 513)["hist"]), {512: 2})
+
     def test_denominators(self):
         w = dict(requests=10, completed=10, calls=12, limits=2, hit_limit=1, members=2,
                  eligible=3, leaders=1, batches=1, followers=2, alternate_cas=2, alternate_join=1)
