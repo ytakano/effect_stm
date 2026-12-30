@@ -6,11 +6,19 @@ import json
 import math
 from collections import defaultdict
 from pathlib import Path
+from statistics import median
 
 from .schedule import APPS, FIGURES, NAMES, schedule
 from .stats import ratio, require
 
 NA = r"\na"
+VARIATION = {
+    "labyrinth": (("reroutes", "再探索回数"), ("path_points", "経路点数"),
+                  ("copy_grid", r"格子複製率 (\%)")),
+    "yada": (("restarts", "再探索回数"), ("success", "細分化回数"), ("reserved", "予約済みスロット数")),
+    "vacation": (("booked", "成立予約数"), ("canceled", "取消予約数"),
+                 ("remaining_bookings", "残存予約数")),
+}
 
 
 def csv_rows(path):
@@ -105,18 +113,87 @@ def checked_inputs(data):
     require(set(main) == grid and set(details) == {k for k in grid if k[0] in (6, 7)},
             "wrong study grid")
     valid = defaultdict(list)
+    completed = {}
     for item, row in zip(schedule("study"), csv_rows(study/"observations.csv.gz"), strict=True):
-        require(row["id"] == item["id"] and key(row) == key(item)
-                and row["phase"] == item["phase"] and row["input_sha256"] == decision["inputs"][item["app"]],
+        require(all(row.get(k) == str(v) for k, v in item.items())
+                and row["status"] in ("complete", "exhausted", "timeout")
+                and row["input_sha256"] == decision["inputs"][item["app"]],
                 "different schedule or inputs")
-        if row["phase"] == "study" and row["status"] == "complete":
-            valid[key(row)].append(int(row["requests"]))
+        if row["status"] == "complete":
+            requests = int(row["requests"])
+            completed[item["id"]] = (item, requests)
+            if item["phase"] == "study":
+                valid[key(item)].append(requests)
     for k, r in main.items():
         n = len(valid[k])
         require(int(r["planned"]) == n+int(r["incomplete"]) == 36 and int(r["complete"]) == n
                 and r["input_sha256"] == decision["inputs"][k[1]]
                 and (not n or sum(valid[k]) == int(r["requests"])), f"inconsistent totals {k}")
-    return main, pairs, details, valid
+    work = variation_records(completed, csv_rows(study/"quality.csv.gz"))
+    return main, pairs, details, valid, work
+
+
+def grid_copy_rate(row, requests):
+    error = f"invalid request counts {row['id']}"
+    # Preserve repeated JSON keys until the field count has been checked.
+    fields = json.loads(row.get("request_counts") or "null", object_pairs_hook=tuple)
+    require(isinstance(fields, tuple) and len(fields) == 5, error)
+    counts = dict(fields)
+    require(counts.keys() == {"pop", "copy_grid", "stage", "reserve", "publish"}
+            and all(type(n) is int and n >= 0 for n in counts.values())
+            and sum(counts.values()) == requests > 0, error)
+    return counts["copy_grid"] / requests
+
+
+def variation_records(completed, quality):
+    """Consume all completed IDs, keeping only the workload data for the table."""
+    work = defaultdict(dict)
+    for row in quality:
+        mid = row.get("id")
+        require(mid in completed, f"duplicate or unexpected quality ID {mid}")
+        item, requests = completed.pop(mid)
+        f, app, engine, workers = key(item)
+        require(row.get("app") == app, f"wrong quality app {mid}")
+        copy_rate = grid_copy_rate(row, requests) if app == "labyrinth" else None
+        if item["phase"] != "study" or f != 2 or app not in VARIATION or workers not in (1, 7):
+            continue
+        values = {}
+        for metric, _ in VARIATION[app]:
+            if metric == "copy_grid":
+                values[metric] = copy_rate
+            else:
+                value = row.get(metric)
+                require(value and value.isascii() and value.isdigit(), f"invalid {metric} for {mid}")
+                values[metric] = int(value)
+        work[app, engine, workers][item["rep"]] = values
+    require(not completed, f"missing quality records: {len(completed)}")
+    return work
+
+
+def variation_median(samples, metric):
+    if not samples:
+        return NA
+    if metric == "copy_grid":
+        return fmt(median(samples), 3, 100)
+    # Both middle ranks coincide for an odd number of integer samples.
+    samples.sort()
+    twice = samples[(len(samples)-1)//2] + samples[len(samples)//2]
+    return count(twice//2) + (".5" if twice % 2 else "")
+
+
+def variation_table(work):
+    rows = []
+    for app, metrics in VARIATION.items():
+        group = [[NAMES[app] if i == 0 else "", label] for i, (_, label) in enumerate(metrics)]
+        for p in (1, 7):
+            ss, mutex = (work[app, e, p] for e in ("ss", "mutex"))
+            reps = ss.keys() & mutex.keys()
+            for row, (metric, _) in zip(group, metrics, strict=True):
+                for data in (ss, mutex):
+                    row.append(variation_median([data[r][metric] for r in reps], metric))
+        rows.extend(group)
+    return tabular(["アプリ", "指標", "SS", "Mutex", "SS", "Mutex"], rows, left=2, groups=3,
+                   bands=((2, "1並列"), (2, "7並列")))
 
 
 def application_tables(main, pairs, valid):
@@ -256,9 +333,10 @@ def specialization_tables(main, pairs, details):
 
 
 def render(data):
-    main, pairs, details, valid = checked_inputs(data)
+    main, pairs, details, valid, work = checked_inputs(data)
     return (application_tables(main, pairs, valid) | scaling_tables(main, pairs)
-            | delegation_tables(main, pairs) | specialization_tables(main, pairs, details))
+            | delegation_tables(main, pairs) | specialization_tables(main, pairs, details)
+            | {"variation": variation_table(work)})
 
 
 def run():

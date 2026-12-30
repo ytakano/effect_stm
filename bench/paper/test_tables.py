@@ -1,5 +1,6 @@
 import contextlib
 import io
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -7,7 +8,7 @@ import unittest
 from . import test_report
 from .report import export, summarize
 from .schedule import APPS, schedule
-from .tables import NA, fmt, render, tabular
+from .tables import NA, fmt, render, tabular, variation_records, variation_table
 
 
 class Tables(unittest.TestCase):
@@ -29,6 +30,17 @@ class Tables(unittest.TestCase):
             records = {i: test_report.Reporting.observation(it)
                        for i, it in enumerate(schedule("study"))}
             for v in records.values():
+                item = v["item"]
+                quality = v["row"]["details"]
+                if item["app"] == "labyrinth":
+                    quality.update(reroutes=0, path_points=182136,
+                                   request_counts=dict(pop=1, copy_grid=1, stage=0, reserve=0, publish=0))
+                elif item["app"] == "yada":
+                    quality.update(restarts=5, success=item["rep"], reserved=2000000)
+                elif item["app"] == "vacation":
+                    quality.update(booked=100, canceled=10, remaining_bookings=90)
+                    if item["figure"] == 2 and item["workers"] == 7 and item["engine"] == "mutex":
+                        v["row"]["status"] = "timeout"
                 v["row"]["layout"] = dict(cells=12, reads=3, writes=1, groups=2, covered=4,
                                           reserved_bytes=96, active_bytes=80, active_reduction=1/6)
             tables = summarize(records, {}, "study")
@@ -44,7 +56,13 @@ class Tables(unittest.TestCase):
                           "decision.json": decision}
             export(diagnostic, base/"diagnostic")
             out = render(base)
-            self.assertEqual(len(out), 13)
+            self.assertEqual(len(out), 14)
+            self.assertIn("経路点数 & 182,136 & 182,136 & 182,136 & 182,136", out["variation"])
+            self.assertIn("細分化回数 & 18.5 & 18.5 & 18.5 & 18.5", out["variation"])
+            self.assertIn("予約済みスロット数 & 2,000,000", out["variation"])
+            self.assertIn(r"成立予約数 & 100 & 100 & \na & \na", out["variation"])
+            self.assertIn(r"取消予約数 & 10 & 10 & \na & \na", out["variation"])
+            self.assertIn(r"残存予約数 & 90 & 90 & \na & \na", out["variation"])
             self.assertIn("TL2 到達率", out["one"])
             self.assertEqual(out["work"].count("SS (1)"), len(APPS))
             self.assertEqual(out["hits"].count("TL2 (7)"), len(APPS))
@@ -56,3 +74,58 @@ class Tables(unittest.TestCase):
             export(diagnostic, base/"diagnostic")
             with self.assertRaisesRegex(ValueError, "diagnostic build"):
                 render(base)
+
+    def test_quality_covers_all_and_only_completions_including_warmups(self):
+        warm, other = schedule("study")[:2]
+        completed = {item["id"]: (item, 1) for item in (warm, other)}
+        a, b = [dict(id=item["id"], app=item["app"]) for item in (warm, other)]
+        self.assertFalse(variation_records(completed.copy(), [b, a]))
+        for rows, reason in (([b], "missing"), ([a, a], "duplicate"),
+                             ([a, b, dict(id="unplanned")], "unexpected"),
+                             ([a | dict(app="wrong"), b], "wrong quality app")):
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                variation_records(completed.copy(), rows)
+
+    def test_same_repetitions_only_and_median_of_per_round_fractions(self):
+        completed, rows = {}, []
+
+        def add(engine, workers, rep, reroutes, copied, requests, phase="study", figure=2):
+            mid = str(len(rows))
+            item = dict(engine=engine, workers=workers, rep=rep, phase=phase, figure=figure,
+                        app="labyrinth")
+            completed[mid] = (item, requests)
+            counts = dict(pop=requests-copied, copy_grid=copied, stage=0, reserve=0, publish=0)
+            rows.append(dict(id=mid, app="labyrinth", reroutes=str(reroutes), path_points="300",
+                             request_counts=json.dumps(counts)))
+
+        add("ss", 1, 1, 900, 0, 1)
+        add("ss", 1, 2, 1, 1, 2)
+        add("ss", 1, 3, 2, 3, 10)
+        add("mutex", 1, 2, 4, 0, 100)
+        add("mutex", 1, 3, 6, 1, 5)
+        add("mutex", 1, 4, 100, 1, 1)
+        add("ss", 7, 1, 0, 0, 1)
+        add("mutex", 7, 1, 9, 1, 2)
+        add("ss", 7, 1, 999, 1, 1, phase="warm")
+        add("ss", 7, 1, 999, 1, 1, figure=1)
+        out = variation_table(variation_records(completed, rows))
+        self.assertIn("Labyrinth & 再探索回数 & 1.5 & 5 & 0 & 9", out)
+        self.assertIn(r"格子複製率 (\%) & 40.000 & 10.000 & 0.000 & 50.000", out)
+        self.assertIn(r"Yada & 再探索回数 & \na & \na & \na & \na", out)
+
+    def test_labyrinth_breakdown_has_five_integer_counts_summing_to_requests(self):
+        item = dict(engine="ss", workers=7, rep=1, phase="study", figure=2, app="labyrinth")
+        row = dict(id="x", app="labyrinth", reroutes="0", path_points="100")
+        counts = dict(pop=1, copy_grid=2, stage=3, reserve=4, publish=0)
+        for broken in (counts | dict(copy_grid=1), counts | dict(pop=True), counts | dict(extra=0),
+                       counts | dict(stage=-1, reserve=8), counts | dict(copy_grid=2.0),
+                       {k: v for k, v in counts.items() if k != "publish"}, []):
+            with self.subTest(broken=broken), self.assertRaisesRegex(ValueError, "request counts"):
+                variation_records({"x": (item, 10)}, [row | dict(request_counts=json.dumps(broken))])
+        duplicate = '{"pop":0,' + json.dumps(counts)[1:]
+        with self.assertRaisesRegex(ValueError, "request counts"):
+            variation_records({"x": (item | dict(phase="warm"), 10)},
+                              [row | dict(request_counts=duplicate)])
+        with self.assertRaisesRegex(ValueError, "invalid reroutes"):
+            variation_records({"x": (item, 10)}, [row | dict(request_counts=json.dumps(counts),
+                                                             reroutes="-1")])
