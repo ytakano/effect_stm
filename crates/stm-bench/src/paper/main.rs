@@ -225,14 +225,14 @@ macro_rules! paper_app {
             } else {
                 (Some(tx::Stm::<B>::with_initial(app.initial())?),None)
             };
-            let (mut row,locals)={
+            let (mut row,locals,coordinator_bytes,issuer_bytes)={
                 let builder=||Runtime::builder(db.as_ref().unwrap()).max_attempts(LIMIT).max_delegates(7)
                     .instruction_budget(u32::MAX).yield_hook(thread::yield_now);
                 let single=(case.engine=="single").then(||builder().delegation(SingleKeyDelegation).build())
                     .transpose().map_err(|e|anyhow::anyhow!("{e:?}"))?;
                 let multi=(case.engine=="multi").then(||builder().build())
                     .transpose().map_err(|e|anyhow::anyhow!("{e:?}"))?;
-                measure(case,|id|{
+                let (row,locals)=measure(case,|id|{
                     let stm=if let Some(db)=db.as_ref(){
                         let engine=if let Some(rt)=&single {
                             let mut w=rt.worker().map_err(|_|Fault::Capacity)?;
@@ -259,7 +259,15 @@ macro_rules! paper_app {
                             "scans":scans});
                     }
                     Value::Null
-                })?
+                })?;
+                // Take the registration lock only after measurement and
+                // worker teardown. Mailboxes remain allocated for reuse.
+                let memory=if let Some(rt)=&single {
+                    (rt.allocated_bytes(),rt.worker_bytes())
+                }else if let Some(rt)=&multi {
+                    (rt.allocated_bytes(),rt.worker_bytes())
+                }else{(0,0)};
+                (row,locals,memory.0,memory.1)
             };
             if row["work_status"]=="complete" {
                 row["details"]=if let Some(db)=db{
@@ -276,6 +284,7 @@ macro_rules! paper_app {
             row["layout"]=json!({"cells":tx::FIXED_CELLS,"reads":tx::READ_BOUND,"writes":tx::WRITE_BOUND,
             "store_bytes":if mutex{size_of::<Mutex<tx::Initial>>()}else{size_of::<tx::Stm<B>>()},
             "context_bytes":if mutex{0}else{size_of::<tx::Context<B>>()},
+            "coordinator_bytes":coordinator_bytes,"issuer_bytes":issuer_bytes,
             "pf":B::PREFETCH_READS,"ro":B::READ_ONLY_HINT,"rw":B::SINGLE_WORD_HINT,
             "id":if mutex{"mutex"}else{B::ID},
             "backend":if mutex{"std::sync::Mutex"}else{std::any::type_name::<B>()}});
