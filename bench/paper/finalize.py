@@ -34,7 +34,7 @@ def temporary(root):
     return paths
 
 
-def finish(base, stage, published, verify=False):
+def finish(base, stage, published, verify=False, *, feasibility=False):
     root = base/stage
     seal = root/"seal.gz"
     m = read(root/"manifest.gz")
@@ -42,11 +42,12 @@ def finish(base, stage, published, verify=False):
     if not seal.exists():
         require(not verify, "not yet finalized")
         before = inventory(root)
-        tables = reconstruct(base, stage)
+        tables = reconstruct(base, stage, feasibility=feasibility)
         files = export(tables, published, check=True)
         paths = temporary(root)
         require(before == inventory(root), "journal changed during verification")
-        save(seal, dict(stage=stage, files=files, evidence=before, histograms=len(paths)))
+        save(seal, dict(stage=stage, files=files, evidence=before, histograms=len(paths),
+                        feasibility=feasibility))
     # After an interruption, recheck all retained files before resuming removal.
     data = read(seal)
     require(data["stage"] == stage and inventory(root) == data["evidence"], "changed evidence")
@@ -68,11 +69,12 @@ def main():
     cli.add_argument("stage", choices=("pilot", "smoke", "study", "diagnostic"))
     cli.add_argument("base", type=Path)
     cli.add_argument("published", type=Path)
+    cli.add_argument("--feasibility", action="store_true", help="retire an unused pilot")
     cli.add_argument("--verify", action="store_true", help="check a finished archive without writes")
     args = cli.parse_args()
     with open("target/paper/measurement.lock", "a") as locked:
         fcntl.flock(locked, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        finish(args.base, args.stage, args.published, args.verify)
+        finish(args.base, args.stage, args.published, args.verify, feasibility=args.feasibility)
 
 
 if __name__ == "__main__":

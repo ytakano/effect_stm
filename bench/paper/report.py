@@ -60,7 +60,7 @@ def summarize(records, invalid, phase):
     valid = defaultdict(dict)
     medians = defaultdict(dict)
     interruptions = defaultdict(list)
-    each, workload, aggregate, comparisons, detail = [], [], [], [], []
+    each, workload, aggregate, comparisons, detail, failures = [], [], [], [], [], []
     layouts, input_hashes = {}, {}
     for i, rec in records.items():
         item, row = rec["item"], rec["row"]
@@ -82,6 +82,9 @@ def summarize(records, invalid, phase):
                          **times, **tally))
         if ok:
             workload.append(dict(id=item["id"], app=a, **row["details"]))
+        else:
+            failures.extend(dict(id=item["id"], ordinal=rec["ordinal"], status=row["status"],
+                                 issuer=j, **w) for j, w in enumerate(row["workers"]))
         if item["phase"] != phase:
             continue
         rep = item["rep"]
@@ -134,8 +137,11 @@ def summarize(records, invalid, phase):
                         comparison["efficiency"] = ratio(comparison["speedup"], p)
                     comparisons.append(dict(key(*k), contrast=label, reference=ref,
                                             reference_workers=count, **comparison))
-    return {"summary.csv": aggregate, "comparisons.csv": comparisons,
-            "observations.csv.gz": each, "quality.csv.gz": workload}
+    tables = {"summary.csv": aggregate, "comparisons.csv": comparisons,
+              "observations.csv.gz": each, "quality.csv.gz": workload}
+    if failures:
+        tables["incomplete-workers.csv"] = failures
+    return tables
 
 
 def package_lines(tree):
@@ -202,7 +208,7 @@ def check_freeze(m, pilot, decision, hashes):
                 "decisions differ")
 
 
-def reconstruct(base, stage):
+def reconstruct(base, stage, *, feasibility=False):
     root = base/stage
     binary = executable(stage == "diagnostic")
     m, records, invalid, hashes = inspect(root, binary)
@@ -210,7 +216,12 @@ def reconstruct(base, stage):
     require(set(hashes) == set(APPS), "missing app inputs")
     tables = summarize(records, invalid, stage)
     tables.update(environment(root, m, records))
-    if stage in ("pilot", "study", "diagnostic"):
+    if feasibility:
+        require(stage == "pilot" and not (base/"freeze.gz").exists()
+                and any(r["row"]["status"] != "complete" for r in records.values()),
+                "only an incomplete, unused pilot can be retired")
+        tables["environment.json"]["stage"] = "feasibility"
+    elif stage in ("pilot", "study", "diagnostic"):
         decision = read(base/"freeze.gz")
         pilot = m if stage == "pilot" else read(base/"pilot"/"manifest.gz")
         check_freeze(m, pilot, decision, hashes)
@@ -260,10 +271,13 @@ def main():
     cli.add_argument("base", type=Path)
     cli.add_argument("destination", type=Path)
     cli.add_argument("--check", action="store_true")
+    cli.add_argument("--feasibility", action="store_true",
+                     help="export an unused pilot with incomplete work and no frozen settings")
     args = cli.parse_args()
     with open("target/paper/measurement.lock", "a") as locked:
         fcntl.flock(locked, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        export(reconstruct(args.base, args.stage), args.destination, args.check)
+        tables = reconstruct(args.base, args.stage, feasibility=args.feasibility)
+        export(tables, args.destination, args.check)
 
 
 if __name__ == "__main__":

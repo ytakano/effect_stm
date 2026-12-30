@@ -39,6 +39,9 @@ class Reporting(unittest.TestCase):
                 invalid[i] = ["uncheckable: wide"]
         out = summarize(records, invalid, "study")
         self.assertEqual(len(out["summary.csv"]), 336)
+        self.assertEqual(len(out["incomplete-workers.csv"]), 2)
+        self.assertEqual({v["status"] for v in out["incomplete-workers.csv"]},
+                         {"timeout", "exhausted"})
         self.assertEqual(len(out["observations.csv.gz"]), 13104)
         ss = next(x for x in out["summary.csv"] if
                   (x["app"], x["figure"], x["workers"], x["engine"]) == ("bayes", 2, 7, "ss"))
