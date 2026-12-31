@@ -195,6 +195,15 @@ fn diagnostics(d: stm::spi::SpecializationDetails, counters: Option<stm::spi::Co
         row["clock_cas_attempts"] = json!(d.clock_cas_attempts);
         row["validations"] = json!(counters.and_then(|c| c.validations));
     }
+    #[cfg(feature = "vg-diagnostic")]
+    {
+        use stm::ConflictReason::*;
+        row["conflict_begin"] = json!(d.conflicts[Begin as usize]);
+        row["conflict_read"] = json!(d.conflicts[Read as usize]);
+        row["conflict_validation"] = json!(d.conflicts[Validation as usize]);
+        row["conflict_write"] = json!(d.conflicts[WriteLock as usize]);
+        row["conflict_clock"] = json!(d.conflicts[ClockReservation as usize]);
+    }
     row
 }
 
@@ -203,6 +212,13 @@ type Both<B> = stm_backends::Specialized<B, false, true, true>;
 
 macro_rules! paper_app {
     ($($field:ident),+ $(,)? $(; $variant:literal => $map:ty)*)=>{
+        #[cfg(all(test, feature = "vg-comparison"))]
+        pub(super) fn check_maps(app: &str) {
+            crate::check_version_maps::<tx::__VersionGroups, tx::__LegacyVersionGroups, tx::__RlarVersionGroups>(
+                app, tx::FIXED_CELLS,
+            );
+        }
+
         struct Client<'a,'db,B: Backend> {
             lock:Option<&'a Mutex<tx::Initial>>,
             stm:Option<(&'db tx::Stm<B>,Engine<'a,&'db tx::Stm<B>>)>,
@@ -322,6 +338,10 @@ macro_rules! apps {
     ($($app:ident),+ $(,)?)=>{
         use super::*;
         $(mod $app;)+
+        #[cfg(all(test, feature = "vg-comparison"))]
+        pub(super) fn check_maps() {
+            $($app::check_maps(stringify!($app));)+
+        }
         pub(super) fn select(case:&Case)->Option<Result<Value>>{
             match case.app.as_str(){
                 $(stringify!($app)=>Some($app::run(case)),)+
@@ -334,6 +354,61 @@ macro_rules! apps {
 mod existing;
 #[path = "new_apps.rs"]
 mod new_apps;
+
+#[cfg(all(test, feature = "vg-comparison"))]
+fn check_version_maps<
+    V: stm::spi::VersionGroups,
+    L: stm::spi::VersionGroups,
+    R: stm::spi::VersionGroups,
+>(
+    app: &str,
+    n: usize,
+) {
+    use stm::spi::version_heads;
+    let (groups, width) = match app {
+        "bayes" => (1, 5),
+        "genome" | "intruder" | "yada" => (0, 0),
+        "kmeans" => (15, 33),
+        "labyrinth" => (1_792, 4),
+        "ssca2" => (1_048_576, 2),
+        "vacation" => (629_146, 2),
+        _ => panic!("missing version map expectations for {app}"),
+    };
+    // Inspect one app at a time. Reuse the size buffer for both other maps.
+    let mut vg = vec![0; n];
+    let mut other = vec![0; n];
+    assert!(version_heads::<V>(&mut vg));
+    for (i, &head) in vg.iter().enumerate() {
+        if groups == 0 {
+            assert_eq!(head as usize, i, "{app}");
+        }
+        other[head as usize] += 1;
+    }
+    let mut shared = 0;
+    for &size in &other {
+        if size > 1 {
+            assert_eq!(size, width, "{app}");
+            shared += 1;
+        }
+    }
+    assert_eq!(shared, groups, "{app}");
+    assert!(version_heads::<L>(&mut other));
+    assert_eq!(vg == other, app != "kmeans", "{app} legacy");
+    assert!(version_heads::<R>(&mut other));
+    match app {
+        // The K-means test also checks each of these heads individually.
+        "kmeans" => assert!(vg != other),
+        "labyrinth" => assert!(other.iter().enumerate().all(|(i, &h)| i == h as usize)),
+        _ => assert!(vg == other, "{app} RLAR"),
+    }
+}
+
+#[cfg(all(test, feature = "vg-comparison"))]
+#[test]
+fn paper_version_maps_match_all_eight_applications() {
+    existing::check_maps();
+    new_apps::check_maps();
+}
 
 fn main() -> Result<()> {
     match std::env::args().nth(1).as_deref() {

@@ -11,7 +11,7 @@ features=paper
 case ${1:-normal} in
     diagnostic) features=paper,diagnostic ;;
     vg-normal) features=vg-comparison ;;
-    vg-diagnostic) features=vg-comparison,diagnostic ;;
+    vg-diagnostic) features=vg-diagnostic ;;
     normal) ;;
     *) exit 2 ;;
 esac

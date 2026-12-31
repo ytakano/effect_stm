@@ -8,6 +8,7 @@ publish.workspace = true
 [features]
 version-groups = ["stm-macros?/version-groups"]
 vg-comparison = ["macros", "version-groups", "stm-macros/vg-comparison"]
+conflict-diagnostic = ["stm-macros?/conflict-diagnostic"]
 explicit-layout = ["stm-macros?/explicit-layout"]
 free-list = ["stm-macros?/free-list"]
 indexed = ["stm-macros?/indexed"]

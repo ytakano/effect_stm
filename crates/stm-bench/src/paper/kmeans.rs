@@ -491,6 +491,19 @@ mod tests {
             assert_eq!(result.result, Ok(0));
             let row = diagnostics(cx.specialization_details().unwrap(), cx.take_counters());
             assert_eq!(row["attempts"], 1);
+            for field in [
+                "conflict_begin",
+                "conflict_read",
+                "conflict_validation",
+                "conflict_write",
+                "conflict_clock",
+            ] {
+                if cfg!(feature = "vg-diagnostic") {
+                    assert_eq!(row[field], 0);
+                } else {
+                    assert!(row.get(field).is_none());
+                }
+            }
             assert_eq!(row["cas_attempts"], locks + clock);
             assert_eq!(row["clock_cas_attempts"], clock);
             assert!(row["validations"].as_u64().unwrap() >= 1);
@@ -525,6 +538,130 @@ mod tests {
                 grouped::<tx::__LegacyVersionGroups>(10);
                 grouped::<tx::__RlarVersionGroups>(6);
                 grouped::<tx::__VersionGroups>(2);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[cfg(feature = "vg-diagnostic")]
+    #[test]
+    fn diagnostics_include_intermediate_and_terminal_conflicts_after_dispatch() {
+        use stm::{Attempt, ConflictReason, ConflictReason::*, Policy, spi::SpecializationDetails};
+
+        // Inject a deterministic sequence of failed attempts, retaining the
+        // real worker counters and the generated transaction/retry loop.
+        struct Script<B>(std::marker::PhantomData<B>);
+        impl<B: Backend> Backend for Script<B> {
+            const ID: &'static str = "conflict-script";
+            const RETRY_BACKOFF: bool = B::RETRY_BACKOFF;
+            type Store<const N: usize> = B::Store<N>;
+            type Scratch<const R: usize, const W: usize> =
+                (B::Scratch<R, W>, &'static [ConflictReason]);
+            type Tx<'a, const N: usize, const R: usize, const W: usize> = B::Tx<'a, N, R, W>;
+
+            fn init<const N: usize>(initial: [u32; N]) -> Self::Store<N> {
+                B::init(initial)
+            }
+            fn into_values<const N: usize>(store: Self::Store<N>) -> [u32; N] {
+                B::into_values(store)
+            }
+            fn scratch<const R: usize, const W: usize>() -> Self::Scratch<R, W> {
+                (B::scratch(), &[])
+            }
+            fn begin<'a, const N: usize, const R: usize, const W: usize>(
+                store: &'a Self::Store<N>,
+                scratch: &'a mut Self::Scratch<R, W>,
+            ) -> Result<Self::Tx<'a, N, R, W>, stm::Fault> {
+                let tx = B::begin(store, &mut scratch.0)?;
+                if let Some((&reason, rest)) = scratch.1.split_first() {
+                    scratch.1 = rest;
+                    tx.abort();
+                    return Err(stm::Fault::Conflict(reason));
+                }
+                Ok(tx)
+            }
+            fn record_conflicts<const R: usize, const W: usize>(
+                scratch: &mut Self::Scratch<R, W>,
+                reasons: [u32; 5],
+            ) {
+                B::record_conflicts(&mut scratch.0, reasons);
+            }
+            fn specialization_details<const R: usize, const W: usize>(
+                scratch: &Self::Scratch<R, W>,
+            ) -> Option<SpecializationDetails> {
+                B::specialization_details(&scratch.0)
+            }
+            fn take_counters<const R: usize, const W: usize>(
+                scratch: &mut Self::Scratch<R, W>,
+            ) -> Option<stm::spi::Counters> {
+                B::take_counters(&mut scratch.0)
+            }
+        }
+
+        fn check<B: Backend>() {
+            let db = tx::Stm::<Script<B>>::with_initial(tx::Initial {
+                next: 3,
+                delta: 0,
+                members: [0; POINTS],
+                counts: [0; K],
+                sums: [ZERO; K * 8],
+            })
+            .unwrap();
+            let mut cx = tx::Context::<Script<B>>::new();
+            let policy = Policy::max_attempts(6)
+                .unwrap()
+                .with_instruction_budget(u32::MAX);
+            cx.scratch().1 = &[Begin, Read, Read, Validation, WriteLock, WriteLock];
+            let call = tx::contribute::bind(&db, 0, 0, pack([1; DIMS])).unwrap();
+            let failed = (&db).run(&mut cx, call.prepare(&&db).unwrap().request, policy);
+            assert!(matches!(
+                failed.result,
+                Err(SharedError::Stm(stm::Error::RetryLimit { last: WriteLock }))
+            ));
+            assert_eq!((failed.attempts, failed.conflicts), (6, 6));
+
+            cx.scratch().1 = &[Validation, Validation, WriteLock, WriteLock];
+            let read = tx::changes::bind(&db).unwrap().run(&mut cx, policy);
+            assert_eq!(read.result, Ok(0));
+            cx.scratch().1 = &[ClockReservation; 5];
+            let claim = tx::claim::bind(&db).unwrap().run(&mut cx, policy);
+            assert_eq!(claim.result, Ok(3));
+
+            let row = diagnostics(cx.specialization_details().unwrap(), cx.take_counters());
+            let mut sum = 0;
+            for (field, count) in [
+                ("conflict_begin", 1),
+                ("conflict_read", 2),
+                ("conflict_validation", 3),
+                ("conflict_write", 4),
+                ("conflict_clock", 5),
+            ] {
+                assert_eq!(row[field], count);
+                sum += row[field].as_u64().unwrap();
+            }
+            assert_eq!(
+                sum,
+                u64::from(failed.conflicts + read.conflicts + claim.conflicts)
+            );
+            assert_eq!(row["attempts"], sum + 2);
+            assert_eq!(
+                cx.specialization_details().unwrap(),
+                SpecializationDetails::default()
+            );
+            let state = db.into_values();
+            assert_eq!(state.next, 6);
+            assert_eq!(state.members[0], 0);
+            assert_eq!(state.counts[0], 0);
+            assert_eq!(state.sums[0], ZERO);
+        }
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                check::<All<Ss>>();
+                check::<Both<Tl>>();
+                check::<All<GroupedSs<tx::__VersionGroups>>>();
+                check::<Both<GroupedTl<tx::__VersionGroups>>>();
             })
             .unwrap()
             .join()

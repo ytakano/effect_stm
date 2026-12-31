@@ -12,6 +12,12 @@ pub trait Diagnostics: Default + Send + Sync + 'static {
     #[cfg(any(feature = "ss-stm", feature = "tl2-bounded"))]
     fn count(&mut self, _field: impl FnOnce(&mut SpecializationDetails) -> &mut u64) {}
 
+    #[cfg(all(
+        feature = "conflict-diagnostic",
+        any(feature = "ss-stm", feature = "tl2-bounded")
+    ))]
+    fn record_conflicts(&mut self, _reasons: [u32; 5]) {}
+
     fn cas(&mut self) {}
     fn validation(&mut self) {}
     fn scan(&mut self) {}
@@ -64,6 +70,18 @@ impl<T: Default + Send + Sync + 'static, const DETAILS: usize> Diagnostics for C
         }
     }
 
+    #[cfg(all(
+        feature = "conflict-diagnostic",
+        any(feature = "ss-stm", feature = "tl2-bounded")
+    ))]
+    fn record_conflicts(&mut self, reasons: [u32; 5]) {
+        if let Some(details) = self._specialization.first_mut() {
+            for (count, n) in details.conflicts.iter_mut().zip(reasons) {
+                *count = count.saturating_add(u64::from(n));
+            }
+        }
+    }
+
     #[inline]
     fn cas(&mut self) {
         self.cas = self.cas.saturating_add(1);
@@ -87,6 +105,24 @@ impl<T: Default + Send + Sync + 'static, const DETAILS: usize> Diagnostics for C
             scanned_entries: Some(counts.scans),
         })
     }
+}
+
+#[cfg(all(
+    test,
+    feature = "conflict-diagnostic",
+    any(feature = "ss-stm", feature = "tl2-bounded")
+))]
+#[test]
+fn conflict_reasons_saturate_independently_until_taken() {
+    let mut counts = Counts::<(), 1>::default();
+    counts._specialization[0].conflicts = [u64::MAX - 1, 2, 3, 4, 5];
+    counts.record_conflicts([2, 0, 1, 2, u32::MAX]);
+    assert_eq!(
+        counts.specialization().unwrap().conflicts,
+        [u64::MAX, 2, 4, 6, u64::from(u32::MAX) + 5]
+    );
+    counts.take().unwrap();
+    assert_eq!(counts.specialization().unwrap().conflicts, [0; 5]);
 }
 
 #[cfg(feature = "ss-stm")]

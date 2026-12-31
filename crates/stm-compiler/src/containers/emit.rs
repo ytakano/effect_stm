@@ -1041,6 +1041,15 @@ fn transaction(
     let temp = tx.bounds.temp_words;
     let hash = tx.program_hash(store);
     let (hints, finish) = attempt_hooks(tx, store, rt);
+    // Backoff covers only short updates. The final report includes every
+    // conflict, even for read-only or metered calls and failed starts.
+    let record_conflicts = cfg!(feature = "conflict-diagnostic").then(|| {
+        quote! {
+            if report.conflicts != 0 && <S::Storage as __c::Storage>::FIXED_CELLS.is_some() {
+                #backend::record_conflicts::<R, W>(cx.scratch(), report.reasons);
+            }
+        }
+    });
     let local_words = tx.local_words as usize;
     let local_bound = local_context.then(|| quote!(pub const LOCAL_WORDS:__p::usize=#local_words;));
     let parts = local_context.then(|| quote!(let super::Context { __cx: cx, __words } = cx;));
@@ -1127,6 +1136,7 @@ fn transaction(
                             }
                         };
                         if let Some(report)=#finish {
+                            #record_conflicts
                             return #rt::retry::Request{report,retry};
                         }
                     }

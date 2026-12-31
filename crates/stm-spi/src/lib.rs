@@ -184,6 +184,10 @@ pub struct Counters {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SpecializationDetails {
     pub attempts: u64,
+    /// Conflicts by `ConflictReason` in generated fixed-store container
+    /// reports, including the last attempt of an exhausted request.
+    #[cfg(feature = "conflict-diagnostic")]
+    pub conflicts: [u64; 5],
     /// TL2 clock CAS attempts (including lost races), also in the total CAS count.
     #[cfg(feature = "clock-cas")]
     pub clock_cas_attempts: u64,
@@ -340,6 +344,15 @@ pub trait Backend: Sized + Send + Sync + 'static {
     fn record_attempt<const R: usize, const W: usize>(
         _scratch: &mut Self::Scratch<R, W>,
         _outcome: AttemptOutcome,
+    ) {
+    }
+
+    /// Diagnostic hook after a complete fixed-store container request.
+    /// The retry policy and history have already been updated.
+    #[doc(hidden)]
+    fn record_conflicts<const R: usize, const W: usize>(
+        _scratch: &mut Self::Scratch<R, W>,
+        _reasons: [u32; 5],
     ) {
     }
 

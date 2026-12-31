@@ -196,6 +196,14 @@ impl<H: Observer, P: Backoff, D: Diagnostics> Backend for Bounded<H, P, D> {
         scratch.counts.snapshot()
     }
 
+    #[cfg(feature = "conflict-diagnostic")]
+    fn record_conflicts<const R: usize, const W: usize>(
+        scratch: &mut Self::Scratch<R, W>,
+        reasons: [u32; 5],
+    ) {
+        scratch.counts.record_conflicts(reasons);
+    }
+
     fn specialization_details<const R: usize, const W: usize>(
         scratch: &Self::Scratch<R, W>,
     ) -> Option<stm_spi::SpecializationDetails> {

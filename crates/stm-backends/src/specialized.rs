@@ -47,6 +47,13 @@ impl<B: Backend, const PF: bool, const RO: bool, const RW: bool> Backend
     ) {
         B::record_attempt(scratch, outcome);
     }
+    #[cfg(feature = "conflict-diagnostic")]
+    fn record_conflicts<const R: usize, const W: usize>(
+        scratch: &mut Self::Scratch<R, W>,
+        reasons: [u32; 5],
+    ) {
+        B::record_conflicts(scratch, reasons);
+    }
     #[inline]
     fn retry_backoff<const R: usize, const W: usize>(
         scratch: &Self::Scratch<R, W>,
