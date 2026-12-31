@@ -44,3 +44,12 @@
   \end{table}}
 \emergencystretch=1em
 \raggedbottom
+
+\usepackage{listings}
+\lstdefinestyle{tx}{
+  basicstyle=\small\ttfamily,columns=fullflexible,keepspaces=true,
+  showstringspaces=false,aboveskip=3pt,belowskip=0pt,
+  alsoletter={_},morekeywords={pub,mod,shared,transaction,let,if,return,true,false,mut},
+  keywordstyle=\bfseries\color{ink},
+  emph={read,write,send_confirmation},emphstyle=\bfseries\color{accent}}
+\newcounter{example}

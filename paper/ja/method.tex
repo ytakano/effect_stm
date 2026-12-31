@@ -1,15 +1,62 @@
 \section{EffectSTM と SS-STM の設計}
 \label{sec:design}
-\subsection{取引の効果と事前コンパイル}
-EffectSTM では，Rust の手続き型マクロ \code{stm_module!} に共有データと取引を記述する．
-例えば予約処理では，空室数の読書きと予約の記録を DSL で表し，確定した結果を受け取る側でメールを送る．
-マクロは呼出し先の補助関数も検査し，DSL にない操作を拒否する．
-引数は試行の前に束縛し，競合時には同じ入力を使って取引本体だけを再実行する．
+\subsection{効果を制御する取引 DSL}
+EffectSTM では，競合時に再実行する処理を Rust の手続き型マクロ \code{stm_module!} 内に記述する．
+リスト\ref{lst:hotel}に宿泊予約の例を示す．空室数と予約数の読書きは \code{read} と \code{write} で表し，
+確認メールは予約が確定した後に送る．送信を担う Rust 関数 \code{send_confirmation} を取引内に移すと，
+DSL で許可していない関数の呼出しとしてコンパイル時に拒否される．
+マクロは呼出し先の補助関数も検査し，競合時には同じ入力で取引本体を再実行するコードを生成する．
 
-コンパイラは検証済みの中間表現から読取り・書込みログの容量の上限を求め，取引を実行する Rust コードを生成する．
-\code{rustc} がこれを STM 方式ごとにコンパイルする．
-Rust 向けの TORTIS~\cite{tortis} は，静的に求めたアクセス先から排他制御の対象を決め，取引の開始前にロックを取る．
-EffectSTM では同じ DSL 記述を複数の方式で使い，各方式が静的情報を利用する箇所を選べる．
+\par\smallskip
+\noindent\begin{minipage}{\linewidth}
+\refstepcounter{example}\label{lst:hotel}
+\centering\small \textbf{リスト\theexample}\quad 宿泊予約の確定と通知
+\par\vspace{3pt}\hrule\vspace{5pt}
+\begin{minipage}[t]{.58\linewidth}
+{\sffamily\bfseries\color{ink}（a）取引の定義（DSL）}
+\begin{lstlisting}[style=tx]
+stm_module! {
+    pub mod hotel {
+        pub shared { vacant: u32 = 1, booked: u32 = 0 }
+
+        pub transaction reserve() -> bool {
+            let v = read(vacant);
+            let b = read(booked);
+            if v == 0 { return false; }
+            write(vacant, v - 1);
+            write(booked, b + 1);
+            true
+        }
+    }
+}
+\end{lstlisting}
+\end{minipage}\hfill
+\begin{minipage}[t]{.40\linewidth}
+{\sffamily\bfseries\color{ink}（b）呼出し側（Rust）}
+\begin{lstlisting}[style=tx]
+let db = hotel::new()?;
+let mut worker = db.worker();
+
+if worker.reserve()? {
+    send_confirmation();
+}
+\end{lstlisting}
+\medskip\raggedright
+\code{reserve} が \code{Ok(true)} を返したときだけ通知する．満室なら \code{Ok(false)} が返り，
+取引に失敗した場合は \code{?} でエラーを返す．
+\end{minipage}
+\par\vspace{4pt}\hrule
+\end{minipage}
+\par\smallskip
+
+同じ取引記述から，コンパイラは読取り・書込みログの上限を各2語分と推論する．
+冒頭の読取り先は \code{vacant} と \code{booked} に定まるため，SS-STM は版を先読みできる．
+また，満室ならどちらにも書き込まず，予約時には両方に書き込むので，この2語で版を共有できる．
+空室数だけを増やす取引を加えると，コンパイラは両者に別々の版を割り当てる．
+
+TORTIS~\cite{tortis} は Rust コンパイラに \code{transaction} 構文を追加し，静的解析で決めた対象を
+取引開始時にロックする．再試行が生じないため，所定の型で包んだファイルなどへの入出力も取引内で扱える．
+EffectSTM は DSL で再実行できる操作を制限し，生成した Rust コードを標準の \code{rustc} で事前コンパイルする．
 
 \subsection{SS-STM における版の先読みと整合性検証}
 \label{sec:ssstm}
