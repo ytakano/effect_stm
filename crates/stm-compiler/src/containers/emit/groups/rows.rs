@@ -1,9 +1,11 @@
-//! Compute a common logical row width for each declaration. If every
+//! Compute a common logical row width for each physical word position
+//! of a record, shared by whole-record and individual field accesses.
+//! Consider writes for VG, and both reads and writes for RLAR. If every
 //! dynamic address has the form x * s + c with x * s divisible by d, then
 //! c % d is its column and x * s / d + c / d is its row. Take d to be a
 //! common divisor of those alignments and the array length. A completely
-//! unknown index reduces d to one, including for all other accesses to
-//! that array. Fixed addresses use the same partition. No residue classes
+//! unknown index reduces d to one only for the affected words. Fixed
+//! addresses use the same partition as dynamic ones. No residue classes
 //! are materialized unless an access actually names them.
 
 use super::{Analysis, BTreeMap, Column, Incidence, Kind, Operation, Store, value_location};
@@ -118,6 +120,13 @@ pub(super) struct Access {
     pub region: usize,
 }
 
+// Physical slots of this operation in element zero uniquely identify
+// both the declaration and its word positions, including enum padding.
+fn positions(store: &Store, op: Operation) -> std::ops::Range<usize> {
+    let (base, target) = value_location(store, op);
+    base..base + target.words(store.definitions()).unwrap() as usize
+}
+
 pub(super) fn columns(store: &Store, accesses: Vec<Access>) -> BTreeMap<Column, Incidence> {
     let mut widths = BTreeMap::new();
     for access in &accesses {
@@ -126,8 +135,10 @@ pub(super) fn columns(store: &Store, accesses: Vec<Access>) -> BTreeMap<Column, 
             let Kind::Value(_, Some(count)) = store.fields()[field].kind else {
                 unreachable!("verified array access")
             };
-            let width = widths.entry(field).or_insert(count as usize);
-            *width = gcd(*width, index.alignment as usize);
+            for position in positions(store, access.op) {
+                let width = widths.entry(position).or_insert(count as usize);
+                *width = gcd(*width, index.alignment as usize);
+            }
         }
     }
 
@@ -136,18 +147,17 @@ pub(super) fn columns(store: &Store, accesses: Vec<Access>) -> BTreeMap<Column, 
         let Kind::Value(item, count) = store.fields()[op.field].kind else {
             unreachable!("verified shared value")
         };
-        let (base, target) = value_location(store, op);
         let words = item.words(store.definitions()).unwrap() as usize;
-        let width = widths.get(&op.field).copied().unwrap_or(1);
-        let lane = match index {
-            Index::Fixed(i) => i % width,
-            Index::Dynamic(i) => i.offset as usize % width,
-        };
-        // Width divides count, and lane < width. The verified physical
-        // array bounds thus also bound every column offset and stride.
-        for offset in 0..target.words(store.definitions()).unwrap() as usize {
+        for position in positions(store, op) {
+            let width = widths.get(&position).copied().unwrap_or(1);
+            let lane = match index {
+                Index::Fixed(i) => i % width,
+                Index::Dynamic(i) => i.offset as usize % width,
+            };
+            // Width divides count, and lane < width. The verified physical
+            // array bounds thus also bound every column offset and stride.
             let column = Column {
-                base: base + lane * words + offset,
+                base: position + lane * words,
                 stride: width * words,
                 rows: count.unwrap_or(1) as usize / width,
             };

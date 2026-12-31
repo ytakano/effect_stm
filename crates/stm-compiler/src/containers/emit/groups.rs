@@ -4,7 +4,7 @@
 //! pieces. Each straight-line region contributes one piece of statically
 //! addressed writes and one per distinct row expression and row count,
 //! instantiated at the selected row. See `rows` for the common partition
-//! of each array and the proof for affine index expressions.
+//! of each physical word position and the proof for affine indices.
 //! Splitting even when two indices could alias is conservative. A failed
 //! operation cannot publish a prefix, and restoring an alternative removes
 //! whole pieces. Therefore identical nonempty sets of writing pieces imply
@@ -16,9 +16,10 @@
 //! accesses are conservatively isolated. Dynamic nodes stay ungrouped
 //! because their separate analysis proves only a write invariant.
 //!
-//! For S checked steps and E written words (at most 64 per write step),
-//! the compiler keeps O(S + E) entries after bounded analysis expansion
-//! (at most 64 visits per step). It never enumerates the array domain.
+//! For S checked steps and E words written (or read or written for RLAR),
+//! the compiler keeps O(S + E) entries. Per analysis, each step has at
+//! most 64 block evaluations, plus purity checks bounded by the verified
+//! nesting depth. No pass enumerates the array domain.
 //! Each signature participates once as an ordered-map insertion key.
 //! The fixed slices store only assignments and column descriptors.
 //! A growable pool adds one relative map for all nodes (see `nodes`).
@@ -38,8 +39,8 @@ mod tests;
 
 use rows::{Access, Affine, Index, Row};
 
-// One word at a fixed offset in every record of a declaration. A scalar
-// declaration has one row. Disjoint columns follow from the checked layout.
+// One word at a fixed offset in every logical row. A scalar declaration
+// has one row. Disjoint columns follow from the checked layout.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct Column {
     base: usize,

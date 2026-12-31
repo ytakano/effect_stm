@@ -77,6 +77,11 @@ fn fixed_iterations_and_affine_spans_match_even_across_local_returns() {
         infer_with(&m, Mode::Legacy),
         &[0, 1, 2, 2, 4, 4, 6, 6, 8, 8, 10, 10, 12, 12],
     );
+    check_plan(
+        &m,
+        infer_with(&m, Mode::Rlar),
+        &[0, 1, 2, 0, 4, 0, 6, 0, 8, 1, 10, 1, 12, 1],
+    );
 }
 
 #[test]
@@ -207,7 +212,37 @@ fn all_aliases_and_fixed_exceptions_use_the_same_physical_partition() {
     let m = records(quote! {
         pub transaction touch(i: u32) -> u32 { write(pixels[i].x, 0); 0 }
     });
-    assert!(!infer(&m).has_pairs());
+    check_plan(&m, infer(&m), &[0, 1, 2, 0, 4, 0, 6, 0, 8, 1, 10, 1, 12, 1]);
+    let m = records(quote! {
+        pub transaction touch(i: u32) -> u32 { write(pixels[i].x, 0); 0 }
+        pub transaction replace(p: Pixel) -> u32 { write(pixels[1], p); 0 }
+        pub transaction patch() -> u32 { write(pixels[5].y, 0); 0 }
+    });
+    check_plan(
+        &m,
+        infer(&m),
+        &[0, 1, 2, 0, 4, 5, 6, 0, 8, 1, 10, 1, 12, 13],
+    );
+}
+
+#[test]
+fn an_unrelated_field_preserves_the_affine_partition_of_its_siblings() {
+    for put in [
+        quote!(write(a[2*i].x, 1);),
+        quote!(write(a[2*i], S { x: 1, y: 0 });),
+    ] {
+        check(
+            quote! {
+                pub mod m {
+                    pub struct S { x: u32, y: u32 }
+                    pub shared { a: [S; 6], b: [u32; 6] }
+                    pub transaction put(i: u32) -> u32 { #put write(b[2*i], 2); 0 }
+                    pub transaction patch(j: u32) -> u32 { write(a[j].y, 3); 0 }
+                }
+            },
+            &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 13, 4, 15, 8, 17],
+        );
+    }
 }
 
 #[test]
