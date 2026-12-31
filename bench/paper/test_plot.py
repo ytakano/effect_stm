@@ -2,6 +2,7 @@ import io
 import math
 import unittest
 from decimal import Decimal
+from importlib.util import find_spec
 from unittest.mock import Mock, patch
 
 from . import plot, plot_grouping
@@ -87,6 +88,23 @@ class VersionGrouping(unittest.TestCase):
         fig.bbox.contains.return_value = False
         with self.assertRaisesRegex(ValueError, "clipped"):
             plot_grouping.check_labels(fig, ax, 224)
+
+    @unittest.skipUnless(find_spec("matplotlib"), "requires Matplotlib text extents")
+    def test_reject_overlapping_stm_and_latency_labels(self):
+        # The bar fits, but its numeric label overlaps SS-STM within the right column.
+        self.rows["bayes", "ss"]["median"] = "2700"
+        output = io.BytesIO()
+        with self.assertRaisesRegex(ValueError, r"overlapping figure 3 label: −35\.0"):
+            plot_grouping.draw_grouping(self.rows, output, plot.WIDTH_MM)
+        self.assertEqual(output.getvalue(), b"")
+
+    def test_reject_negative_bar_reaching_stm_label_origin(self):
+        # At −54% the endpoint is past the STM labels but still inside the column.
+        self.rows["bayes", "ss"]["median"] = "3080"
+        selected, axes = plot_grouping.grouping_data(self.rows)
+        with patch.dict("sys.modules", {"matplotlib.patches": Mock()}):
+            with self.assertRaisesRegex(ValueError, "latency bar out of range for bayes"):
+                plot_grouping.draw_bars(Mock(), plot.WIDTH_MM*72/25.4, 224, selected, axes)
 
 
 class Axes(unittest.TestCase):
