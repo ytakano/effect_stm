@@ -6,7 +6,7 @@
 //! that array. Fixed addresses use the same partition. No residue classes
 //! are materialized unless an access actually names them.
 
-use super::{Analysis, BTreeMap, Column, Kind, Operation, Store, Writes, value_location};
+use super::{Analysis, BTreeMap, Column, Incidence, Kind, Operation, Store, value_location};
 use stm_ir::containers::Binary;
 
 fn gcd(mut a: usize, mut b: usize) -> usize {
@@ -118,7 +118,7 @@ pub(super) struct Access {
     pub region: usize,
 }
 
-pub(super) fn columns(store: &Store, accesses: Vec<Access>) -> BTreeMap<Column, Writes> {
+pub(super) fn columns(store: &Store, accesses: Vec<Access>) -> BTreeMap<Column, Incidence> {
     let mut widths = BTreeMap::new();
     for access in &accesses {
         if let Index::Dynamic(index) = access.index {
@@ -131,7 +131,7 @@ pub(super) fn columns(store: &Store, accesses: Vec<Access>) -> BTreeMap<Column, 
         }
     }
 
-    let mut columns = BTreeMap::<Column, Writes>::new();
+    let mut columns = BTreeMap::<Column, Incidence>::new();
     for Access { op, index, region } in accesses {
         let Kind::Value(item, count) = store.fields()[op.field].kind else {
             unreachable!("verified shared value")
@@ -151,13 +151,13 @@ pub(super) fn columns(store: &Store, accesses: Vec<Access>) -> BTreeMap<Column, 
                 stride: width * words,
                 rows: count.unwrap_or(1) as usize / width,
             };
-            let writes = columns.entry(column).or_default();
+            let incidence = columns.entry(column).or_default();
             match index {
                 Index::Fixed(i) => {
-                    writes.fixed.entry(i / width).or_default().insert(region);
+                    incidence.fixed.entry(i / width).or_default().insert(region);
                 }
                 Index::Dynamic(i) => {
-                    writes.indexed.insert((region, i.row(width)));
+                    incidence.indexed.insert((region, i.row(width)));
                 }
             }
         }

@@ -10,6 +10,12 @@
 //! whole pieces. Therefore identical nonempty sets of writing pieces imply
 //! that a writer of any group member writes the entire group.
 //!
+//! The comparison-only RLAR map applies the same incidence test to the
+//! union of reads and writes, including read-only paths. A discarded
+//! alternative retains its observations but loses its writes, so its
+//! accesses are conservatively isolated. Dynamic nodes stay ungrouped
+//! because their separate analysis proves only a write invariant.
+//!
 //! For S checked steps and E written words (at most 64 per write step),
 //! the compiler keeps O(S + E) entries after bounded analysis expansion
 //! (at most 64 visits per step). It never enumerates the array domain.
@@ -48,7 +54,7 @@ impl Column {
 }
 
 #[derive(Default)]
-struct Writes {
+struct Incidence {
     // (straight-line region, row expression).
     indexed: BTreeSet<(usize, Row)>,
     // Row -> set of straight-line regions.
@@ -70,6 +76,7 @@ enum Mode {
     Legacy,
     #[default]
     Writers,
+    Rlar,
 }
 
 #[derive(Default)]
@@ -77,6 +84,7 @@ struct Analysis {
     mode: Mode,
     unknown_value_method: bool,
     writes_nodes: bool,
+    alternative: bool,
     region: usize,
     accesses: Vec<Access>,
     next: usize,
@@ -152,7 +160,10 @@ impl Analysis {
             let mut value = ConstantValue::infer(step, defs, &self.types, &self.constants);
             let ty = match *step {
                 Step::Call(op, ref args) => {
-                    if matches!(op.method, Method::Write | Method::WriteField(_)) {
+                    let read = matches!(op.method, Method::Read | Method::ReadField(_));
+                    if matches!(op.method, Method::Write | Method::WriteField(_))
+                        || (self.mode == Mode::Rlar && read)
+                    {
                         let index = match store.fields()[op.field].kind {
                             Kind::Value(_, Some(_)) => {
                                 // The verifier pairs each array call with an
@@ -165,10 +176,13 @@ impl Analysis {
                             }
                             _ => None,
                         };
+                        if self.mode == Mode::Rlar && self.alternative {
+                            // Restoring pending writes keeps observations from
+                            // this branch, including those in nested helpers.
+                            self.region += 1;
+                        }
                         self.record(store, op, index);
-                    } else if matches!(store.fields()[op.field].kind, Kind::Value(..))
-                        && !matches!(op.method, Method::Read | Method::ReadField(_))
-                    {
+                    } else if matches!(store.fields()[op.field].kind, Kind::Value(..)) && !read {
                         // Future value operations may write only part of a group.
                         self.unknown_value_method = true;
                     } else {
@@ -247,8 +261,11 @@ impl Analysis {
                     ref right,
                     ..
                 } => {
+                    let outer = self.alternative;
+                    self.alternative = true;
                     self.isolated(store, left);
                     self.isolated(store, right);
+                    self.alternative = outer;
                     Ty::Unit
                 }
                 Step::Match { id, ref arms, .. } => {
@@ -401,15 +418,17 @@ fn infer_with(m: &Module, mode: Mode) -> Plan {
     // base uniquely identifies the family, even when its own slot is excluded.
     let mut families = BTreeMap::<_, Family>::new();
     let mut fixed = BTreeMap::<_, Vec<usize>>::new();
-    for (column, writes) in rows::columns(&m.store, analysis.accesses) {
-        let mut family = if writes.indexed.is_empty() {
+    for (column, incidence) in rows::columns(&m.store, analysis.accesses) {
+        let mut family = if incidence.indexed.is_empty() {
             None
         } else {
-            let family = families.entry((column.rows, writes.indexed)).or_default();
+            let family = families
+                .entry((column.rows, incidence.indexed))
+                .or_default();
             family.columns.push(column);
             Some(family)
         };
-        for (row, signature) in writes.fixed {
+        for (row, signature) in incidence.fixed {
             let indexed = family.as_mut().map(|f| {
                 *f.exceptions.entry(row).or_default() += 1;
                 (f.columns[0].base, row)
@@ -422,7 +441,7 @@ fn infer_with(m: &Module, mode: Mode) -> Plan {
     }
 
     let mut plan = Plan::default();
-    if analysis.writes_nodes {
+    if mode != Mode::Rlar && analysis.writes_nodes {
         plan.node_heads = nodes::infer(&m.store).unwrap_or_default();
     }
     let mut retained = BTreeSet::new();
@@ -478,13 +497,22 @@ impl Plan {
 
 pub(super) fn emit(m: &Module, rt: &TokenStream) -> (TokenStream, bool) {
     let plan = infer(m);
-    let descriptors = plan.descriptors(rt);
-    let marker = quote! {
-        #[doc(hidden)]
-        pub struct __VersionGroups;
-        impl #rt::spi::VersionGroups for __VersionGroups {
-            #descriptors
+    let marker = |name: TokenStream, plan: &Plan| {
+        let descriptors = plan.descriptors(rt);
+        quote! {
+            #[doc(hidden)]
+            pub struct #name;
+            impl #rt::spi::VersionGroups for #name {
+                #descriptors
+            }
         }
     };
-    (marker, plan.has_pairs())
+    let maps = marker(quote!(__VersionGroups), &plan);
+    #[cfg(feature = "vg-comparison")]
+    let maps = {
+        let legacy = marker(quote!(__LegacyVersionGroups), &infer_with(m, Mode::Legacy));
+        let rlar = marker(quote!(__RlarVersionGroups), &infer_with(m, Mode::Rlar));
+        quote!(#maps #legacy #rlar)
+    };
+    (maps, plan.has_pairs())
 }

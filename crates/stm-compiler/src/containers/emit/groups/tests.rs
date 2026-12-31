@@ -80,6 +80,121 @@ fn fixed_iterations_and_affine_spans_match_even_across_local_returns() {
 }
 
 #[test]
+fn rlar_combines_access_kinds_without_changing_the_selected_default() {
+    let m = compile(quote! {
+        pub mod m {
+            pub shared { a: u32, b: u32, c: u32, d: u32, e: u32 }
+            pub transaction left() -> u32 { write(a, read(b)); 1 }
+            pub transaction right() -> u32 { write(b, read(a)); 1 }
+            pub transaction get() -> u32 { read(c) + read(d) }
+        }
+    })
+    .unwrap();
+    check_plan(&m, infer_with(&m, Mode::Rlar), &[0, 0, 2, 2, 4]);
+    let (markers, grouped) = emit(&m, &quote!(::stm));
+    assert!(!grouped);
+    let source = markers.to_string().replace(' ', "");
+    for name in ["__LegacyVersionGroups", "__RlarVersionGroups"] {
+        assert_eq!(
+            source.contains(&format!("#[doc(hidden)]pubstruct{name};")),
+            cfg!(feature = "vg-comparison")
+        );
+    }
+}
+
+#[test]
+fn rlar_partitions_a_written_row_by_aligned_read_spans() {
+    let module = |extra: TokenStream| {
+        compile(quote! {
+            pub mod m {
+                pub shared { h: [u32; 3], cells: [u32; 12] }
+                pub transaction reset(i: u32) -> u32 {
+                    write(h[i], 1);
+                    for k in 0..bounded(4, 4) { write(cells[i * 4 + k], 0); }
+                    0
+                }
+                pub transaction get(i: u32, j: u32) -> u32 {
+                    let base = i * 4 + j * 2;
+                    read(h[i]) + read(cells[base]) + read(cells[base+1])
+                }
+                #extra
+            }
+        })
+        .unwrap()
+    };
+    let m = module(quote!());
+    check_plan(
+        &m,
+        infer(&m),
+        &[0, 1, 2, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2],
+    );
+    check_plan(
+        &m,
+        infer_with(&m, Mode::Rlar),
+        &[0, 1, 2, 3, 3, 5, 5, 7, 7, 9, 9, 11, 11, 13, 13],
+    );
+    let m = module(quote! {
+        pub transaction sample() -> u32 { read(cells[3]) }
+    });
+    check_plan(
+        &m,
+        infer_with(&m, Mode::Rlar),
+        &[0, 1, 2, 3, 3, 5, 6, 7, 7, 9, 9, 11, 11, 13, 13],
+    );
+
+    for body in [
+        quote!(read(cells[i])),
+        quote!(let x = read(cells[2*i]); if stop { return x; } x + read(cells[2*i+1])),
+        quote!(read(cells[2 * i + 1]) + read(cells[2 * i + 2])),
+    ] {
+        let m = module(quote! {
+            pub transaction partial(i: u32, stop: bool) -> u32 { #body }
+        });
+        assert!(!infer_with(&m, Mode::Rlar).has_pairs());
+    }
+}
+
+#[test]
+fn rlar_separates_rolled_back_writes_from_retained_observations() {
+    let m = compile(quote! {
+        pub mod m {
+            pub shared { a: u32, b: u32, c: u32, d: u32 }
+            fn probe(flag: bool) -> u32 {
+                write(b, read(a));
+                check(flag);
+                1
+            }
+            pub transaction choose(flag: bool) -> u32 {
+                let n = or_else({ probe(flag) }, { 0 });
+                write(d, read(c));
+                n
+            }
+        }
+    })
+    .unwrap();
+    check_plan(&m, infer_with(&m, Mode::Rlar), &[0, 1, 2, 2]);
+}
+
+#[test]
+fn rlar_excludes_nodes_without_a_proof_for_reads() {
+    let m = compile(quote! {
+        pub mod m {
+            pub shared { a: u32, b: u32, #[growable] jobs: List<u64, 4> }
+            pub transaction put() -> u32 {
+                write(a, read(b));
+                jobs.push_back(1u64);
+                0
+            }
+        }
+    })
+    .unwrap();
+    assert!(!infer(&m).node_heads.is_empty());
+    let rlar = infer_with(&m, Mode::Rlar);
+    assert_eq!(rlar.fixed, [(0, 0), (1, 0)]);
+    assert!(rlar.node_heads.is_empty());
+}
+
+#[test]
 fn all_aliases_and_fixed_exceptions_use_the_same_physical_partition() {
     let m = records(quote! {
         pub transaction patch(i: u32) -> u32 {
