@@ -5,6 +5,7 @@ import math
 from collections import Counter
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from statistics import median
+from typing import NamedTuple
 
 from .schedule import APPS, FIGURES, NAMES, mode
 from .stats import require
@@ -16,6 +17,7 @@ SHOWN = {4: ["kmeans"], 5: ["kmeans", "intruder"]}
 REPS = range(1, 37)
 QUANTILES = ("median", "p95", "p99", "p999")
 DOT_START, DOT_SPAN = 101, 368
+DOT_TOP = 195
 
 
 def percent(value, total):
@@ -134,8 +136,32 @@ def swarm(sample, ticks):
                                                 for u, z in spots)), key=abs)
         spots.append((x, offset))
     low, high = min(z for _, z in spots), max(z for _, z in spots)
-    require(high-low < 26, "paired dots exceed their row")
     return [x for x, _ in spots], [z-(high+low)/2 for _, z in spots]
+
+
+class SwarmRow(NamedTuple):
+    top: float
+    bottom: float
+    xs: list[float]
+    ys: list[float]
+
+    @property
+    def center(self):
+        return (self.top + self.bottom)/2
+
+
+def swarm_layout(changes, ticks):
+    """Size rows in points before creating the figure, keeping the tick scale fixed."""
+    rows = {}
+    top = DOT_TOP
+    for app in SHOWN[5]:
+        for engine in ENGINES[1:]:
+            xs, offsets = swarm(changes[app, engine], ticks)
+            # Leave four points from each outermost dot center to the row boundary.
+            height = max(30, math.ceil(max(offsets)-min(offsets)+8))
+            rows[app, engine] = SwarmRow(top, top+height, xs, [top+height/2+z for z in offsets])
+            top += height
+    return rows, top
 
 
 INK, MUTED, RULE = "#182d38", "#405767", "#cfdbe0"
@@ -236,7 +262,7 @@ def transaction_chart(chart, rows, conflicts, latency):
          size=8.35, color=MUTED)
 
 
-def task_chart(chart, rows, changes, conflicts, ticks):
+def task_chart(chart, rows, dots, bottom, conflicts, ticks):
     text, line, w = chart.text, chart.line, chart.width
     text(3, 9, "App", size=9, weight="bold")
     text(3, 24, "7 workers", size=8.2, color=MUTED)
@@ -280,21 +306,21 @@ def task_chart(chart, rows, changes, conflicts, ticks):
     for tick in ticks:
         x = position(tick, ticks)
         text(x, 186, f"{tick:g}", "center", 8.1, color=MUTED)
-        line(x, 195, x, 315, RULE if tick else MUTED, .48 if tick else .7)
-    for y in (195, 255, 315):
-        line(1, y, w-1, y, MUTED, .68)
-    for j, a in enumerate(SHOWN[5]):
-        text(3, 225+j*60, NAMES[a], size=9.1, weight="bold")
-        line(53, 225+j*60, w-1, 225+j*60, RULE, .45)
+        line(x, DOT_TOP, x, bottom, RULE if tick else MUTED, .48 if tick else .7)
+    line(1, DOT_TOP, w-1, DOT_TOP, MUTED, .68)
+    for a in SHOWN[5]:
+        single, multi = dots[a, "single"], dots[a, "multi"]
+        text(3, (single.top+multi.bottom)/2, NAMES[a], size=9.1, weight="bold")
+        line(53, single.bottom, w-1, single.bottom, RULE, .45)
+        line(1, multi.bottom, w-1, multi.bottom, MUTED, .68)
         for i, e in enumerate(ENGINES[1:]):
-            y = 210+j*60+i*30
-            text(55, y, LABELS[i+1], size=8.5, weight="bold")
-            xs, offsets = swarm(changes[a, e], ticks)
-            chart.ax.scatter(xs, [y+z for z in offsets], s=6.7, marker="o", linewidths=.5,
+            row = dots[a, e]
+            text(55, row.center, LABELS[i+1], size=8.5, weight="bold")
+            chart.ax.scatter(row.xs, row.ys, s=6.7, marker="o", linewidths=.5,
                              edgecolors="#184b36", facecolors="#f5faf1" if i else "#30684b", zorder=3)
-    text(3, 327, "Each dot compares one run with Direct in the same repetition. Positive values mean a slower run.",
+    text(3, bottom+12, "Each dot compares one run with Direct in the same repetition. Positive values mean a slower run.",
          size=8.2, color=MUTED)
-    text(3, 340, "The table compares medians across repetitions. Individual transactions were untimed.",
+    text(3, bottom+25, "The table compares medians across repetitions. Individual transactions were untimed.",
          size=8.2, color=MUTED)
 
 
@@ -310,17 +336,19 @@ def draw_delegation(f, rows, inputs, observations, output, width_mm):
                 with gzip.open(observations, "rt", newline="") as src:
                     changes = paired_increases(rows, csv.DictReader(src))
             ticks = change_ticks(changes)
+            dots, bottom = swarm_layout(changes, ticks)
+            height = bottom + 38
         else:
             top = max(Decimal(rows["kmeans", e]["p999"])/1000 for e in ENGINES)
             step = max(1, math.ceil(top/4))
             ticks = list(range(0, step*math.ceil(top/step)+1, step))
+            height = 341
     except (InvalidOperation, KeyError, TypeError) as exc:
         raise ValueError("missing or invalid delegation data") from exc
 
     from matplotlib import pyplot as plt
 
     width = width_mm*72/25.4
-    height = 341 if f == 4 else 353
     with plt.rc_context({"font.family": "DejaVu Sans", "font.size": 8, "pdf.fonttype": 42,
                          "hatch.linewidth": .42, "figure.dpi": 155}):
         fig = plt.figure(figsize=(width/72, height/72), facecolor="white")
@@ -330,7 +358,7 @@ def draw_delegation(f, rows, inputs, observations, output, width_mm):
                 transaction_chart(chart, rows, conflicts, ticks)
                 title = "STAMP / K-means / SS-STM delegation / 7 workers"
             else:
-                task_chart(chart, rows, changes, conflicts, ticks)
+                task_chart(chart, rows, dots, bottom, conflicts, ticks)
                 title = "STAMP / Task completion time for K-means and Intruder / SS-STM / 7 workers"
             chart.check_labels(fig)
             fig.savefig(output, format="pdf", metadata={"CreationDate": None, "ModDate": None,

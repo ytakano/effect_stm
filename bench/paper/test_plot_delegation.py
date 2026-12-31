@@ -128,13 +128,42 @@ class Delegation(unittest.TestCase):
             self.assertGreaterEqual(ticks[-1], delta)
             self.assertLessEqual(len(ticks), 7)
 
-    def test_dot_positions_preserve_percentages_and_refuse_row_overflow(self):
-        points = list(zip(*delegation.swarm([5, 5, 5, 6], [0, 12.5]), strict=True))
-        self.assertEqual([x for x, _ in points[:3]], [101+368*5/12.5]*3)
-        for i, point in enumerate(points):
-            self.assertTrue(all(math.dist(point, prev) > 3.14 for prev in points[:i]))
-        with self.assertRaisesRegex(ValueError, "exceed"):
-            delegation.swarm([5]*36, [0, 12.5])
+    def test_dense_and_tied_dots_expand_only_their_own_rows(self):
+        changes = {
+            ("kmeans", "single"): [7.8+i/1000 for i in range(36)],
+            ("kmeans", "multi"): [9.5]*36,
+            ("intruder", "single"): [i/3 for i in reversed(range(36))],
+            ("intruder", "multi"): [0]*36,
+        }
+        rows, bottom = delegation.swarm_layout(changes, [0, 12])
+        top = 195
+        for key, sample in changes.items():
+            row = rows[key]
+            self.assertEqual(row.top, top)
+            self.assertEqual(row.xs, [101+368*x/12 for x in sorted(sample)])
+            self.assertAlmostEqual((min(row.ys)+max(row.ys))/2, row.center)
+            self.assertGreaterEqual(min(row.ys)-row.top, 4)
+            self.assertGreaterEqual(row.bottom-max(row.ys), 4)
+            points = list(zip(row.xs, row.ys, strict=True))
+            for i, point in enumerate(points):
+                self.assertTrue(all(math.dist(point, prev) > 3.149 for prev in points[:i]))
+            top = row.bottom
+        self.assertEqual(bottom, top)
+        self.assertGreater(rows["kmeans", "single"].bottom-195, 30)
+        self.assertEqual(rows["kmeans", "multi"].bottom-rows["kmeans", "multi"].top, 119)
+        self.assertEqual(rows["intruder", "single"].bottom-rows["intruder", "single"].top, 30)
+
+    @unittest.skipUnless(find_spec("matplotlib"), "requires Matplotlib")
+    def test_all_ties_render_with_room_for_both_notes(self):
+        rows, samples = fixture(5)
+        for row in rows.values():
+            row.update(median="100000000", sum="3600000000")
+        for sample in samples:
+            sample.update(elapsed_ns="100000000", sum="100000000")
+        output = io.BytesIO()
+        axes = delegation.draw_delegation(5, rows, INPUTS, samples, output, plot.WIDTH_MM)
+        self.assertTrue(output.getvalue().startswith(b"%PDF"))
+        self.assertIn(0, axes[1]["ticks"])
 
     def test_layout_routes_both_figures_with_exact_rows_and_observations_path(self):
         data = plot.Summary("observations.csv.gz")
