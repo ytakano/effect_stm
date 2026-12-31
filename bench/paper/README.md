@@ -6,6 +6,9 @@ K-means の部分再測定と版共有の比較を第5系列として保存す�
 短い動作確認、全条件での最大規模の予備測定、特殊化の診断、本測定の順に実行する。
 [従来の4アプリ](../stamp/README.md)の予定表、バイナリ、測定値は使わない。
 [原稿と公表用データ](../../paper/ja/)から図表だけを作り直す際には実験機は不要。
+[採用条件](../../paper/ja/data/selection.csv)は第4系列309条件、第5系列47条件。
+[出典の選択と検査](publication.py)では同じ実験の同じアプリについて比較する行を一つの系列から取り出す。
+集計表、反復記録、診断値の参照方法は[データの区分](../../paper/ja/README.md#データの区分)を参照。
 
 [短縮 K-means での版共有の比較](vg-rlar/README.md)では、512 点の入力で
 セル別、旧 VG、RLAR、新 VG を SS-STM と TL2 で比較した。
@@ -203,16 +206,19 @@ python3 -B -m bench.paper.report study "$run" "$out/study" --check
   `p999` は99.9パーセンタイル。空欄は該当なし、分母ゼロ、または欠測。
   `limit_rate` は一度以上上限に達した要求数 `hit_limit` を `requests` で割る。
   `limits` は延べ回数、`limit_begin/read/write/validation/clock` は上限で終了した呼出しの
-  最後の競合理由。全試行中の理由別内訳は取らない。`max_calls` は1要求の最大呼出し数。
+  最後の競合理由。全試行の中止理由は K-means の版共有の診断で別途 `conflict_*` に記録する。
+  `max_calls` は1要求の最大呼出し数。
 - 委譲の `active`、`eligible`、`leaders`、`members` はそれぞれ参加中、委譲可能、担当、加入の
   呼出し数で、率の分母は `calls`。`alternate_rate` は追加キーでの加入数を追加キーでの
   加入CAS数で割る。`group_size` は担当者を含む組サイズの平均。
   返信待ちの平均 `mean_wait_ns` は取引モードの `wait_ns / waits`。
   図4で[加入した呼出し](../../crates/stm-delegation/src/lib.rs#L855)では、加入直後から返信受領までを
   `std::time::Instant` で計時する。2回の読取りは取引時間の TSC 計時区間にも含む。
-  [校正](../../paper/ja/data/study/clocks.csv)の `instant_median` は連続読取り4,096対の中央値で、
-  全24校正で1,466 nsだった。返信待ちにも取引時間にもこの値を差し引く補正はしていない。
-  [完了時間の測定](../../crates/stm-bench/src/paper/main.rs#L239)では返信待ちの個別計時を止める。
+  `instant_median` は連続読取り4,096対の中央値である。[第4系列](../../paper/ja/data/study/clocks.csv)は
+  24校正すべてが1,466 ns、[第5系列](../../paper/ja/data/kmeans/study/clocks.csv)は88校正中87件で
+  1,466 ns、1件で1,467 nsだった。図4の K-means を実行したセッションでは全CPUで1,466 nsだった。
+  返信待ちにも取引時間にもこの値を差し引く補正はしていない。
+  [完了時間の測定](../../crates/stm-bench/src/paper/main.rs#L292)では返信待ちの個別計時を止める。
 - `comparisons.csv` は双方が完了した反復の共通集合での比較。速度比は `reference_ns / target_ns`。
   取引時間ではそれぞれの要求を統合して中央値を計算する。反復間の変動は各対の中央値の比を使い、
   `ratio_q1/median/q3` と、対象の方が短い・等しい・長い対の件数を別に記録する。
