@@ -93,7 +93,7 @@ def overview(fig, rows):
             if i:
                 ax.axhline(y-.85, color="#d8e3e8", lw=.85)
             if col == 0:
-                ax.text(-.48, y+1, f"{BACKENDS[backend]}\n{workers}人", transform=coords,
+                ax.text(-.48, y+1, f"{BACKENDS[backend]}\n{workers} ワーカー", transform=coords,
                         ha="left", va="center", color=INK, size=11, weight="bold")
             for j, variant in enumerate(NAMES):
                 c = contrast(rows, backend, workers, mode, variant, "off")
@@ -108,33 +108,46 @@ def overview(fig, rows):
 
 
 def head_to_head(fig, rows):
+    from matplotlib.transforms import blended_transform_factory
     fig.text(.035, .93, "RLAR と新 VG の直接比較", size=18, weight="bold", color=INK)
-    fig.text(.035, .865, "RLAR ÷ 新 VG　　1 より右で新 VG が短縮　　小点は各組、太線は四分位範囲",
+    fig.text(.035, .865, "時間比  RLAR ÷ 新 VG　　1 より右で新 VG が短縮　　拡大図の点は中央値、太線は四分位範囲",
              size=11, color=NOTE)
-    ax = fig.add_axes((.265, .126, .50, .617))
-    coords = ax.get_yaxis_transform()
-    values = []
-    for x, name in ((1.14, "中央値"), (1.33, "短縮した組")):
-        ax.text(x, -1.11, name, ha="center", size=10.5, color=NOTE, transform=coords)
+    full = fig.add_axes((.31, .126, .14, .617))
+    detail = fig.add_axes((.495, .126, .31, .617))
+    for x, name in ((.205, "方式"), (.267, "ワーカー数"), (.38, "全24組の時間比"),
+                    (.65, "中央値と四分位範囲（拡大）"), (.857, "中央値"), (.947, "短縮した組")):
+        fig.text(x, .776, name, ha="center", size=10.5, color=NOTE)
+    values, bounds = [], []
+    coords = blended_transform_factory(fig.transFigure, full.transData)
     for i, (mode, backend, workers) in enumerate(product(MODES, BACKENDS, (1, 7))):
         y = i + .8*(i//4)
         if i in (0, 4):
-            ax.text(-.46, y+1.5, MODES[mode], transform=coords, color=INK,
-                    size=12, weight="bold", va="center")
+            fig.text(.035, y+1.5, MODES[mode], transform=coords, color=INK,
+                     size=12, weight="bold", va="center")
         if i == 4:
-            ax.axhline(y-.9, color="#c5d4de", lw=1)
+            for ax in (full, detail):
+                ax.axhline(y-.9, color="#c5d4de", lw=1)
         c = contrast(rows, backend, workers, mode, "new", "rlar")
         values.extend(c.values)
+        bounds.extend((c.q1, c.q3))
         color = "#1e6089" if backend == "ss" else "#8e451d"
-        ax.text(-.03, y, f"{BACKENDS[backend]}　{workers}人", transform=coords, color=color,
-                ha="right", va="center", size=11)
-        # A deterministic vertical offset keeps exact ties visible.
-        ax.scatter(c.values, [y+.035*((j*7) % 13 - 6) for j in range(24)], s=15,
-                   color=color, edgecolor="none", alpha=.35)
-        interval(ax, c, y, color)
-        for x, text in ((1.14, f"{c.median:.3f}"), (1.33, f"{c.faster} / 24")):
-            ax.text(x, y, text, transform=coords, size=11, ha="center", va="center", color=INK)
-    style(ax, values, 8.55)
+        for x, text in ((.205, BACKENDS[backend]), (.267, str(workers))):
+            fig.text(x, y, text, transform=coords, color=color, ha="center", va="center", size=11)
+        # Stagger all 24 pairs vertically without moving their ratios.
+        full.scatter(c.values, [y+.024*((j*7) % 24 - 11.5) for j in range(24)],
+                     s=13, color=color, edgecolor="none", alpha=.5, zorder=3)
+        interval(detail, c, y, color)
+        for x, text in ((.857, f"{c.median:.3f}"), (.947, f"{c.faster} / 24")):
+            fig.text(x, y, text, transform=coords, size=11, ha="center", va="center", color=INK)
+    style(full, values, 8.55)
+    full.xaxis.get_major_locator().set_params(nbins=3)
+    ticks = full.get_xticks()
+    full.set_xlim(ticks[0], ticks[-1])
+    style(detail, bounds, 8.55)
+    low, high = detail.get_xlim()
+    # Keep distinct tick labels at two decimal places even if all ratios tie.
+    bins = min(8, max(2, round((high-low)*100)))
+    detail.xaxis.get_major_locator().set_params(nbins=bins, steps=[1, 2, 5, 10])
 
 
 def draw(out):
