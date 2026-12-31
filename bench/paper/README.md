@@ -78,8 +78,15 @@ do
     fi
     python3 -B -m bench.paper.report "$stage" "$run" "$out/$stage"
     python3 -B -m bench.paper.report "$stage" "$run" "$out/$stage" --check
+    python3 -B -m bench.paper.check_kmeans "$stage" "$run" "$out/$stage"
 done
 ```
+
+[独立検算](check_kmeans.py)は、最終化の前に各段階の反復記録と一時度数を読み直す。
+集計処理とは別の実装で、度数の累積和から順位に対応する階級を求め、
+分位点、総和から求めた平均、診断内訳、完走した反復同士の比較を CSV と照合する。
+時間、競合中止数、試行数で比の向きと分母を区別し、分母がゼロのときの空欄も検査する。
+時計の証拠と実行ファイルの一致検査には引き続き `report --check` を使う。
 
 通常版の固有の実行条件は49通り、診断版は16通りである。監査では実行条件が同じものを
 1回ずつ検査する。通常版の本測定は55条件を独立に測る。予定表の `figure` 列で1・2・4・5は
