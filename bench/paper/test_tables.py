@@ -1,15 +1,16 @@
 import contextlib
 import io
 import json
+from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from . import test_report
+from . import test_report, test_stats
 from .report import export, summarize
 from .schedule import APPS, FIGURES, NAMES, schedule
-from .tables import (NA, delegation_table, engine_tables, fmt, render, tabular, us, variation_records,
-                     variation_table)
+from .tables import (NA, check_specialization, delegation_table, engine_tables, fmt, render,
+                     tabular, us, variation_records, variation_table)
 
 
 class Tables(unittest.TestCase):
@@ -93,6 +94,10 @@ class Tables(unittest.TestCase):
             for v in records.values():
                 item = v["item"]
                 quality = v["row"]["details"]
+                if item["figure"] in (6, 7):
+                    v["row"]["workers"][0]["hit_limit"] = 0
+                if item["figure"] == 6 and item["engine"] == "tl2-both":
+                    v["row"].update(test_stats.row(1550, 1550))
                 if item["app"] == "labyrinth":
                     quality.update(reroutes=0, path_points=182136,
                                    request_counts=dict(pop=1, copy_grid=1, stage=0, reserve=0, publish=0))
@@ -105,21 +110,30 @@ class Tables(unittest.TestCase):
                 v["row"]["layout"] = dict(cells=12, reads=3, writes=1, groups=2, covered=4,
                                           reserved_bytes=96, active_bytes=80, active_reduction=1/6)
             tables = summarize(records, {}, "study")
+            example = next(r for r in tables["comparisons.csv"] if r["figure"] == 6
+                           and r["app"] == "labyrinth" and r["engine"] == "tl2-both")
+            example.update(faster="+021", equal="00", slower="1_5",
+                           reference_ns="1851.500", target_ns="1.55e3")
             decision = dict(schedule="x", build="a", inputs={a: a for a in APPS})
             env = dict(stage="study", binary="a", revision="rev", schedule_sha256="x")
             tables.update({"environment.json": env, "decision.json": decision})
             export(tables, base/"study")
-            counts = dict(prefetched_words=0, unlogged_reads=1, self_validations=0, attempts=2,
+            counts = dict(actual_mode="task", prefetched_words=0, unlogged_reads=1, self_validations=0, attempts=2,
+                          prefetches=0, read_only=1, single_reads=0, single_read_hints=0,
+                          single_writes=0, single_write_hints=0,
                           pf_per_attempt=0, ro_per_attempt=.5, read_hit_rate=None,
                           write_hit_rate=None, rechecked_versions=6, scans=3, read_registrations=1)
             diagnostic = {"diagnostics.csv": [it | counts for it in schedule("diagnostic")],
                           "environment.json": env | dict(stage="diagnostic", binary="b"),
                           "decision.json": decision}
+            for d in diagnostic["diagnostics.csv"]:
+                if d["figure"] == 6 and d["engine"] == "tl2-both":
+                    d.update(attempts=16, read_only=8, scans=1)
             export(diagnostic, base/"diagnostic")
             out = render(base)
             self.assertEqual(set(out), {
-                "delegates", "engines1", "engines2", "hits", "latency", "limit", "one",
-                "relative", "speed", "traits", "variation", "versions", "work",
+                "delegates", "engines1", "engines2", "latency", "relative",
+                "traits", "variation", "versions", "work",
             })
             self.assertIn("経路点数 & 182,136 & 182,136 & 182,136 & 182,136", out["variation"])
             self.assertIn("Yada & 領域候補の棄却回数 & 5 & 5 & 5 & 5", out["variation"])
@@ -128,12 +142,17 @@ class Tables(unittest.TestCase):
             self.assertIn(r"成立予約数 & 100 & 100 & \na & \na", out["variation"])
             self.assertIn(r"取消予約数 & 10 & 10 & \na & \na", out["variation"])
             self.assertIn(r"残存予約数 & 90 & 90 & \na & \na", out["variation"])
-            self.assertIn("TL2 到達率", out["one"])
-            self.assertEqual(out["work"].count("SS (1)"), len(APPS))
-            self.assertEqual(out["hits"].count("TL2 (7)"), len(APPS))
             self.assertIn("16.67", out["versions"])
-            self.assertIn("1.500", out["work"])
-            self.assertIn(r"\cmidrule(lr){2-6}", out["speed"])
+            rows = [line.split(" & ") for line in out["work"].splitlines()
+                    if " & TL2 & " in line or " & SS-STM & " in line]
+            self.assertEqual([r[:2] for r in rows], [
+                ["Labyrinth", "TL2"], ["Labyrinth", "SS-STM"], ["Bayes", "SS-STM"],
+                ["Intruder", "TL2"], ["SSCA2", "SS-STM"], ["Vacation", "TL2"],
+            ])
+            self.assertEqual(rows[0][2:], [
+                r"3.000\,$\to$\,0.375", r"1.500\,$\to$\,0.063", r"0.500\,$\to$\,0.063",
+                r"1851.5\,$\to$\,1550", r"21 / 0 / 15 \\",
+            ])
             comparisons = tables["comparisons.csv"]
             for contrast in ("scaling", "mutex_over_ss"):
                 row = next(r for r in comparisons if r["figure"] == 2 and r["app"] == "bayes"
@@ -154,6 +173,68 @@ class Tables(unittest.TestCase):
             export(diagnostic, base/"diagnostic")
             with self.assertRaisesRegex(ValueError, "diagnostic build"):
                 render(base)
+
+    def test_specialization_comparisons_validate_even_unprinted_cases(self):
+        k = (7, "yada", "ss-both", 1)
+        ref = (7, "yada", "ss-base", 1)
+        main = {ref: dict(median="100"), k: dict(mode="tx", median="80", requests="100",
+                                              hit_limit="1", limit_rate=".01")}
+        medians = {ref: {i: 100 for i in range(36)}, k: {i: 80+i for i in range(36)}}
+        comparison = dict(mode="tx", reference="ss-base", reference_workers="1", pairs="36",
+                          reference_ns="100", target_ns="80", speedup="1.25", ratio_pairs="36",
+                          faster="20", equal="1", slower="15")
+        diagnostic = dict(mode="tx", actual_mode="task", attempts="2", rechecked_versions="0",
+                          scans="1", read_registrations="1", prefetched_words="0", unlogged_reads="0",
+                          self_validations="0", pf_per_attempt="0", ro_per_attempt=".5",
+                          prefetches="0", read_only="1", single_reads="0", single_read_hints="0",
+                          single_writes="0", single_write_hints="0", read_hit_rate="", write_hit_rate="")
+
+        def check(c=comparison, d=diagnostic):
+            check_specialization(main, {(*k, "specialization"): c}, {k: d}, medians)
+
+        check()
+        medians[k][36] = medians[k].pop(0)
+        with self.assertRaisesRegex(ValueError, "incomplete specialization"):
+            check()
+        medians[k][0] = medians[k].pop(36)
+        for key in (ref, k):
+            original = medians[key][0]
+            for invalid in (None, Decimal(0), Decimal(-1)):
+                medians[key][0] = invalid
+                with self.subTest(key=key, invalid=invalid), self.assertRaisesRegex(
+                        ValueError, "invalid round median"):
+                    check()
+            medians[key][0] = original
+        medians[k][20] = Decimal("100.00000000000000001")
+        check(c=comparison | dict(equal="0", slower="16"))
+        medians[k][20] = 100
+        for change in (dict(reference="tl2-base"), dict(reference_workers="7"), dict(mode="task"),
+                       dict(pairs="35"), dict(ratio_pairs="35"), dict(faster="15", slower="20"),
+                       dict(target_ns="81"), dict(reference_ns="101"), dict(speedup="1.2")):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check(c=comparison | change)
+        for change in (dict(actual_mode="tx"), dict(attempts="0"), dict(scans="-1"),
+                       dict(ro_per_attempt="nan"), dict(unlogged_reads="-1"),
+                       dict(prefetches="1", pf_per_attempt=".5"), dict(read_only="3", ro_per_attempt="1.5")):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check(d=diagnostic | change)
+        for op in ("read", "write"):
+            hits, hints, rate = f"single_{op}s", f"single_{op}_hints", f"{op}_hit_rate"
+            active = diagnostic | {hits: "1", hints: "2", rate: ".5"}
+            check(d=active)
+            for broken in (diagnostic | {rate: "0"}, diagnostic | {hits: "1"},
+                           active | {rate: ""}, active | {rate: ".6"}, active | {hits: "3"},
+                           active | {hints: "4", rate: ".25"}):
+                with self.subTest(op=op, broken=broken), self.assertRaises(ValueError):
+                    check(d=broken)
+        for field in ("pf_per_attempt", "ro_per_attempt"):
+            for value in ("", ".25"):
+                with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                    check(d=diagnostic | {field: value})
+        for value in ("", "-1", ".02"):
+            main[k]["limit_rate"] = value
+            with self.subTest(limit_rate=value), self.assertRaises(ValueError):
+                check()
 
     def test_quality_covers_all_and_only_completions_including_warmups(self):
         warm, other = schedule("study")[:2]

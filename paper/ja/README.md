@@ -19,11 +19,11 @@ Multiverse が29周、NOrec が2周だった。[判定と時計検査](data/stud
 
 | 比較 | 図と表 |
 |---|---|
-| 7並列の全9方式 | [図1](figures/figure1.pdf)、表5〜7、付録の表16・17 |
+| 7並列の全9方式 | [図1](figures/figure1.pdf)、表5〜7、付録の表12・13 |
 | 1・3・5・7並列の完了時間と仕事量 | [図2](figures/figure2.pdf)、表8 |
 | SS-STM と TL2 の自動版共有 | [図3](figures/figure3.pdf)、表9 |
 | 直接実行、単一キーと複数キーの要求委譲 | [図4](figures/figure4.pdf)・[図5](figures/figure5.pdf)、表10 |
-| 取引コードの特殊化と別実行での診断 | [図6](figures/figure6.pdf)・[図7](figures/figure7.pdf)、表11〜15 |
+| 取引コードの特殊化と別実行での診断 | [図6](figures/figure6.pdf)・[図7](figures/figure7.pdf)、表11 |
 
 図1では取引時間の短い方式どうしを比較しやすくするため、本測定後にアプリごとに縦軸の表示範囲を調整した。
 すべて0始まりの線形目盛で、単位は ns。パネル間で時間を比べるときは各縦軸の目盛を参照する。
@@ -51,6 +51,16 @@ Multi の完了時間の中央値は Direct より K-means で10.7%、Intruder �
 表10には、委譲に参加しても他のワーカーに要求を委ねなかった Yada も含めた。
 全8アプリの [条件別集計](data/study/summary.csv) と [構成間の比較](data/study/comparisons.csv) は
 `figure` 列の `4`（取引時間）と `5`（完了時間）で抽出できる。
+
+図6・7の短縮量は、同じアプリ・方式・並列度での取引時間の統合中央値を使い、
+特殊化なしの Base から各構成の値を引いたもの。正は短縮、負は延長を表す。
+7並列の図6では64比較中17件で短縮し、39件で変わらず、8件で延びた。
+図7では、1並列（白抜き）と7並列（塗りつぶし）の短縮量を結んだ。
+TL2 の RO+RW では Intruder が1並列で10 ns短縮し、7並列で10 ns延びた。Vacation ではその逆だった。
+
+表11は7並列の6例で、診断版の処理回数と通常版の取引時間を比較する。
+Labyrinth の TL2 では読取り登録とログ探索が減り、中央値も90 nsから70 nsに短縮した。
+Bayes の SS-STM では既読版の再検証が半分以下になっても中央値は70 nsのままだった。
 
 ## 原稿のビルド
 
@@ -118,6 +128,15 @@ make -C paper/ja regenerate PYTHON=python3
 図中の注記は両アプリの全36組で Direct が最短だったことに基づく。
 完走数や実際に委譲したアプリ、比較の結果が注記の前提を満たさないときは生成を停止する。
 
+図6・7は本測定後にそれぞれ `"specialization": true` で表示を変更した。
+設定を外すと、図6は7並列の10構成、図7は1並列の5構成について従来の箱ひげ図を再生成できる。
+測定記録の `figure` 列は引き続き `6` が7並列の80条件、`7` が1並列の40条件を表す。
+図7では両方の記録から SS-STM の All と TL2 の RO+RW を取り出した。
+SS-STM の RO+RW と All で中央値が異なるのは1並列の K-means だけで、
+その短縮量はそれぞれ11 nsと21 ns。図7には All を描き、本文で両方を報告した。
+作図時には各条件で36周が完走し、入力と特殊化の設定が予定どおりかを検査する。
+短縮量が図の色分けや上記の K-means の注記に合わない場合、図を生成せずに停止する。
+
 通常の描画では行ごとに縦軸を共有し、`height_pt`（パネル高）、`rotation`（目盛ラベルの角度）、
 `legend`（図2の凡例の位置）、`axes`（各行の単位、間隔、区間数）を指定できる。
 `axes` の要素が `null` の行は自動計算する。たとえば `{"unit":"µs","step":2.5,"intervals":4}` は
@@ -153,5 +172,15 @@ make -C paper/ja regenerate PYTHON=python3
 図3の取引内訳では実験3の本測定に絞り、同じ2ファイルを反復IDで照合した。
 K-means で1点の寄与を加える取引の割合は各周の `units / requests`、
 Labyrinth の格子複製の割合は4構成・全周の `request_counts.copy_grid` の合計を総要求数で割った値である。
-診断表の出所は [diagnostics.csv](data/diagnostic/diagnostics.csv)。
+
+図6・7の全120条件の統合中央値と `RetryLimit` 到達率は `summary.csv` の `median` と `limit_rate`、
+速度比は `comparisons.csv` の `speedup`（Base の中央値 / 各構成の中央値）に収録した。
+表11の右端は反復ごとの中央値を同じ反復番号の Base と比べた `faster`、`equal`、`slower` の組数である。
+診断版の値は [diagnostics.csv](data/diagnostic/diagnostics.csv) にある。
+各条件につき個別計時を止めた1周で、`rechecked_versions`、`scans`、`read_registrations` を
+その構成の `attempts` で割った。通常版の36周と個々の要求は対応付けられない。
+表の生成時には全120条件で、上限到達率の分母には要求数、PF・RO 適用率には試行数、
+単一語の読取り・書込みの適用率にはそれぞれの対象関数の呼出し数を使って検算する。
+対象関数の呼出しがない場合、その適用率は空欄になる。
+
 圧縮CSVは gzip で展開できる。要求ごとの生の時刻列は収録していない。

@@ -141,6 +141,7 @@ def checked_inputs(data):
             "wrong study grid")
     check_task_comparisons(main, pairs)
     valid = defaultdict(list)
+    medians = defaultdict(dict)
     completed = {}
     for item, row in zip(schedule("study"), csv_rows(study/"observations.csv.gz"), strict=True):
         require(all(row.get(k) == str(v) for k, v in item.items())
@@ -151,12 +152,17 @@ def checked_inputs(data):
             requests = int(row["requests"])
             completed[item["id"]] = (item, requests)
             if item["phase"] == "study":
-                valid[key(item)].append(requests)
+                k = key(item)
+                valid[k].append(requests)
+                if k in details:
+                    require(row["actual_mode"] == "tx", f"wrong study mode {k}")
+                    medians[k][item["rep"]] = number(row["median"])
     for k, r in main.items():
         n = len(valid[k])
         require(int(r["planned"]) == n+int(r["incomplete"]) == 36 and int(r["complete"]) == n
                 and r["input_sha256"] == decision["inputs"][k[1]]
                 and (not n or sum(valid[k]) == int(r["requests"])), f"inconsistent totals {k}")
+    check_specialization(main, pairs, details, medians)
     work = variation_records(completed, csv_rows(study/"quality.csv.gz"))
     return main, pairs, details, valid, work
 
@@ -299,59 +305,87 @@ def delegation_table(main):
                     "追加", "組", "待ち"], participation, left=3, groups=4)
 
 
-def per_attempt(r, c):
-    return fmt(ratio(int(r[c]), int(r["attempts"])), 3)
+WORK_COUNTS = ("faster", "equal", "slower")
+WORK_FIELDS = ("rechecked_versions", "scans", "read_registrations")
+WORK_CASES = (("labyrinth", "tl2-both"), ("labyrinth", "ss-all"), ("bayes", "ss-all"),
+              ("intruder", "tl2-both"), ("ssca2", "ss-all"), ("vacation", "tl2-both"))
 
 
-def specialization_tables(main, pairs, details):
-    speed, limit, one, application, work = [], [], [], [], []
-    for a in APPS:
-        name = NAMES[a]
+def check_specialization(main, pairs, details, medians):
+    """Check all Figure 6 and 7 conditions, including those published only in CSV."""
+    for k, d in details.items():
+        f, a, e, p = k
+        base = e.split("-")[0]+"-base"
+        ref = (f, a, base, p)
+        c = pairs.get((*k, "specialization"))
+        require(c is not None and c["reference"] == base and int(c["reference_workers"]) == p,
+                f"wrong specialization reference {k}")
+        require(main[k]["mode"] == c["mode"] == d["mode"] == "tx" and d["actual_mode"] == "task",
+                f"wrong specialization mode {k}")
+        base_rounds, rounds = medians[ref], medians[k]
+        require(base_rounds.keys() == rounds.keys()
+                and len(rounds) == int(c["pairs"]) == int(c["ratio_pairs"]) == 36,
+                f"incomplete specialization {k}")
+        # The pooled medians must match the summaries when all rounds completed.
+        before, after = number(c["reference_ns"]), number(c["target_ns"])
+        require(before and after and before == number(main[ref]["median"])
+                and after == number(main[k]["median"])
+                and float(c["speedup"]) == float(before)/float(after),
+                f"wrong specialization times {k}")
+        faster = equal = slower = 0
+        for rep, target in rounds.items():
+            baseline = base_rounds[rep]
+            require(baseline and baseline > 0 and target and target > 0, f"invalid round median {k}")
+            faster += target < baseline
+            equal += target == baseline
+            slower += target > baseline
+        require((faster, equal, slower) == tuple(int(c[field]) for field in WORK_COUNTS),
+                f"wrong specialization counts {k}")
+        attempts, prefetches = int(d["attempts"]), int(d["prefetches"])
+        require(int(main[k]["requests"]) > 0, f"invalid specialization requests {k}")
+        require(attempts > 0 and max(int(d["single_read_hints"]), int(d["single_write_hints"])) <= attempts
+                and prefetches <= int(d["prefetched_words"]) <= 16*prefetches
+                and all(int(d[field]) >= 0 for field in
+                        (*WORK_FIELDS, "unlogged_reads", "self_validations")),
+                f"invalid diagnostic counters {k}")
+        for row, field, numerator, denominator in (
+                (main[k], "limit_rate", "hit_limit", "requests"),
+                (d, "pf_per_attempt", "prefetches", "attempts"),
+                (d, "ro_per_attempt", "read_only", "attempts"),
+                (d, "read_hit_rate", "single_reads", "single_read_hints"),
+                (d, "write_hit_rate", "single_writes", "single_write_hints")):
+            n, total = int(row[numerator]), int(row[denominator])
+            require(0 <= n <= total and number(row[field]) == number(ratio(n, total)),
+                    f"invalid specialization {field} {k}")
 
-        def speedups(f):
-            return [fmt(pairs[f, a, e, p, "specialization"]["speedup"], 3)
-                    for e, p in FIGURES[f] if not e.endswith("-base")]
 
-        def limits(f):
-            return [fmt(main[f, a, e, p].get("limit_rate"), 1, 10**6) for e, p in FIGURES[f]]
+def per_attempt(d, field):
+    value = Decimal(d[field])/int(d["attempts"])
+    return str(value.quantize(Decimal("0.001"), rounding=ROUND_HALF_UP))
 
-        speed.append([name, *speedups(6)])
-        limit.append([name, *limits(6)])
-        one.append([name, *speedups(7), *limits(7)])
-        for f, p in ((6, 7), (7, 1)):
-            for family, e in (("SS", "ss-all"), ("TL2", "tl2-both")):
-                d = details[f, a, e, p]
-                base = details[f, a, e.split("-")[0]+"-base", p]
-                first = [name if family == "SS" and f == 6 else "", f"{family} ({p})"]
-                application.append([*first, pct(d["pf_per_attempt"]) if family == "SS" else NA,
-                                    pct(d["ro_per_attempt"]), pct(d["read_hit_rate"]),
-                                    pct(d["write_hit_rate"]), per_attempt(d, "prefetched_words"),
-                                    per_attempt(d, "unlogged_reads"), per_attempt(d, "self_validations")])
-                work.append([*first, *(per_attempt(r, c) for c in
-                                       ("rechecked_versions", "scans", "read_registrations")
-                                       for r in (base, d))])
-    return {
-        "speed": tabular(["アプリ", "PF", "RO", "RW", "RO+RW", "All", "RO", "RW", "RO+RW"],
-                         speed, bands=((5, "SS-STM"), (3, "TL2"))),
-        "limit": tabular(["アプリ", "Base", "PF", "RO", "RW", "RO+RW", "All",
-                          "Base", "RO", "RW", "RO+RW"],
-                         limit, bands=((6, "SS-STM"), (4, "TL2"))),
-        "one": tabular(["アプリ", "RO+RW", "All", "RO+RW", "Base", "RO+RW", "All",
-                        "Base", "RO+RW"], one,
-                       bands=((2, "SS 速度比"), (1, "TL2 速度比"), (3, "SS 到達率"),
-                              (2, "TL2 到達率"))),
-        "hits": tabular(["アプリ", "方式", "PF", "RO", "単読", "単書", "先読み語", "登録省略",
-                         "自己照合"], application, left=2, groups=4),
-        "work": tabular(["アプリ", "方式", "Base", "+", "Base", "+", "Base", "+"],
-                        work, left=2, groups=4,
-                        bands=((2, "既読版再検証"), (2, "ログ探索"), (2, "読取り登録"))),
-    }
+
+def specialization_table(pairs, details):
+    rows = []
+    arrow = r"\,$\to$\,"
+    for a, e in WORK_CASES:
+        c = pairs[6, a, e, 7, "specialization"]
+        diagnostics = [details[6, a, engine, 7] for engine in (c["reference"], e)]
+        work = [arrow.join(per_attempt(d, field) for d in diagnostics)
+                for field in WORK_FIELDS]
+        ns = arrow.join(format(number(c[field]).normalize(), "f")
+                        for field in ("reference_ns", "target_ns"))
+        counts = " / ".join(str(int(c[field])) for field in WORK_COUNTS)
+        family = "SS-STM" if e == "ss-all" else "TL2"
+        rows.append([NAMES[a], family, *work, ns, counts])
+    return tabular(["アプリ", "方式", "既読版再検証", "ログ探索", "読取り登録", "中央値 (ns)",
+                    "短縮／同値／延長"], rows, left=2,
+                   bands=((3, "診断版（1試行あたり）"), (2, "通常版（36周）")))
 
 
 def render(data):
     main, pairs, details, valid, work = checked_inputs(data)
     return (application_tables(main, pairs, valid)
-            | {"delegates": delegation_table(main)} | specialization_tables(main, pairs, details)
+            | {"delegates": delegation_table(main), "work": specialization_table(pairs, details)}
             | {"variation": variation_table(work)} | engine_tables(main))
 
 
