@@ -141,7 +141,13 @@ Linux の短縮試験では、[既存3方式の120行](bench/smoke.toml)、[全7
 終了理由、最終状態を確認できます。[共有状態 DSL の検証記録](docs/shared_validation.md)には、新旧 API の
 資源差と短縮試験の結果を掲載しています。固定9負荷は回帰検査に使います。
 
-**[HX90 での STAMP 4アプリの評価結果](docs/stamp_version_groups.html)** を掲載しています。
+**[STAMP 全8アプリの評価論文草稿（日本語 PDF）](paper/ja/main.pdf)** では、HX90 で最大規模の入力を
+最後まで処理し、取引ごとの時間とタスク完了時間を別々に測定しました。7ワーカーでは SS-STM の
+完了時間の中央値が8本中6本で単一の Mutex を下回りました。
+[集計データと図表の再生成](paper/ja/README.md)、[未完了と時計検査の内訳](paper/ja/data/study/README.md)、
+[移植内容と測定手順](bench/paper/README.md)を参照してください。
+
+従来の **[HX90 での STAMP 4アプリの評価結果](docs/stamp_version_groups.html)** も掲載しています。
 [版の自動共有](plan/ss_version_groups.md)を使った K-means と Labyrinth は、各2入力、1・3・5・7ワーカーの
 全16条件で過去の SS-STM の処理率を上回りました。Intruder と Vacation はセル別の版を使います。
 [過去の4,648件](plan/experiment_schedule.md)と [今回の456件](bench/stamp/README.md)から
