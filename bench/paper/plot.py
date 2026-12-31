@@ -31,6 +31,7 @@ class Summary(dict):
     def __init__(self):
         super().__init__()
         self.runs = {}
+        self.grouping = {}
 
 
 def table(path):
@@ -46,6 +47,9 @@ def table(path):
             planned = int(r["planned"])
             require(0 <= complete <= planned and planned > 0, "invalid completion counts")
             data.runs[r["app"], r["engine"]] = complete, planned
+        if f == 3:
+            # Keep the original decimal medians and version layout for the optional comparison.
+            data.grouping[r["app"], r["engine"]] = r
         data[k] = None
         if complete:
             values = [float(r[name]) for name in ("lower", "q1", "median", "q3", "upper")]
@@ -280,6 +284,9 @@ def draw(f, data, decision, layout, output):
     opts = layout.get("figures", {}).get(str(f), {})
     if f == 1 and opts.get("focus") is True:
         return draw_focus(data, rows, decision, output)
+    if f == 3 and opts.get("version_grouping") is True:
+        from .plot_grouping import draw_grouping
+        return draw_grouping(data.grouping, output, WIDTH_MM)
 
     import matplotlib.pyplot as plt
     from matplotlib.ticker import FuncFormatter

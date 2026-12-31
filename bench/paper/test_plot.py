@@ -1,12 +1,92 @@
 import io
 import math
 import unittest
+from decimal import Decimal
 from unittest.mock import Mock, patch
 
-from . import plot
+from . import plot, plot_grouping
 from .plot import (LABELS, boxes, draw, focus_axes, focus_boxes, focus_footer, panel_labels, panels,
                    scale, table)
 from .schedule import APPS, FIGURES, NAMES, mode
+
+
+class VersionGrouping(unittest.TestCase):
+    def setUp(self):
+        self.rows = {}
+        for app, count in zip(APPS, (1, 0, 0, 5, 4, 2, 3, 0), strict=True):
+            for engine, _ in FIGURES[3]:
+                enabled = engine in ("ss", "tl2")
+                used = count if enabled else 0
+                self.rows[app, engine] = dict(
+                    planned="36", complete="36", incomplete="0", input_sha256=app, median="2000",
+                    requested=str(enabled), cells="100", inferred_groups=str(count),
+                    inferred_cells=str(2*count), groups=str(used), covered=str(2*used),
+                    reserved_bytes="800", active_bytes=str(8*(100-used)), active_reduction=str(used/100))
+
+    def test_rates_use_raw_off_medians_and_sort_by_active_word_savings(self):
+        self.rows["bayes", "ss"]["median"] = "1751"
+        self.rows["bayes", "tl2"]["median"] = "2249"
+        self.rows["kmeans", "ss-all"]["median"] = "1393.5"
+        self.rows["kmeans", "ss"]["median"] = "740.5"
+        selected, axes = plot_grouping.grouping_data(self.rows)
+        apps = ["kmeans", "labyrinth", "vacation", "ssca2", "bayes"]
+        self.assertEqual([r.app for r in selected], apps)
+        self.assertEqual([r.words for r in selected], [5, 4, 3, 2, 1])
+        self.assertEqual(selected[0].ss, Decimal("65300")/Decimal("1393.5"))
+        self.assertEqual(selected[-1].ss, Decimal("12.45"))
+        self.assertEqual(selected[-1].tl2, Decimal("-12.45"))
+        self.assertEqual([axis["metric"] for axis in axes],
+                         ["active_version_words_reduction", "median_latency_reduction"])
+        self.assertEqual([axis["ticks"] for axis in axes], [[0, 25, 50], [-20, 0, 20, 40]])
+        for axis in axes:
+            self.assertEqual(axis["unit"], "%")
+            self.assertEqual(axis["apps"], apps)
+            self.assertEqual(axis["no_groups"], ["genome", "intruder", "yada"])
+        self.assertIn("Genome, Intruder and Yada", plot_grouping.no_groups_note(axes[0]["no_groups"]))
+        self.assertIn("Bayes had", plot_grouping.no_groups_note(["bayes"]))
+        self.assertEqual(plot_grouping.no_groups_note([]), "")
+
+    def test_decimal_labels_round_only_at_display_and_preserve_zero(self):
+        for raw, expected in (("0", "0"), ("12.45", "+12.5"), ("-12.45", "−12.5"),
+                              ("0.05", "+0.1"), ("-0.05", "−0.1")):
+            self.assertEqual(plot_grouping.change_label(Decimal(raw)), expected)
+        for raw in ("0.049", "-0.049"):
+            with self.assertRaisesRegex(ValueError, "precision"):
+                plot_grouping.change_label(Decimal(raw))
+        self.assertEqual(plot_grouping.words_label(Decimal("3.125")), "3.13")
+        self.assertEqual(plot_grouping.words_label(Decimal("0.001")), "<0.01")
+
+    def test_reject_incomplete_mismatched_or_unusable_conditions(self):
+        del_key = ("kmeans", "ss-all")
+        with self.assertRaisesRegex(ValueError, "grid"):
+            plot_grouping.grouping_data({k: v for k, v in self.rows.items() if k != del_key})
+        for field, value in (("complete", "35"), ("planned", "35"), ("incomplete", "1"),
+                             ("input_sha256", "other"), ("requested", "False"), ("cells", "99"),
+                             ("inferred_groups", "2"), ("inferred_cells", "3"), ("groups", "0"),
+                             ("covered", "3"), ("active_bytes", "800"), ("reserved_bytes", "792"),
+                             ("active_reduction", "0.99"), ("median", ""), ("median", "0"),
+                             ("median", "NaN")):
+            key = ("bayes", "tl2")
+            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                plot_grouping.grouping_data(self.rows | {key: self.rows[key] | {field: value}})
+        self.rows["genome", "tl2-both"]["median"] = "2000.5"
+        with self.assertRaisesRegex(ValueError, "without eligible groups"):
+            plot_grouping.grouping_data(self.rows)
+
+    def test_reject_labels_crossing_columns_or_figure_boundary(self):
+        fig, ax, label = Mock(), Mock(), Mock()
+        ax.texts = [label]
+        ax.transData.transform.return_value = (207, 0)
+        label.get_window_extent.return_value = Mock(x0=190, x1=215)
+        label.get_position.return_value = (190, 45)
+        fig.bbox.contains.return_value = True
+        with self.assertRaisesRegex(ValueError, "clipped"):
+            plot_grouping.check_labels(fig, ax, 224)
+        label.get_position.return_value = (190, 234)  # Footer spans both columns.
+        plot_grouping.check_labels(fig, ax, 224)
+        fig.bbox.contains.return_value = False
+        with self.assertRaisesRegex(ValueError, "clipped"):
+            plot_grouping.check_labels(fig, ax, 224)
 
 
 class Axes(unittest.TestCase):
@@ -48,7 +128,7 @@ class Axes(unittest.TestCase):
         self.assertEqual(ax.bxp.call_args_list[1].args[0][0]["whishi"], 101)
         self.assertEqual(ax.bxp.call_args_list[2].args[0][0]["q3"], 101)
 
-    def test_focus_footer_uses_published_counts_including_zero_completions(self):
+    def read_summary(self):
         csv = io.StringIO()
         csv.write("figure,app,engine,workers,mode,complete,planned,lower,q1,median,q3,upper\n")
         for f, cases in FIGURES.items():
@@ -59,7 +139,18 @@ class Axes(unittest.TestCase):
         csv.seek(0)
         path = Mock()
         path.open.return_value = csv
-        data = table(path)
+        return table(path)
+
+    def test_grouping_plot_receives_raw_summary_rows(self):
+        data = self.read_summary()
+        self.assertEqual(data.grouping["bayes", "ss"]["median"], "3")
+        decision = {"panels": {"tx": {"rows": [APPS[:4], APPS[4:]]}}}
+        with patch.object(plot_grouping, "draw_grouping") as render:
+            draw(3, data, decision, {"figures": {"3": {"version_grouping": True}}}, "output")
+            render.assert_called_once_with(data.grouping, "output", plot.WIDTH_MM)
+
+    def test_focus_footer_uses_published_counts_including_zero_completions(self):
+        data = self.read_summary()
         self.assertIsNone(data[1, "bayes", "gl", 7])
         self.assertEqual(focus_footer(data.runs),
                          "7 workers     ·     Bayes completed 0/12 runs for GL and 9/12 for SS. "
