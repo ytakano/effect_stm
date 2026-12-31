@@ -8,7 +8,7 @@ import unittest
 from . import test_report
 from .report import export, summarize
 from .schedule import APPS, FIGURES, NAMES, schedule
-from .tables import (NA, delegation_tables, engine_tables, fmt, render, tabular, variation_records,
+from .tables import (NA, delegation_tables, engine_tables, fmt, render, tabular, us, variation_records,
                      variation_table)
 
 
@@ -69,11 +69,25 @@ class Tables(unittest.TestCase):
         self.assertEqual(fmt("0.0"), "0.00")
         self.assertEqual(fmt(0.0001), "$<0.01$")
         self.assertEqual(fmt("5000000", 1, 1e-6), "5.0")
-        for invalid in (-1, "inf", "nan"):
+        for invalid in (-1, "inf", "nan", "invalid", "-1e-400"):
             with self.assertRaisesRegex(ValueError, "invalid value"):
                 fmt(invalid)
         with self.assertRaisesRegex(ValueError, "grouping"):
             tabular(["A", "B"], [["A", "B"]], bands=[(2, "values")])
+
+    def test_decimal_half_up_after_scaling(self):
+        self.assertEqual(us("630.5"), "0.631")
+        self.assertEqual(us(790.5), "0.791")
+        self.assertEqual(us("790.49999999999999999999999999999999"), "0.790")
+        self.assertEqual(us("790.500000000000001"), "0.791")
+        self.assertEqual(us("0.99999999999999999"), "$<0.001$")
+        self.assertEqual(us("1"), "0.001")
+        self.assertEqual(us("0"), "0.000")
+        self.assertEqual(us(""), NA)
+        self.assertEqual(fmt("1.005"), "1.01")
+        self.assertEqual(fmt("0.01245", 2, 100), "1.25")
+        self.assertEqual(fmt("2.25e-6", 1, 10**6), "2.3")
+        self.assertEqual(fmt("1255000", 2, 1e-6), "1.26")
 
     def test_full_grid_from_reports_and_no_mix_across_builds(self):
         with TemporaryDirectory() as td, contextlib.redirect_stdout(io.StringIO()):

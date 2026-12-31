@@ -5,6 +5,7 @@ import gzip
 import json
 import math
 from collections import defaultdict
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 from pathlib import Path
 from statistics import median
 
@@ -47,7 +48,10 @@ def by_key(path, comparison=False):
 def number(s):
     if s in ("", None):
         return None
-    x = float(s)
+    try:
+        x = Decimal(str(s))
+    except InvalidOperation as exc:
+        raise ValueError("invalid value") from exc
     require(math.isfinite(x) and x >= 0, "invalid value")
     return x
 
@@ -56,11 +60,16 @@ def fmt(s, digits=2, factor=1):
     v = number(s)
     if v is None:
         return NA
-    x = v * factor
-    unit = 10**-digits
-    if 0 < x < unit:
-        return f"$<{unit:.{digits}f}$"
-    return f"{x:.{digits}f}"
+    scale = number(factor)
+    require(scale is not None, "invalid factor")
+    with localcontext(rounding=ROUND_HALF_UP) as ctx:
+        # Keep the product exact. Only the final fixed-point display rounds.
+        ctx.prec = max(ctx.prec, len(v.as_tuple().digits) + len(scale.as_tuple().digits))
+        x = v * scale
+        unit = Decimal(1).scaleb(-digits)
+        if 0 < x < unit:
+            return f"$<{unit:.{digits}f}$"
+        return f"{x:.{digits}f}"
 
 
 def count(s):
