@@ -1,0 +1,380 @@
+{
+  "1": [
+    {
+      "apps": [
+        "bayes",
+        "labyrinth",
+        "yada"
+      ],
+      "unit": "µs",
+      "ticks": [
+        0.0,
+        0.5,
+        1.0,
+        1.5,
+        2.0,
+        2.5
+      ]
+    },
+    {
+      "apps": [
+        "genome",
+        "ssca2"
+      ],
+      "unit": "µs",
+      "ticks": [
+        0.0,
+        1.0,
+        2.0,
+        3.0,
+        4.0
+      ]
+    },
+    {
+      "apps": [
+        "vacation",
+        "kmeans"
+      ],
+      "unit": "µs",
+      "ticks": [
+        0.0,
+        2.5,
+        5.0,
+        7.5,
+        10.0,
+        12.5
+      ]
+    },
+    {
+      "apps": [
+        "intruder"
+      ],
+      "unit": "µs",
+      "ticks": [
+        0.0,
+        25.0,
+        50.0,
+        75.0
+      ]
+    }
+  ],
+  "2": [
+    {
+      "apps": [
+        "bayes",
+        "genome"
+      ],
+      "unit": "ms",
+      "ticks": [
+        0,
+        50,
+        100,
+        150,
+        200,
+        250
+      ]
+    },
+    {
+      "apps": [
+        "vacation",
+        "yada",
+        "intruder"
+      ],
+      "unit": "s",
+      "ticks": [
+        0.0,
+        0.5,
+        1.0,
+        1.5,
+        2.0
+      ]
+    },
+    {
+      "apps": [
+        "kmeans",
+        "labyrinth",
+        "ssca2"
+      ],
+      "unit": "s",
+      "ticks": [
+        0.0,
+        2.5,
+        5.0,
+        7.5,
+        10.0
+      ]
+    }
+  ],
+  "3": [
+    {
+      "apps": [
+        "bayes",
+        "labyrinth",
+        "yada"
+      ],
+      "unit": "ns",
+      "ticks": [
+        0,
+        100,
+        200,
+        300
+      ]
+    },
+    {
+      "apps": [
+        "genome",
+        "ssca2"
+      ],
+      "unit": "ns",
+      "ticks": [
+        0.0,
+        250.0,
+        500.0,
+        750.0
+      ]
+    },
+    {
+      "apps": [
+        "vacation",
+        "kmeans"
+      ],
+      "unit": "µs",
+      "ticks": [
+        0.0,
+        1.0,
+        2.0,
+        3.0,
+        4.0,
+        5.0
+      ]
+    },
+    {
+      "apps": [
+        "intruder"
+      ],
+      "unit": "µs",
+      "ticks": [
+        0.0,
+        0.5,
+        1.0,
+        1.5,
+        2.0
+      ]
+    }
+  ],
+  "4": [
+    {
+      "apps": [
+        "bayes",
+        "labyrinth",
+        "yada"
+      ],
+      "unit": "ns",
+      "ticks": [
+        0,
+        100,
+        200,
+        300
+      ]
+    },
+    {
+      "apps": [
+        "genome",
+        "ssca2"
+      ],
+      "unit": "ns",
+      "ticks": [
+        0,
+        100,
+        200,
+        300
+      ]
+    },
+    {
+      "apps": [
+        "vacation",
+        "kmeans"
+      ],
+      "unit": "µs",
+      "ticks": [
+        0.0,
+        0.5,
+        1.0,
+        1.5,
+        2.0,
+        2.5
+      ]
+    },
+    {
+      "apps": [
+        "intruder"
+      ],
+      "unit": "ns",
+      "ticks": [
+        0,
+        100,
+        200,
+        300,
+        400
+      ]
+    }
+  ],
+  "5": [
+    {
+      "apps": [
+        "bayes",
+        "genome"
+      ],
+      "unit": "ms",
+      "ticks": [
+        0,
+        10,
+        20,
+        30,
+        40,
+        50
+      ]
+    },
+    {
+      "apps": [
+        "vacation",
+        "yada",
+        "intruder"
+      ],
+      "unit": "ms",
+      "ticks": [
+        0.0,
+        250.0,
+        500.0,
+        750.0,
+        1000.0,
+        1250.0
+      ]
+    },
+    {
+      "apps": [
+        "kmeans",
+        "labyrinth",
+        "ssca2"
+      ],
+      "unit": "s",
+      "ticks": [
+        0.0,
+        0.5,
+        1.0,
+        1.5
+      ]
+    }
+  ],
+  "6": [
+    {
+      "apps": [
+        "bayes",
+        "labyrinth",
+        "yada"
+      ],
+      "unit": "ns",
+      "ticks": [
+        0,
+        100,
+        200,
+        300
+      ]
+    },
+    {
+      "apps": [
+        "genome",
+        "ssca2"
+      ],
+      "unit": "ns",
+      "ticks": [
+        0.0,
+        250.0,
+        500.0,
+        750.0
+      ]
+    },
+    {
+      "apps": [
+        "vacation",
+        "kmeans"
+      ],
+      "unit": "µs",
+      "ticks": [
+        0.0,
+        1.0,
+        2.0,
+        3.0,
+        4.0,
+        5.0
+      ]
+    },
+    {
+      "apps": [
+        "intruder"
+      ],
+      "unit": "µs",
+      "ticks": [
+        0.0,
+        0.5,
+        1.0,
+        1.5,
+        2.0
+      ]
+    }
+  ],
+  "7": [
+    {
+      "apps": [
+        "bayes",
+        "labyrinth",
+        "yada"
+      ],
+      "unit": "ns",
+      "ticks": [
+        0,
+        100,
+        200,
+        300
+      ]
+    },
+    {
+      "apps": [
+        "genome",
+        "ssca2"
+      ],
+      "unit": "ns",
+      "ticks": [
+        0,
+        100,
+        200,
+        300
+      ]
+    },
+    {
+      "apps": [
+        "vacation",
+        "kmeans"
+      ],
+      "unit": "µs",
+      "ticks": [
+        0.0,
+        1.0,
+        2.0,
+        3.0
+      ]
+    },
+    {
+      "apps": [
+        "intruder"
+      ],
+      "unit": "ns",
+      "ticks": [
+        0,
+        50,
+        100,
+        150
+      ]
+    }
+  ]
+}
