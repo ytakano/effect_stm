@@ -44,9 +44,11 @@
       "version_grouping": true
     },
     "4": {
+      "delegation": true,
       "height_pt": 74
     },
     "5": {
+      "delegation": true,
       "height_pt": 85
     },
     "6": {

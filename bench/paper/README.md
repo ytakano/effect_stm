@@ -157,7 +157,9 @@ python3 -B -m bench.paper.report study "$run" "$out/study" --check
   `$run/<stage>/` 以下にある。要求1件ごとの時間列は保存しない。記録を検査して公表用ファイルが
   固まった後だけ次を実行する。再集計とのバイト一致を確認し、恒久記録と公表ファイルの
   SHA-256 を保存した上で参照済みの一時度数だけを削除する。以降は集計の再実行を禁止し、
-  `--verify` で整合性を検査できる。図表の作り直しは集計値だけを使う。
+  `--verify` で整合性を検査できる。図表の再生成には公表用の集計値と反復記録を使う。
+  [図5の反復ごとの延長率](../../paper/ja/README.md#図表の再生成)は、完了時間の本測定で
+  同じアプリ・同じ反復番号の Direct と Single、Multi を対応付けて求める。
 
 ```sh
 python3 -B -m bench.paper.finalize smoke "$run" "$run/smoke-report"

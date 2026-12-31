@@ -196,105 +196,63 @@
   ],
   "4": [
     {
+      "metric": "conflict_rate",
       "apps": [
-        "bayes",
-        "labyrinth",
-        "yada"
+        "kmeans"
       ],
-      "unit": "ns",
+      "unit": "%",
       "ticks": [
         0,
-        100,
-        200,
-        300
+        20,
+        40,
+        60,
+        80
       ]
     },
     {
+      "metric": "pooled_transaction_latency",
       "apps": [
-        "genome",
-        "ssca2"
-      ],
-      "unit": "ns",
-      "ticks": [
-        0,
-        100,
-        200,
-        300
-      ]
-    },
-    {
-      "apps": [
-        "vacation",
         "kmeans"
       ],
       "unit": "µs",
       "ticks": [
-        0.0,
-        0.5,
-        1.0,
-        1.5,
-        2.0,
-        2.5
-      ]
-    },
-    {
-      "apps": [
-        "intruder"
-      ],
-      "unit": "ns",
-      "ticks": [
         0,
-        100,
-        200,
-        300,
-        400
+        2,
+        4,
+        6
       ]
     }
   ],
   "5": [
     {
-      "apps": [
-        "bayes",
-        "genome"
-      ],
-      "unit": "ms",
-      "ticks": [
-        0,
-        10,
-        20,
-        30,
-        40,
-        50
-      ]
-    },
-    {
-      "apps": [
-        "vacation",
-        "yada",
-        "intruder"
-      ],
-      "unit": "ms",
-      "ticks": [
-        0.0,
-        250.0,
-        500.0,
-        750.0,
-        1000.0,
-        1250.0
-      ]
-    },
-    {
+      "metric": "conflict_rate",
       "apps": [
         "kmeans",
-        "labyrinth",
-        "ssca2"
+        "intruder"
       ],
-      "unit": "s",
+      "unit": "%",
       "ticks": [
-        0.0,
-        0.5,
-        1.0,
-        1.5
+        0,
+        20,
+        40,
+        60,
+        80
+      ]
+    },
+    {
+      "metric": "paired_task_increase",
+      "apps": [
+        "kmeans",
+        "intruder"
+      ],
+      "unit": "%",
+      "ticks": [
+        0,
+        2.5,
+        5,
+        7.5,
+        10,
+        12.5
       ]
     }
   ],
