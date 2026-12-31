@@ -76,6 +76,12 @@ cargo +stable run --locked -p effect-stm --example version_groups
 後から件数だけを変更する取引を加えれば、再コンパイル時に件数の版が独立する。
 呼び出す順序や入力値について利用者が保証する条件はない。
 
+件数を長さ N の配列に置き、各行の集計値を長さ 6N の別の配列に並べてもよい。
+例えば、件数 `counts[i]` と `total[6*i+j]` の6要素（j は0から5）を必ず一緒に更新すると、
+コンパイラは異なる配列の7セルを同じ行としてまとめられる。
+反復回数が静的に分かる単純な `bounded` ループを解析し、途中終了や個別の書込みがある場合は
+全体の共有を仮定しない。[推論の条件と上限](../plan/ss_version_groups.md#ビルド時の解析)を参照。
+
 - 実行時の初期値には `points::with_initial(initial)?` を使う。
   シンボル表が必要な宣言では通常と同じ位置に表も渡す。
   既定ストアの型注釈は `points::Stm<SsStm>` から `effect_stm::DefaultStm<points::Initial>` に移行する。

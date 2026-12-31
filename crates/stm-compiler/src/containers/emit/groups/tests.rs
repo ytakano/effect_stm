@@ -5,8 +5,11 @@ use crate::containers::compile;
 // backend initialization independently in stm-conformance.
 fn check(source: TokenStream, expected: &[usize]) {
     let m = compile(source).unwrap();
+    check_plan(&m, infer(&m), expected);
+}
+
+fn check_plan(m: &Module, plan: Plan, expected: &[usize]) {
     assert_eq!(m.store.layout().0 as usize, expected.len());
-    let plan = infer(&m);
     let mut heads = (0..expected.len()).collect::<Vec<_>>();
     let exceptions = plan.fixed.iter().copied().collect::<BTreeMap<_, _>>();
     for columns in &plan.repeated {
@@ -29,6 +32,166 @@ fn check(source: TokenStream, expected: &[usize]) {
     let identity = heads.iter().copied().eq(0..heads.len());
     assert_ne!(plan.has_pairs(), identity);
     assert_eq!(plan.descriptors(&quote!(::stm)).is_empty(), identity);
+}
+
+fn records(extra: TokenStream) -> Module {
+    compile(quote! {
+        pub mod m {
+            pub struct Pixel { x: u32, y: u32 }
+            pub shared { tags: [u32; 2], pixels: [Pixel; 6] }
+            fn color(i: u32) -> u32 {
+                if i == 0 { return 12; }
+                if i == 1 { return 34; }
+                56
+            }
+            pub transaction paint(j: u32) -> u32 {
+                write(tags[j], 1);
+                for i in 0..bounded(1 + 2, 4) {
+                    let c = color(i);
+                    write(pixels[3 * j + i], Pixel { x: c, y: i });
+                }
+                0
+            }
+            pub transaction fill(j: u32, p: Pixel) -> u32 {
+                let start = j * 3;
+                write(pixels[start], p);
+                write(pixels[start + 1], p);
+                write(pixels[2 + start], p);
+                write(tags[j], 2);
+                1
+            }
+            #extra
+        }
+    })
+    .unwrap()
+}
+
+#[test]
+fn fixed_iterations_and_affine_spans_match_even_across_local_returns() {
+    let m = records(quote! {
+        pub transaction sample(i: u32) -> u32 { read(pixels[i].x) }
+    });
+    check_plan(&m, infer(&m), &[0, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1]);
+    check_plan(
+        &m,
+        infer_with(&m, Mode::Legacy),
+        &[0, 1, 2, 2, 4, 4, 6, 6, 8, 8, 10, 10, 12, 12],
+    );
+}
+
+#[test]
+fn all_aliases_and_fixed_exceptions_use_the_same_physical_partition() {
+    let m = records(quote! {
+        pub transaction patch(i: u32) -> u32 {
+            write(pixels[3 * i + 1].x, 9);
+            0
+        }
+        pub transaction reset() -> u32 { write(pixels[5].y, 0); 0 }
+    });
+    check_plan(&m, infer(&m), &[0, 1, 0, 0, 4, 0, 0, 0, 1, 1, 10, 1, 1, 13]);
+    let m = records(quote! {
+        pub transaction touch(i: u32) -> u32 { write(pixels[i].x, 0); 0 }
+    });
+    assert!(!infer(&m).has_pairs());
+}
+
+#[test]
+fn matching_lanes_do_not_prove_equal_rows() {
+    for pair in [
+        quote!(write(a[2*i], 1); write(a[2*j + 1], 2);),
+        quote!(write(a[2*i + 1], 1); write(a[2*i + 2], 2);),
+        quote!(write(a[2*i + j], 1); write(a[2*i + j + 1], 2);),
+        quote!(write(a[2*i], 1); write(a[2*i + 1], 2); write(a[j], 3);),
+        quote!(write(a[2*i], 1); write(a[(i * 2147483649) * 2 + 1], 2);),
+        quote!(write(a[2*i], 1); write(a[(i << 1) + 1], 2);),
+    ] {
+        check(
+            quote! {
+                pub mod m {
+                    pub shared { a: [u32; 6] }
+                    pub transaction set(i: u32, j: u32) -> u32 { #pair 0 }
+                }
+            },
+            &[0, 1, 2, 3, 4, 5],
+        );
+    }
+}
+
+#[test]
+fn partial_iterations_do_not_license_an_entire_span() {
+    for body in [
+        quote!(for k in 0..bounded(n, 2) {
+            write(a[2 * i + k], 1);
+        }),
+        quote!(for k in 0..bounded(2, 2) {
+            write(a[2 * i + k], 1);
+            if k == n {
+                break;
+            }
+        }),
+        quote!(for k in 0..bounded(2, 2) {
+            if k == n {
+                return 1;
+            }
+            write(a[2 * i + k], 1);
+        }),
+        quote!(for k in 0..bounded(2, 2) {
+            if k == n {
+                write(a[2 * i + k], 1);
+            }
+        }),
+        quote!(let mut j = n; for k in 0..bounded(2, 2) {
+            write(a[2*i + j], 1); j = j + 1;
+        }),
+    ] {
+        check(
+            quote! {
+                pub mod m {
+                    pub shared { h: [u32; 2], a: [u32; 4] }
+                    pub transaction set(i: u32, n: u32) -> u32 {
+                        write(h[i], 1);
+                        #body
+                        0
+                    }
+                }
+            },
+            &[0, 1, 2, 3, 4, 5],
+        );
+    }
+}
+
+#[test]
+fn large_spans_keep_sparse_columns_and_bound_host_expansion() {
+    for n in [64u32, 65, 32768] {
+        let len = n * 10000;
+        let m = compile(quote! {
+            pub mod m {
+                pub shared { h: [u32; 10000], a: [u32; #len] }
+                pub transaction set(i: u32) -> u32 {
+                    write(h[i], 1);
+                    for k in 0..bounded(#n, #n) { write(a[#n*i + k], 1); }
+                    0
+                }
+            }
+        })
+        .unwrap();
+        let plan = infer(&m);
+        if n == 64 {
+            assert!(plan.fixed.is_empty());
+            assert_eq!(plan.repeated.len(), 1);
+            assert_eq!(plan.repeated[0].len(), 65);
+            assert_eq!(
+                plan.repeated[0][1],
+                Column {
+                    base: 10000,
+                    stride: 64,
+                    rows: 10000
+                }
+            );
+        } else {
+            assert!(!plan.has_pairs());
+        }
+    }
 }
 
 #[test]
