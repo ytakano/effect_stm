@@ -88,10 +88,22 @@ def style(f, i):
     return GREEN, {"PF": "..", "RO": "/", "RW": "xx", "RO+RW": "///", "All": "++"}[label]
 
 
-def boxes(ax, f, entries, rotation):
+def panel_labels(f, row, app, values, opts):
+    """Read medians in the original ns before scaling the vertical axis."""
+    if f != 1 or len(row) != 1 or opts.get("median_labels") is not True:
+        return NAMES[app], None
+    labels = []
+    for name, entry in zip(LABELS[f], values, strict=True):
+        median = "NA" if entry is None else f"{entry[2]:.1f}"
+        labels.append(f"{name}\n{median}")
+    return f"{NAMES[app]} (medians below in ns)", labels
+
+
+def boxes(ax, f, entries, rotation, labels=None):
     for i, values in enumerate(entries):
         if values is None:
-            ax.text(i, .04, "NA", ha="center", transform=ax.get_xaxis_transform(), rotation=90)
+            if labels is None:
+                ax.text(i, .04, "NA", ha="center", transform=ax.get_xaxis_transform(), rotation=90)
             continue
         color, hatch = style(f, i)
         stat = dict(zip(("whislo", "q1", "med", "q3", "whishi"), values, strict=True))
@@ -102,7 +114,7 @@ def boxes(ax, f, entries, rotation):
                whiskerprops=dict(color="black", linewidth=.6),
                medianprops=dict(color="black", linewidth=1.05))
     ax.set_xlim(-.65, len(entries)-.35)
-    ax.set_xticks(range(len(entries)), LABELS[f], rotation=rotation)
+    ax.set_xticks(range(len(entries)), labels or LABELS[f], rotation=0 if labels else rotation)
     if f in (6, 7):
         split = 6 if f == 6 else 3
         for lo, hi, name in ((0, split-1, "SS-STM"), (split, len(entries)-1, "TL2")):
@@ -162,14 +174,15 @@ def draw(f, data, decision, layout, output):
         for i, (app, values) in enumerate(zip(row, entries, strict=True)):
             ax = fig.add_axes([left+i*w, bottom, w-.015, box_height/height])
             axes.append(ax)
-            ax.set_title(NAMES[app], fontsize=9, pad=3, fontweight="medium")
+            title, labels = panel_labels(f, row, app, values, opts)
+            ax.set_title(title, fontsize=9, pad=3, fontweight="medium")
             ax.set_axisbelow(True)
             ax.grid(axis="y", color="#dfe4e8", linewidth=.55)
             vals = [[x/factor for x in v] if v else None for v in values]
             if f == 2:
                 lines(ax, vals)
             else:
-                boxes(ax, f, vals, rotation)
+                boxes(ax, f, vals, rotation, labels)
             ax.set_yticks(ticks)
             ax.set_ylim(0, ticks[-1])
             ax.yaxis.set_major_formatter(FuncFormatter(lambda x, _: f"{x:g}"))
