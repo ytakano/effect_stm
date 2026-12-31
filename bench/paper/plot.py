@@ -34,6 +34,7 @@ class Summary(dict):
         self.runs = {}
         self.grouping = {}
         self.delegation = {4: {}, 5: {}}
+        self.specialization = {}
 
 
 def table(path):
@@ -57,6 +58,8 @@ def read_summary(rows, observations):
             data.grouping[r["app"], r["engine"]] = r
         if f in data.delegation:
             data.delegation[f][r["app"], r["engine"]] = r
+        if f in (6, 7):
+            data.specialization[k] = r
         data[k] = None
         if complete:
             values = [float(r[name]) for name in ("lower", "q1", "median", "q3", "upper")]
@@ -298,6 +301,9 @@ def draw(f, data, decision, layout, output):
         from .plot_delegation import draw_delegation
         return draw_delegation(f, data.delegation[f], decision.get("inputs", {}), data.observations,
                                output, WIDTH_MM)
+    if f in (6, 7) and opts.get("specialization") is True:
+        from .plot_specialization import draw_specialization
+        return draw_specialization(f, data.specialization, decision.get("inputs", {}), output, WIDTH_MM)
 
     import matplotlib.pyplot as plt
     from matplotlib.ticker import FuncFormatter
