@@ -8,7 +8,7 @@ from collections import defaultdict
 from pathlib import Path
 from statistics import median
 
-from .schedule import APPS, FIGURES, NAMES, schedule
+from .schedule import APPS, FIGURES, NAMES, mode, schedule
 from .stats import ratio, require
 
 NA = r"\na"
@@ -262,22 +262,23 @@ def delegation_tables(main, pairs):
     participation, outcome = [], []
     for a in APPS:
         name = NAMES[a]
-        for e in ("single", "multi"):
-            r = main[4, a, e, 7]
-            participation.append([name if e == "single" else "", e.title(),
-                                  *(pct(r.get(c+"_rate")) for c in
-                                    ("active", "eligible", "leaders", "members")),
-                                  count(r.get("entered")), count(r.get("exited")),
-                                  pct(r.get("alternate_rate")), fmt(r.get("group_size")),
-                                  us(r.get("mean_wait_ns"))])
+        cases = [(f, e, main[f, a, e, 7]) for f in (4, 5) for e in ("single", "multi")]
+        if any(int(r.get(c) or 0) > 0 for _, _, r in cases for c in ("entered", "active")):
+            for i, (f, e, r) in enumerate(cases):
+                participation.append([name if i == 0 else "", mode(f).title(), e.title(),
+                                      *(pct(r.get(c+"_rate")) for c in
+                                        ("active", "eligible", "leaders", "members")),
+                                      count(r.get("entered")), count(r.get("exited")),
+                                      pct(r.get("alternate_rate")), fmt(r.get("group_size")),
+                                      us(r.get("mean_wait_ns")) if f == 4 else NA])
         t = [main[4, a, e, 7] for e in ("ss", "single", "multi")]
         outcome.append([name, *(us(r.get("median")) for r in t), *(us(r.get("p99")) for r in t),
                         *(fmt(pairs[5, a, e, 7, "direct_over_policy"]["speedup"], 3)
                           for e in ("single", "multi")),
                         fmt(pairs[5, a, "multi", 7, "single_over_multi"]["speedup"], 3)])
     return {
-        "delegates": tabular(["アプリ", "構成", "参加", "可能", "担当", "加入", "開始", "退出",
-                              "追加", "組", "待ち"], participation, left=2, groups=2),
+        "delegates": tabular(["アプリ", "計測", "構成", "参加", "可能", "担当", "加入", "開始", "退出",
+                              "追加", "組", "待ち"], participation, left=3, groups=4),
         "handoff": tabular(["アプリ", "D", "S", "M", "D", "S", "M",
                             "D/S", "D/M", "S/M"], outcome,
                            bands=((3, "中央値"), (3, "p99"), (3, "完了時間比"))),

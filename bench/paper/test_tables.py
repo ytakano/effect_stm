@@ -8,10 +8,36 @@ import unittest
 from . import test_report
 from .report import export, summarize
 from .schedule import APPS, schedule
-from .tables import NA, fmt, render, tabular, variation_records, variation_table
+from .tables import NA, delegation_tables, fmt, render, tabular, variation_records, variation_table
 
 
 class Tables(unittest.TestCase):
+    def test_delegates_include_both_modes_when_either_has_participation(self):
+        main = {(f, a, e, 7): dict(active="0", entered="0", exited="0", active_rate="0")
+                for f in (4, 5) for a in APPS for e in ("ss", "single", "multi")}
+        pairs = {(5, a, e, 7, contrast): dict(speedup="1") for a in APPS
+                 for e in ("single", "multi") for contrast in ("direct_over_policy", "single_over_multi")}
+        empty = delegation_tables(main, pairs)
+        self.assertNotIn(" & Single & ", empty["delegates"])
+        main[5, "intruder", "multi", 7].update(entered="2", mean_wait_ns="9999")
+        main[4, "kmeans", "single", 7].update(active="100", active_rate=".5", eligible_rate=".25",
+                                               leaders_rate=".1", members_rate=".05",
+                                               group_size="2", mean_wait_ns="1234")
+        main[5, "kmeans", "multi", 7].update(alternate_rate=".875", mean_wait_ns="9999")
+        out = delegation_tables(main, pairs)
+        self.assertEqual(out["handoff"], empty["handoff"])
+        rows = [line.removesuffix(r" \\").split(" & ") for line in out["delegates"].splitlines()
+                if " & Single & " in line or " & Multi & " in line]
+        self.assertEqual([row[:3] for row in rows],
+                         [[app if mode == "Tx" and e == "Single" else "", mode, e]
+                          for app in ("Intruder", "K-means") for mode in ("Tx", "Task")
+                          for e in ("Single", "Multi")])
+        self.assertEqual(rows[0][3], "0.0")
+        self.assertEqual(rows[3][7], "2")
+        self.assertEqual(rows[4][3:], ["50.0", "25.0", "10.0", "5.0", "0", "0", NA, "2.00", "1.234"])
+        self.assertEqual(rows[7][9], "87.5")
+        self.assertTrue(all(row[-1] == NA for row in rows if row[1] == "Task"))
+
     def test_rounding_missing_zero_and_tiny_values(self):
         self.assertEqual(fmt(""), NA)
         self.assertEqual(fmt(None), NA)
