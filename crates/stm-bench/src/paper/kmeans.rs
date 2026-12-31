@@ -87,7 +87,11 @@ stm::stm_module! {
     }
 }
 
-paper_app!(next, delta, members, counts, sums);
+paper_app!(
+    next, delta, members, counts, sums;
+    "legacy" => tx::__LegacyVersionGroups;
+    "rlar" => tx::__RlarVersionGroups
+);
 
 const ZERO: tx::Quad = tx::Quad {
     a: 0,
@@ -419,6 +423,113 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "vg-comparison")]
+    #[test]
+    fn version_maps_cover_every_cluster_and_keep_members_independent() {
+        const COUNTS: usize = 2 + POINTS;
+        const SUMS: usize = COUNTS + K;
+
+        fn check<M: stm::spi::VersionGroups>(groups: usize, width: usize) {
+            let mut heads = vec![0; tx::FIXED_CELLS];
+            assert_eq!(heads.len(), SUMS + K * DIMS);
+            assert!(stm::spi::version_heads::<M>(&mut heads));
+            for (i, head) in heads.into_iter().enumerate() {
+                let expected = if i < SUMS {
+                    // The two scalars, every member, and each count have their own heads.
+                    i
+                } else if width == DIMS + 1 {
+                    COUNTS + (i - SUMS) / DIMS
+                } else {
+                    SUMS + (i - SUMS) / width * width
+                };
+                assert_eq!(head as usize, expected, "width {width}, slot {i}");
+            }
+            for enabled in [true, false] {
+                let row = grouping::<M>(tx::FIXED_CELLS, enabled);
+                assert_eq!(row["requested"], enabled);
+                assert_eq!(row["inferred_groups"], groups);
+                assert_eq!(row["inferred_cells"], groups * width);
+                let active_groups = if enabled { groups } else { 0 };
+                assert_eq!(row["groups"], active_groups);
+                assert_eq!(row["covered"], active_groups * width);
+                assert_eq!(row["reserved_bytes"], 8 * tx::FIXED_CELLS);
+                assert_eq!(
+                    row["active_bytes"],
+                    8 * (tx::FIXED_CELLS - active_groups * (width - 1))
+                );
+            }
+        }
+
+        check::<tx::__LegacyVersionGroups>(120, 4);
+        check::<tx::__RlarVersionGroups>(60, 8);
+        check::<tx::__VersionGroups>(15, 33);
+    }
+
+    #[cfg(all(feature = "vg-comparison", feature = "diagnostic"))]
+    #[test]
+    fn contribution_counts_member_and_physical_locks_separately_from_clock() {
+        fn check<B: Backend>(locks: u64, clock: u64) {
+            let db = tx::Stm::<B>::with_initial(tx::Initial {
+                next: 3,
+                delta: 0,
+                members: [0; POINTS],
+                counts: [0; K],
+                sums: [ZERO; K * 8],
+            })
+            .unwrap();
+            let mut cx = tx::Context::<B>::new();
+            let result =
+                tx::contribute::bind(&db, (POINTS - 1) as u32, (K - 1) as u32, pack([1; DIMS]))
+                    .unwrap()
+                    .run(
+                        &mut cx,
+                        stm::Policy::max_attempts(1)
+                            .unwrap()
+                            .with_instruction_budget(u32::MAX),
+                    );
+            assert_eq!(result.result, Ok(0));
+            let row = diagnostics(cx.specialization_details().unwrap(), cx.take_counters());
+            assert_eq!(row["attempts"], 1);
+            assert_eq!(row["cas_attempts"], locks + clock);
+            assert_eq!(row["clock_cas_attempts"], clock);
+            assert!(row["validations"].as_u64().unwrap() >= 1);
+            assert_eq!(row["read_registrations"], 34);
+            let rechecked = row["rechecked_versions"].as_u64().unwrap();
+            if clock == 0 {
+                // All observed heads are locked by this update. Prefix hints
+                // may also elide some of the checks during reads.
+                assert!(rechecked <= locks * (locks - 1) / 2);
+            } else {
+                assert_eq!(rechecked, 34);
+            }
+            assert!(row["scans"].as_u64().unwrap() >= rechecked.max(1));
+            let values = db.into_values();
+            assert_eq!(values.members[POINTS - 1], K as u32);
+            assert_eq!(values.counts[K - 1], 1);
+            for q in &values.sums[(K - 1) * 8..] {
+                assert_eq!(unpack(*q), [1; 4]);
+            }
+        }
+
+        fn grouped<M: stm::spi::VersionGroups>(locks: u64) {
+            check::<All<GroupedSs<M>>>(locks, 0);
+            check::<Both<GroupedTl<M>>>(locks, 1);
+        }
+
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                check::<All<Ss>>(34, 0);
+                check::<Both<Tl>>(34, 1);
+                grouped::<tx::__LegacyVersionGroups>(10);
+                grouped::<tx::__RlarVersionGroups>(6);
+                grouped::<tx::__VersionGroups>(2);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 
     #[test]
     fn ties_and_zero_distance_prefer_the_first_center() {

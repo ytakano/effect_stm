@@ -14,6 +14,7 @@ required-features = ["paper"]
 
 [features]
 paper = ["version-groups", "stm-backends/ss-pair-ro", "dep:nix", "dep:stm-bench-clock", "dep:stm-delegation", "stm-delegation/wait-timing"]
+vg-comparison = ["paper", "stm/vg-comparison", "stm-backends/clock-cas"]
 stamp = ["explicit-layout", "stm/macros", "dep:stm-delegation", "stm-delegation/wait-timing"]
 codegen-evaluation = ["dep:stm-compiler", "dep:syn", "dep:quote"]
 explicit-layout = ["stm-workloads/explicit-layout", "dep:nix", "dep:stm-bench-clock"]

@@ -10,6 +10,13 @@ use stm::{
     Backend,
     dispatch::{BoundCall, SharedError, Store},
 };
+#[cfg(not(feature = "diagnostic"))]
+use stm_backends::{GroupedSsStm as GroupedSs, GroupedTl2 as GroupedTl, SsStm as Ss, Tl2 as Tl};
+#[cfg(feature = "diagnostic")]
+use stm_backends::{
+    GroupedSsStmWithCounters as GroupedSs, GroupedTl2WithCounters as GroupedTl,
+    SsStmWithCounters as Ss, Tl2WithCounters as Tl,
+};
 use stm_bench_clock::{Calibration, Monitor, Trace};
 use stm_delegation::{MultiKeyDelegation, Role, Runtime, RuntimeWorker, SingleKeyDelegation};
 #[path = "../stamp/mt.rs"]
@@ -171,37 +178,62 @@ fn grouping<M: stm::spi::VersionGroups>(n: usize, enabled: bool) -> Value {
         "active_bytes":8*active,"reserved_bytes":8*n})
 }
 
+fn diagnostics(d: stm::spi::SpecializationDetails, counters: Option<stm::spi::Counters>) -> Value {
+    let mut row = json!({
+        "attempts":d.attempts,"prefetches":d.prefetches,
+        "prefetched_words":d.prefetched_words,"read_only":d.read_only,
+        "single_read_hints":d.single_read_hints,"single_write_hints":d.single_write_hints,
+        "unlogged_reads":d.unlogged_reads,"single_reads":d.single_reads,
+        "single_writes":d.single_writes,"self_validations":d.self_validations,
+        "rechecked_versions":d.rechecked_versions,"read_registrations":d.read_registrations,
+    });
+    row["scans"] = json!(counters.and_then(|c| c.scanned_entries));
+    #[cfg(feature = "vg-comparison")]
+    {
+        // TL2 counts clock reservations as well as physical lock attempts.
+        row["cas_attempts"] = json!(counters.and_then(|c| c.cas_attempts));
+        row["clock_cas_attempts"] = json!(d.clock_cas_attempts);
+        row["validations"] = json!(counters.and_then(|c| c.validations));
+    }
+    row
+}
+
+type All<B> = stm_backends::Specialized<B, true, true, true>;
+type Both<B> = stm_backends::Specialized<B, false, true, true>;
+
 macro_rules! paper_app {
-    ($($field:ident),+ $(,)?)=>{
+    ($($field:ident),+ $(,)? $(; $variant:literal => $map:ty)*)=>{
         struct Client<'a,'db,B: Backend> {
             lock:Option<&'a Mutex<tx::Initial>>,
             stm:Option<(&'db tx::Stm<B>,Engine<'a,&'db tx::Stm<B>>)>,
         }
         pub(super) fn run(case:&Case)->Result<Value> {
             use stm_backends::*;
-            #[cfg(not(feature="diagnostic"))]
-            type Ss=SsStm;
-            #[cfg(feature="diagnostic")]
-            type Ss=SsStmWithCounters;
-            #[cfg(not(feature="diagnostic"))]
-            type Tl=Tl2;
-            #[cfg(feature="diagnostic")]
-            type Tl=Tl2WithCounters;
             type Map=tx::__VersionGroups;
             type Base<B>=Specialized<B,false,false,false>;
-            type All<B>=Specialized<B,true,true,true>;
-            type Both<B>=Specialized<B,false,true,true>;
             use stm::spi::VersionGroups;
+            fn run_grouped<M:VersionGroups>(case:&Case)->Result<Value> {
+                let mut row=if case.engine.starts_with("tl2") {
+                    run_with::<Both<GroupedTl<M>>>(case)?
+                } else {
+                    run_with::<All<GroupedSs<M>>>(case)?
+                };
+                row["versions"]=grouping::<M>(tx::FIXED_CELLS,true);
+                Ok(row)
+            }
             let grouped=!Map::FIXED.is_empty() || !Map::FAMILIES.is_empty();
-            match case.engine.as_str() {
+            let mut row=match case.engine.as_str() {
                 "mutex"|"gl"=>run_with::<Base<GlobalLock>>(case),
                 "norec"=>run_with::<Base<Norec>>(case),
                 "dctl"=>run_with::<Base<Dctl>>(case),
                 "dcotl"=>run_with::<Base<Dcotl>>(case),
                 "2plsf"=>run_with::<Base<TwoPlsf>>(case),
                 "mv"=>run_with::<Base<Multiverse>>(case),
-                "ss"|"single"|"multi" if grouped=>run_with::<All<GroupedSsStm<Map>>>(case),
-                "tl2" if grouped=>run_with::<Both<GroupedTl2<Map>>>(case),
+                "ss"|"single"|"multi"|"tl2" if grouped=>return run_grouped::<Map>(case),
+                $(
+                    #[cfg(feature="vg-comparison")]
+                    concat!("ss-",$variant)|concat!("tl2-",$variant)=>return run_grouped::<$map>(case),
+                )*
                 "ss"|"single"|"multi"|"ss-all"=>run_with::<All<Ss>>(case),
                 "ss-base"=>run_with::<Base<Ss>>(case),
                 "ss-pf"=>run_with::<Specialized<Ss,true,false,false>>(case),
@@ -213,7 +245,12 @@ macro_rules! paper_app {
                 "tl2-ro"=>run_with::<Specialized<Tl,false,true,false>>(case),
                 "tl2-rw"=>run_with::<Specialized<Tl,false,false,true>>(case),
                 _=>bail!("unknown engine")
+            }?;
+            let requested=matches!(case.engine.as_str(),"ss"|"single"|"multi"|"tl2");
+            if requested || case.engine.starts_with("ss-") || case.engine.starts_with("tl2-") {
+                row["versions"]=grouping::<Map>(tx::FIXED_CELLS,requested);
             }
+            Ok(row)
         }
         #[inline(never)]
         fn run_with<B:Backend>(case:&Case)->Result<Value> {
@@ -249,14 +286,7 @@ macro_rules! paper_app {
                 },|id,l,c,m|app.work(id,l,c,m),|client|{
                     if cfg!(feature="diagnostic") && let Some((_,Engine::Direct(context)))=&mut client.stm
                         && let Some(d)=context.specialization_details(){
-                        let scans=context.take_counters().and_then(|c|c.scanned_entries);
-                        return json!({"attempts":d.attempts,"prefetches":d.prefetches,
-                            "prefetched_words":d.prefetched_words,"read_only":d.read_only,
-                            "single_read_hints":d.single_read_hints,"single_write_hints":d.single_write_hints,
-                            "unlogged_reads":d.unlogged_reads,"single_reads":d.single_reads,
-                            "single_writes":d.single_writes,"self_validations":d.self_validations,
-                            "rechecked_versions":d.rechecked_versions,"read_registrations":d.read_registrations,
-                            "scans":scans});
+                        return diagnostics(d,context.take_counters());
                     }
                     Value::Null
                 })?;
@@ -277,10 +307,6 @@ macro_rules! paper_app {
             }
             row["input_sha256"]=json!(hash);
             row["diagnostic_build"]=json!(cfg!(feature="diagnostic"));
-            let grouped=matches!(case.engine.as_str(),"ss"|"single"|"multi"|"tl2");
-            if grouped || case.engine.starts_with("ss-") || case.engine.starts_with("tl2-") {
-                row["versions"]=grouping::<tx::__VersionGroups>(tx::FIXED_CELLS,grouped);
-            }
             row["layout"]=json!({"cells":tx::FIXED_CELLS,"reads":tx::READ_BOUND,"writes":tx::WRITE_BOUND,
             "store_bytes":if mutex{size_of::<Mutex<tx::Initial>>()}else{size_of::<tx::Stm<B>>()},
             "context_bytes":if mutex{0}else{size_of::<tx::Context<B>>()},

@@ -10,6 +10,8 @@ cargo +stable -V | grep '^cargo 1\.99\.1 '
 features=paper
 case ${1:-normal} in
     diagnostic) features=paper,diagnostic ;;
+    vg-normal) features=vg-comparison ;;
+    vg-diagnostic) features=vg-comparison,diagnostic ;;
     normal) ;;
     *) exit 2 ;;
 esac
