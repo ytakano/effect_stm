@@ -8,6 +8,7 @@ from collections import defaultdict
 from pathlib import Path
 from statistics import median
 
+from .plot import LABELS
 from .schedule import APPS, FIGURES, NAMES, mode, schedule
 from .stats import ratio, require
 
@@ -232,6 +233,29 @@ def application_tables(main, pairs, valid):
     }
 
 
+def engine_tables(main):
+    header = ["アプリ", "方式", "完了", "中央値", "平均", "p99", "p99.9", r"競合\%", "試行", "上限"]
+    tables = {}
+    for page, apps in enumerate((APPS[:4], APPS[4:]), 1):
+        rows = []
+        for app in apps:
+            for i, ((engine, workers), label) in enumerate(zip(FIGURES[1], LABELS[1], strict=True)):
+                r = main[1, app, engine, workers]
+                complete = int(r["complete"])
+                row = [NAMES[app] if i == 0 else "", label, count(complete)]
+                times = ("median", "mean", "p99", "p999")
+                row.extend(us(r.get(c)) if complete else NA for c in times)
+                if complete and engine != "mutex":
+                    row.extend([fmt(r.get("conflict_rate"), 2, 100),
+                                fmt(r.get("attempts_per_completion"), 3),
+                                fmt(r.get("limit_rate"), 1, 10**6)])
+                else:
+                    row.extend([NA]*3)
+                rows.append(row)
+        tables[f"engines{page}"] = tabular(header, rows, left=2, groups=len(FIGURES[1]))
+    return tables
+
+
 def scaling_tables(main, pairs):
     scaling, paired = [], []
     for a in APPS:
@@ -338,7 +362,7 @@ def render(data):
     main, pairs, details, valid, work = checked_inputs(data)
     return (application_tables(main, pairs, valid) | scaling_tables(main, pairs)
             | delegation_tables(main, pairs) | specialization_tables(main, pairs, details)
-            | {"variation": variation_table(work)})
+            | {"variation": variation_table(work)} | engine_tables(main))
 
 
 def run():

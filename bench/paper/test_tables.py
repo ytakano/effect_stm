@@ -7,11 +7,36 @@ import unittest
 
 from . import test_report
 from .report import export, summarize
-from .schedule import APPS, schedule
-from .tables import NA, delegation_tables, fmt, render, tabular, variation_records, variation_table
+from .schedule import APPS, FIGURES, NAMES, schedule
+from .tables import (NA, delegation_tables, engine_tables, fmt, render, tabular, variation_records,
+                     variation_table)
 
 
 class Tables(unittest.TestCase):
+    def test_engine_appendix_order_units_missing_and_mutex(self):
+        main = {(1, app, e, p): dict(complete="35", median="1234", mean="1500", p99="2000",
+                                     p999="3456", conflict_rate=".0123",
+                                     attempts_per_completion="1.1234", limit_rate=".0000025")
+                for app in APPS for e, p in FIGURES[1]}
+        main[1, "bayes", "tl2", 7] = dict(complete="0")
+        main[1, "yada", "ss", 7].update(mean="", conflict_rate="0", limit_rate="1e-9")
+        out = engine_tables(main)
+        self.assertEqual(set(out), {"engines1", "engines2"})
+        labels = "GL TL2 NOrec DCTL DCOTL 2PLSF MV SS Mutex".split()
+        for name, apps in (("engines1", APPS[:4]), ("engines2", APPS[4:])):
+            body = out[name].split(r"\midrule")[1]
+            rows = [line.removesuffix(r" \\").split(" & ") for line in body.splitlines() if " & " in line]
+            self.assertEqual([r[:2] for r in rows],
+                             [[NAMES[a] if i == 0 else "", label]
+                              for a in apps for i, label in enumerate(labels)])
+            self.assertEqual(rows[0][2:], ["35", "1.234", "1.500", "2.000", "3.456",
+                                          "1.23", "1.123", "2.5"])
+            for mutex in rows[8::9]:
+                self.assertEqual(mutex[2:], ["35", "1.234", "1.500", "2.000", "3.456", NA, NA, NA])
+        self.assertIn(" & TL2 & 0 & " + " & ".join([NA]*7), out["engines1"])
+        self.assertIn(r" & SS & 35 & 1.234 & \na & 2.000 & 3.456 & 0.00 & 1.123 & $<0.1$",
+                      out["engines2"])
+
     def test_delegates_include_both_modes_when_either_has_participation(self):
         main = {(f, a, e, 7): dict(active="0", entered="0", exited="0", active_rate="0")
                 for f in (4, 5) for a in APPS for e in ("ss", "single", "multi")}
@@ -82,7 +107,8 @@ class Tables(unittest.TestCase):
                           "decision.json": decision}
             export(diagnostic, base/"diagnostic")
             out = render(base)
-            self.assertEqual(len(out), 14)
+            self.assertEqual(len(out), 16)
+            self.assertTrue({"engines1", "engines2"} <= out.keys())
             self.assertIn("経路点数 & 182,136 & 182,136 & 182,136 & 182,136", out["variation"])
             self.assertIn("Yada & 領域候補の棄却回数 & 5 & 5 & 5 & 5", out["variation"])
             self.assertIn("細分化回数 & 18.5 & 18.5 & 18.5 & 18.5", out["variation"])
