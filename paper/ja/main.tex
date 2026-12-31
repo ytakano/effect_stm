@@ -2,25 +2,23 @@
 \begin{document}
 \thispagestyle{plain}
 \begin{center}
-  {\color{accent}\sffamily\small EffectSTM \quad 評価論文草稿 \quad 2026年12月31日\par}
+  {\color{accent}\sffamily\small EffectSTM \quad 論文草稿 \quad 2026年12月31日\par}
   \vspace{5pt}
-  {\color{ink}\sffamily\bfseries\LARGE 取引時間と並列タスクの完了時間\par}
+  {\color{ink}\sffamily\bfseries\LARGE Rust 向け STM ライブラリ EffectSTM の設計と評価\par}
   \vspace{4pt}
-  {\sffamily\large STAMP の8アプリケーションによる SS-STM の評価\par}
+  {\sffamily\large 効果を制限する取引 DSL，静的解析を活用する SS-STM と自動版共有\par}
 \end{center}
 
 \begin{abstract}
-Rust の処理系 EffectSTM で，ソフトウェア・トランザクショナル・メモリ（STM）の
-1要求の速さが，アプリケーション全体の速さにどう関係するかを調べた．
-STAMP の8アプリを移植し，固定した最大規模の入力で336条件を各36回測定した．
-7ワーカーで SS-STM の取引時間の中央値が単一の Mutex を下回ったのは Yada のみだった．
-一方，99.9パーセンタイルは全8本で短く，タスク完了時間の中央値は6本で短かった．
-例えば Genome の取引時間の中央値は SS-STM が130\,ns，Mutex が90\,nsで，
-完了時間の中央値はそれぞれ31.82\,ms，118.67\,msだった．
-K-means では一緒に更新するセルの版をまとめると，SS-STM の取引時間の中央値は
-1,393.5\,nsから740.5\,nsに縮んだ．同じアプリで複数キーの要求委譲は競合率を下げたが，
-完了時間を約11\%延ばした．本測定12,096周のうち31周は再投入上限で未完了となった．
-これらはすべて Vacation の2方式で生じ，時間の比較は双方が完了した反復に限定した．
+本稿では，Rust 向けのソフトウェア・トランザクショナル・メモリ（STM）ライブラリ EffectSTM を提案する．
+取引に許す効果をドメイン固有言語（DSL）で制限し，再実行する取引本体から外部入出力を排除する．
+同じ記述から共有データの読書きを解析し，事前コンパイル（AOT）時に実行コードを最適化する．
+この解析結果を活用する STM アルゴリズムとして，共有時計を使わない SS-STM を提案する．
+取引冒頭で静的に特定できる読取り先の版を先読みし，その版を照合することで，既読集合の再検証を省く．
+さらに，全取引の書込みを解析し，常に一緒に更新するセルに版を共有させる最適化アルゴリズムを提案する．
+STAMP の8アプリを移植し，7ワーカーで評価した．単一の Mutex と比べ，SS-STM で取引時間の中央値が短かったのは1本だが，タスク完了時間の中央値は6本で短かった．
+Bayes では版の先読みだけを有効にすると，1試行あたりの既読版の再検証数が52.4\%減ったが，取引時間の中央値は変わらなかった．
+K-means では版共有により，取引時間の中央値が SS-STM で46.9\%，TL2 で13.0\%短縮した．
 \end{abstract}
 
 \input{introduction}

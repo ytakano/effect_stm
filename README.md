@@ -141,8 +141,10 @@ Linux の短縮試験では、[既存3方式の120行](bench/smoke.toml)、[全7
 終了理由、最終状態を確認できます。[共有状態 DSL の検証記録](docs/shared_validation.md)には、新旧 API の
 資源差と短縮試験の結果を掲載しています。固定9負荷は回帰検査に使います。
 
-**[STAMP 全8アプリの評価論文草稿（日本語 PDF）](paper/ja/main.pdf)** では、HX90 で最大規模の入力を
-最後まで処理し、取引ごとの時間とタスク完了時間を別々に測定しました。7ワーカーでは SS-STM の
+**[Rust 向け STM ライブラリ EffectSTM の設計と評価（日本語 PDF）](paper/ja/main.pdf)** では、
+取引の効果を制限する DSL、静的解析を活用する SS-STM、自動版共有などのコンパイル時最適化を説明します。
+HX90 で STAMP 全8アプリの最大規模の入力を最後まで処理し、取引ごとの時間とタスク完了時間を
+別々に測定しました。7ワーカーでは SS-STM の
 完了時間の中央値が8本中6本で単一の Mutex を下回りました。
 [集計データと図表の再生成](paper/ja/README.md)、[未完了と時計検査の内訳](paper/ja/data/study/README.md)、
 [移植内容と測定手順](bench/paper/README.md)を参照してください。
