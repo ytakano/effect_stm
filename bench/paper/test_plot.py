@@ -1,12 +1,72 @@
+import io
 import math
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from .plot import LABELS, boxes, panel_labels, panels, scale
+from . import plot
+from .plot import (LABELS, boxes, draw, focus_axes, focus_boxes, focus_footer, panel_labels, panels,
+                   scale, table)
 from .schedule import APPS, FIGURES, NAMES, mode
 
 
 class Axes(unittest.TestCase):
+    def test_focus_axes_use_twice_the_pilot_median_in_layout_order(self):
+        apps = ["bayes", "labyrinth", "yada", "genome", "ssca2", "vacation", "kmeans", "intruder"]
+        rows = [apps[:3], apps[3:5], apps[5:7], apps[7:]]
+        medians = dict(zip(apps, [70, 90, 100, 120, 190, 351, 1433.5, 281], strict=True))
+        decision = {"panels": {"tx": {"medians": medians, "rows": [APPS[:4], APPS[4:]]}}}
+        layout = {"tx": rows, "figures": {"1": {"focus": True}}}
+        with patch.object(plot, "draw_focus") as render:
+            draw(1, {}, decision, layout, "output")
+            render.assert_called_once_with({}, rows, decision, "output")
+        axes = focus_axes(rows, decision)
+        self.assertEqual([a["apps"] for a in axes], [[app] for app in apps])
+        self.assertTrue(all(a["unit"] == "ns" for a in axes))
+        self.assertEqual([a["ticks"][-1] for a in axes], [150, 200, 200, 250, 400, 750, 3000, 600])
+        self.assertEqual(axes[2]["ticks"], [0, 50, 100, 150, 200])
+        medians["bayes"] = 50
+        self.assertEqual(focus_axes(rows, decision)[0]["ticks"], [0, 25, 50, 75, 100])
+        medians["bayes"] = math.nextafter(50, math.inf)
+        self.assertEqual(focus_axes(rows, decision)[0]["ticks"][-1], 125)
+        for invalid in (0, -1, math.inf, math.nan):
+            medians["bayes"] = invalid
+            with self.assertRaisesRegex(ValueError, "axis target"):
+                focus_axes(rows, decision)
+
+    def test_focus_preserves_quartiles_and_marks_only_strict_overflow(self):
+        entries = [[0, 20, 123456.75, 130000, 150000], [0, 30, 100, 100, 100],
+                   [0, 30, 100, 100, 101], [0, 30, 50, 101, 100], None,
+                   [0, 30, 50, 100, 100], [0, 30, 101.0, 150, 200]]
+        ax = Mock()
+        focus_boxes(ax, entries, 100)
+        self.assertEqual([(c.args[0], c.args[2]) for c in ax.text.call_args_list],
+                         [(0, "123456.75"), (4, "NA"), (6, "101")])
+        self.assertEqual([(c.args[0], c.kwargs["marker"], c.kwargs.get("mfc"))
+                          for c in ax.plot.call_args_list],
+                         [(0, "^", None), (2, "^", "white"), (3, "^", "white"), (6, "^", None)])
+        self.assertEqual([c.kwargs["positions"] for c in ax.bxp.call_args_list], [[1], [2], [3], [5]])
+        self.assertEqual(ax.bxp.call_args_list[1].args[0][0]["whishi"], 101)
+        self.assertEqual(ax.bxp.call_args_list[2].args[0][0]["q3"], 101)
+
+    def test_focus_footer_uses_published_counts_including_zero_completions(self):
+        csv = io.StringIO()
+        csv.write("figure,app,engine,workers,mode,complete,planned,lower,q1,median,q3,upper\n")
+        for f, cases in FIGURES.items():
+            for app in APPS:
+                for e, p in cases:
+                    done = {("bayes", "gl"): 0, ("bayes", "ss"): 9}.get((app, e), 12)
+                    csv.write(f"{f},{app},{e},{p},{mode(f)},{done},12,1,2,3,4,5\n")
+        csv.seek(0)
+        path = Mock()
+        path.open.return_value = csv
+        data = table(path)
+        self.assertIsNone(data[1, "bayes", "gl", 7])
+        self.assertEqual(focus_footer(data.runs),
+                         "7 workers     ·     Bayes completed 0/12 runs for GL and 9/12 for SS. "
+                         "All other cases completed 12/12.")
+        data.runs["yada", "tl2"] = (10, 12)
+        self.assertIn("847/864 planned runs completed", focus_footer(data.runs))
+
     def test_single_panel_medians_stay_in_ns_on_a_microsecond_axis(self):
         raw = [[0, 10, 100.26+i, 200, 500] for i in range(len(LABELS[1]))]
         raw[5] = [10, 500, 1200, 3000, 5000]

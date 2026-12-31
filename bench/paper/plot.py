@@ -12,6 +12,9 @@ from .stats import require
 WIDTH_MM = 170
 UNITS = {"ns": 1, "µs": 1000, "ms": 10**6, "s": 10**9}
 BLUE, ORANGE, GRAY, GREEN = "#89bce9", "#f9bb79", "#d1d7dc", "#abcfa5"
+INK, OUTLINE = "#364850", "#1a2228"
+PAPER_STYLE = {"font.family": "DejaVu Sans", "font.size": 8, "axes.linewidth": .65,
+               "pdf.fonttype": 42, "hatch.linewidth": .45, "figure.dpi": 100}
 LABELS = {
     1: "GL TL2 NOrec DCTL DCOTL 2PLSF MV SS Mutex".split(),
     3: ["SS-STM", "SS-STM w/o VG", "TL2", "TL2 w/o VG"],
@@ -22,15 +25,27 @@ LABELS = {
 }
 
 
+class Summary(dict):
+    """Keep the box lookup unchanged and retain run counts even for missing boxes."""
+
+    def __init__(self):
+        super().__init__()
+        self.runs = {}
+
+
 def table(path):
     with path.open(newline="") as src:
         rows = list(csv.DictReader(src))
-    data = {}
+    data = Summary()
     for r in rows:
         f, p = int(r["figure"]), int(r["workers"])
         k = f, r["app"], r["engine"], p
         require(k not in data and r["mode"] == mode(f), "duplicate or wrong timing mode")
         complete = int(r["complete"])
+        if f == 1 and "planned" in r:
+            planned = int(r["planned"])
+            require(0 <= complete <= planned and planned > 0, "invalid completion counts")
+            data.runs[r["app"], r["engine"]] = complete, planned
         data[k] = None
         if complete:
             values = [float(r[name]) for name in ("lower", "q1", "median", "q3", "upper")]
@@ -49,6 +64,21 @@ def panels(decision, layout, f):
     return rows
 
 
+def intervals(target, *, tolerance=0):
+    """Minimize the covering limit, breaking ties in favor of four intervals."""
+    require(math.isfinite(target) and target > 0, "invalid axis target")
+    exponent = math.floor(math.log10(target))
+    options = []
+    for power in range(exponent-2, exponent+1):
+        for step in (1, 2, 2.5, 5, 10):
+            delta = step * 10**power
+            for n in (3, 4, 5):
+                if delta*n >= target - tolerance:
+                    options.append((delta*n, abs(n-4), n, delta))
+    _, _, n, delta = min(options)
+    return n, delta
+
+
 def scale(peak, settings=None):
     """Choose 4..6 labeled ticks and an upper limit near 110% of the peak."""
     require(peak > 0, "no visible values in this row")
@@ -56,16 +86,7 @@ def scale(peak, settings=None):
     unit = settings.get("unit", next((unit for unit, value in reversed(UNITS.items())
                                       if peak >= value), "ns"))
     factor = UNITS[unit]
-    target = 1.1*peak/factor
-    exponent = math.floor(math.log10(target))
-    options = []
-    for power in range(exponent-2, exponent+1):
-        for step in (1, 2, 2.5, 5, 10):
-            delta = step * 10**power
-            for n in (3, 4, 5):
-                if delta*n >= target - 1e-12:
-                    options.append((delta*n, abs(n-4), n, delta))
-    _, _, n, delta = min(options)
+    n, delta = intervals(1.1*peak/factor, tolerance=1e-12)
     if "step" in settings or "intervals" in settings:
         delta, n = settings["step"], settings["intervals"]
         nice = delta/10**math.floor(math.log10(delta))
@@ -147,12 +168,122 @@ def lines(ax, entries):
     ax.set_xlabel("Workers", labelpad=1)
 
 
+def focus_axes(rows, decision):
+    """Figure 1 alone uses a separate ns axis for each app in reading order."""
+    medians = decision["panels"]["tx"]["medians"]
+    axes = []
+    for row in rows:
+        for app in row:
+            n, step = intervals(2*medians[app])
+            axes.append(dict(apps=[app], unit="ns", ticks=[i*step for i in range(n+1)]))
+    return axes
+
+
+def focus_boxes(ax, entries, top):
+    for i, values in enumerate(entries):
+        if values is None:
+            ax.text(i, .04*top, "NA", ha="center", va="bottom", rotation=90, color=INK)
+            continue
+        median = values[2]
+        if median > top:
+            ax.plot(i, .92*top, marker="^", ms=4.35, mew=.65, color=INK, clip_on=False)
+            ax.text(i, .85*top, str(median).removesuffix(".0"), va="top", ha="center",
+                    rotation=90, fontsize=8, color=INK)
+            continue
+        # Keep the original quartiles and whiskers. The axes clip the artists.
+        color, hatch = style(1, i)
+        stat = dict(zip(("whislo", "q1", "med", "q3", "whishi"), values, strict=True))
+        ax.bxp([stat], positions=[i], widths=.63, showfliers=False, manage_ticks=False,
+               patch_artist=True, boxprops=dict(facecolor=color, edgecolor=OUTLINE,
+                                               linewidth=.65, hatch=hatch),
+               capprops=dict(color=OUTLINE, linewidth=.65),
+               whiskerprops=dict(color=OUTLINE, linewidth=.65),
+               medianprops=dict(color="black", linewidth=1.12))
+        if max(stat["q3"], stat["whishi"]) > top:
+            ax.plot(i, top, marker="^", ms=4.55, mfc="white", mec=OUTLINE, mew=.8,
+                    clip_on=False, zorder=5)
+
+
+def focus_footer(runs):
+    prefix = f"{FIGURES[1][0][1]} workers     ·     "
+    missing = []
+    for app in APPS:
+        for (engine, _), label in zip(FIGURES[1], LABELS[1], strict=True):
+            done, planned = runs[app, engine]
+            if done < planned:
+                missing.append((app, label, done))
+    plans = {planned for _, planned in runs.values()}
+    # Keep the footer to one line even when many cases fail to finish.
+    if len(plans) == 1 and len(missing) in (1, 2) and len({a for a, _, _ in missing}) == 1:
+        planned, = plans
+        app, label, done = missing[0]
+        text = f"{NAMES[app]} completed {done}/{planned} runs for {label}"
+        if len(missing) == 2:
+            _, label, done = missing[1]
+            text += f" and {done}/{planned} for {label}"
+        return prefix + text + f". All other cases completed {planned}/{planned}."
+    total = sum(planned for _, planned in runs.values())
+    return prefix + f"{sum(done for done, _ in runs.values())}/{total} planned runs completed."
+
+
+def draw_focus(data, rows, decision, output):
+    import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
+
+    axes = focus_axes(rows, decision)
+    width, height = WIDTH_MM*72/25.4, 531
+    left, right, gap, h = 30, 5, 32, 77
+    w = (width-left-right-gap)/2
+    with plt.rc_context(PAPER_STYLE | {"figure.dpi": 160, "xtick.color": "#252d35",
+                                       "ytick.color": "#252d35"}):
+        fig = plt.figure(figsize=(width/72, height/72), facecolor="white")
+        for k, axis in enumerate(axes):
+            app, = axis["apps"]
+            ticks = axis["ticks"]
+            row, col = divmod(k, 2)
+            bottom = (height-35-row*124-h)/height
+            ax = fig.add_axes([(left+col*(w+gap))/width, bottom, w/width, h/height])
+            ax.set_title(NAMES[app], fontsize=9.2, pad=5, fontweight="medium")
+            ax.set_axisbelow(True)
+            ax.grid(axis="y", color="#dce3e7", lw=.52)
+            focus_boxes(ax, [data[1, app, e, p] for e, p in FIGURES[1]], ticks[-1])
+            ax.set_xlim(-.58, len(FIGURES[1])-.42)
+            ax.set_yticks(ticks)
+            ax.set_ylim(0, ticks[-1])
+            ax.set_xticks(range(len(FIGURES[1])), LABELS[1], rotation=55, ha="right",
+                          rotation_mode="anchor")
+            ax.tick_params(axis="both", length=2.2, pad=2, width=.6)
+        handles = [
+            Line2D([], [], linestyle="None", marker="^", ms=4.7, color=INK,
+                   label="Median above axis (value in ns)"),
+            Line2D([], [], linestyle="None", marker="^", ms=4.6, mew=.8, mec=OUTLINE,
+                   mfc="white", label="Box or whisker continues above axis"),
+        ]
+        fig.text(left/width, 1-7.4/height, "Latency (ns)", fontweight="bold", ha="left",
+                 va="center", fontsize=9, color=OUTLINE)
+        fig.legend(handles=handles, loc="center right", bbox_to_anchor=(1-right/width, 1-7.4/height),
+                   frameon=False, fontsize=8, handletextpad=.3, handlelength=.8, ncol=2,
+                   borderaxespad=0, borderpad=0, columnspacing=1.55)
+        fig.add_artist(Line2D([left/width, 1-right/width], [1-15/height]*2, transform=fig.transFigure,
+                              lw=.6, color="#bccbd2"))
+        if runs := getattr(data, "runs", None):
+            fig.text(left/width, 6.5/height, focus_footer(runs), fontsize=8, color=INK,
+                     ha="left", va="center")
+        fig.savefig(output, format="pdf", metadata={"CreationDate": None, "ModDate": None,
+                    "Title": f"STAMP / Figure 1 / Fast group / {FIGURES[1][0][1]} workers"})
+        plt.close(fig)
+    return axes
+
+
 def draw(f, data, decision, layout, output):
+    rows = panels(decision, layout, f)
+    opts = layout.get("figures", {}).get(str(f), {})
+    if f == 1 and opts.get("focus") is True:
+        return draw_focus(data, rows, decision, output)
+
     import matplotlib.pyplot as plt
     from matplotlib.ticker import FuncFormatter
 
-    rows = panels(decision, layout, f)
-    opts = layout.get("figures", {}).get(str(f), {})
     rotation = opts.get("rotation", 0 if f in (2, 4, 5) else 90)
     labels_pt = {1: 34, 2: 24, 3: 66, 4: 16, 5: 16, 6: 51, 7: 51}[f]
     box_height = opts.get("height_pt", 81 if f != 2 else 85)
@@ -205,9 +336,7 @@ def draw(f, data, decision, layout, output):
 def main():
     import matplotlib
     matplotlib.use("Agg")
-    matplotlib.rcParams.update({"font.family": "DejaVu Sans", "font.size": 8,
-                                "axes.linewidth": .65, "pdf.fonttype": 42,
-                                "hatch.linewidth": .45, "figure.dpi": 100})
+    matplotlib.rcParams.update(PAPER_STYLE)
     cli = argparse.ArgumentParser()
     cli.add_argument("data", type=Path)
     cli.add_argument("output", type=Path)
