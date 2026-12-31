@@ -31,6 +31,12 @@ Multiverse が29周、NOrec が2周だった。[判定と時計検査](data/stud
 △を付けた30条件のうち、10条件では第3四分位数が、20条件では上ひげだけが上限を超えた。
 各条件の四分位数とひげの値は [本測定の集計表](data/study/summary.csv) に収録している。
 
+図3では、版共有による使用版語数の削減率を左に、取引時間の統合中央値の短縮率を右に示す。
+どちらも同じ方式で版共有を無効にした構成を基準とする。版語の予約領域は変わらない。
+右の棒は正なら短縮、負なら延長、丸と四角は変化なしを表す。SSCA2 では使用する版語が約半分に
+減っても SS-STM の中央値は同じだった。K-means では版語数の削減率が0.55%で、
+SS-STM の中央値は46.9%短縮した。共有対象のない3アプリを含む全8アプリの値は表11に示す。
+
 ## 原稿のビルド
 
 リポジトリのルートで実行する。TeX Live の日本語環境、upLaTeX、jsarticle、原ノ味フォント、
@@ -64,7 +70,7 @@ make -C paper/ja regenerate PYTHON=python3
 
 [layout.json](layout.json) は表示だけを変更する。省略した配置は予備測定の
 [decision.json](data/pilot/decision.json) に従う。
-`tx` は図1・3・4・6・7、`task` は図2・5のアプリIDを行ごとの配列で指定し、
+`tx`（取引時間）と `task`（完了時間）でアプリIDを行ごとの配列として指定し、
 各アプリを1回ずつ含める。`figures` の下では図番号をキーにする。
 [axes.json](figures/axes.json) に各軸を使うアプリ、単位、目盛を記録する。
 
@@ -73,6 +79,15 @@ make -C paper/ja regenerate PYTHON=python3
 （`panels.tx.medians`、Vacation は8方式、ほかは9方式）。
 基準値の2倍以上で、[評価計画の目盛の条件](../../plan/paper_eval.md#図表の作成)を満たす最小の上限を選ぶ。
 例えば Intruder は基準値281 nsの2倍が562 nsとなり、上限は600 nsとなる。
+
+図3で `"version_grouping": true` を指定すると、版共有の対象があるアプリを版語数の削減率が高い順に並べる。
+本測定後にこの表示に変更し、全32条件の測定値と比較対象は維持した。
+左の削減率は `100 × (reserved_bytes − active_bytes) / reserved_bytes` で求める。
+右の短縮率は全36周の要求を統合した取引時間の中央値を使い、`100 × (共有なし − 共有あり) / 共有なし` で求める。
+表11の丸め前の比を `r`（共有なし／あり）とすると `100 × (1 − 1/r)` に等しい。
+この図の注記は全32条件で36周が完了し、共有対象のないアプリで統合中央値が変わらなかったことに基づく。
+別のデータがこの前提を満たさない場合や、表示精度や紙幅の制約で差を示せない場合は生成を停止する。
+この設定を外すと `tx` の配置に従った4構成の箱ひげ図になる。
 
 通常の描画では行ごとに縦軸を共有し、`height_pt`（パネル高）、`rotation`（目盛ラベルの角度）、
 `legend`（図2の凡例の位置）、`axes`（各行の単位、間隔、区間数）を指定できる。
@@ -99,5 +114,8 @@ make -C paper/ja regenerate PYTHON=python3
 仕事量の表は [quality.csv.gz](data/study/quality.csv.gz) と
 [観測記録](data/study/observations.csv.gz) の完了 ID を照合し、実験2で同じ並列度の両方式が
 完了した同一反復だけを使う。格子複製率は各周で複製要求数を総要求数で割ってから中央値を取る。
+図3の取引内訳では実験3の本測定に絞り、同じ2ファイルを反復IDで照合した。
+K-means で1点の寄与を加える取引の割合は各周の `units / requests`、
+Labyrinth の格子複製の割合は4構成・全周の `request_counts.copy_grid` の合計を総要求数で割った値である。
 診断表の出所は [diagnostics.csv](data/diagnostic/diagnostics.csv)。
 圧縮CSVは gzip で展開できる。要求ごとの生の時刻列は収録していない。
