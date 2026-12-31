@@ -49,6 +49,25 @@ def identity(diagnostic, binary=None):
                 build=digest(Path("bench/paper/build.sh")), cargo_toml=digest(Path("Cargo.toml")))
 
 
+def check_kmeans_maps(entries):
+    """Grouped engines have distinct module paths from the cell-wise engines."""
+    maps = Counter()
+    for name in entries:
+        if b"::kmeans::run_with::<" not in name:
+            continue
+        engine = re.search(rb"::wide::(ss|tl2)_grouped::Engine<", name)
+        if engine:
+            marker = re.search(rb"::kmeans::tx::(__\w*VersionGroups),", name)
+            flags = re.search(rb"((?:true|false), (?:true|false), (?:true|false))>>$", name)
+            require(marker and flags, f"unexpected grouped engine {name}")
+            maps[engine[1], marker[1], flags[1]] += 1
+    require(maps == Counter(
+        (family, marker, opts)
+        for family, opts in ((b"ss", b"true, true, true"), (b"tl2", b"false, true, true"))
+        for marker in (b"__VersionGroups", b"__LegacyVersionGroups", b"__RlarVersionGroups")
+    ), "missing K-means grouping or mismatched specialization flags")
+
+
 def inspect_symbols(binary, *, vg_comparison=False):
     link = binary.with_suffix(".map").read_bytes()
     tree = (binary.parent / "runtime.txt").read_bytes()
@@ -59,7 +78,6 @@ def inspect_symbols(binary, *, vg_comparison=False):
     require({b"stm-bench", b"stm", b"stm-spi", b"stm-backends", b"stm-delegation",
              b"stm-bench-clock"} <= set(re.findall(rb"^(\S+) v[0-9]", tree, re.M)), "runtime")
     entries, runs, dispatch = {}, Counter(), Counter()
-    comparison_maps = set()
     flags = {a: set() for a in APPS}
     for entry in NM.finditer(nm):
         name = entry[3]
@@ -74,10 +92,6 @@ def inspect_symbols(binary, *, vg_comparison=False):
             family = next((k for k in ("tl2", "ss_stm") if f"::{k}::".encode() in name), None)
             if family:
                 flags[app].add((family, opts[1]))
-                if vg_comparison and app == "kmeans":
-                    for marker in (b"__VersionGroups", b"__LegacyVersionGroups", b"__RlarVersionGroups"):
-                        if b"::"+marker in name:
-                            comparison_maps.add((family, marker, opts[1]))
         elif name.endswith(b" as stm::dispatch::Store>::run"):
             dispatch[app] += 1
         else:
@@ -97,11 +111,7 @@ def inspect_symbols(binary, *, vg_comparison=False):
         require(runs[a] in counts and flags[a] == expected and dispatch[a] >= 8,
                 f"missing engine for {a}: {runs[a]}, {len(flags[a])}, {dispatch[a]}")
     if vg_comparison:
-        require(comparison_maps == {
-            (family, marker, opts)
-            for family, opts in (("ss_stm", b"true, true, true"), ("tl2", b"false, true, true"))
-            for marker in (b"__VersionGroups", b"__LegacyVersionGroups", b"__RlarVersionGroups")
-        }, "missing K-means grouping or mismatched specialization flags")
+        check_kmeans_maps(entries)
     mapped = {}
     for entry in LLD.finditer(link):
         name = re.sub(rb" \(\.llvm\.[0-9]+\)$", b"", entry[3])

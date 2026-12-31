@@ -9,6 +9,7 @@ import math
 from pathlib import Path
 import platform
 from random import Random
+import re
 
 from . import archive, audit, inputs, report, runner, stats, verify
 from .archive import packed, publish, read, save, sha
@@ -84,6 +85,7 @@ def validate(item, row):
 def diagnostic(item, row, counts):
     data = stats.diagnostics(row)
     ss = item["backend"] == "ss"
+    p = item["workers"]
     for w in row["diagnostics"]:
         require("rechecked_versions" in w and "validations" in w and "cas_attempts" in w
                 and "clock_cas_attempts" in w, "missing VG diagnostic")
@@ -95,12 +97,22 @@ def diagnostic(item, row, counts):
     # A contribution changes membership plus all the heads cleared for one
     # cluster. Each claim/publish takes one lock, and advance takes two.
     heads = {"off": 33, "legacy": 9, "rlar": 5, "new": 1}[item["variant"]]
-    required = (512*(1+heads) + 170 + item["workers"])*len(CHANGES)
+    required = (512*(1+heads) + 170 + p)*len(CHANGES)
     required += (15*heads + 2)*(len(CHANGES)-1)
-    updates = counts["completed"] - 61*item["workers"]*len(CHANGES)
-    require(required <= locks <= required + 34*counts["conflicts"], "lock CAS accounting")
+    updates = counts["completed"] - 61*p*len(CHANGES)
+    extra = 34*counts["conflicts"]
+    require(required <= locks <= required + extra, "lock CAS accounting")
     require(data["validations"] >= updates and (ss or data["clock_cas_attempts"]
             <= updates + counts["conflicts"]), "update validations or TL2 reservations")
+    # Contributions, claims and publishes always register their distinct
+    # reads. Each worker also reads delta and 60 nine-word aggregates.
+    logged = (512*34 + 170 + p)*len(CHANGES)
+    expected = logged + 541*p*len(CHANGES)
+    observed = data["read_registrations"] + data["unlogged_reads"]
+    require(logged <= data["read_registrations"] and expected <= observed <= expected + extra
+            and (not ss or not data["unlogged_reads"]), "logical read accounting")
+    require(data["scans"] > 0 and (ss or logged <= data["rechecked_versions"] <= logged + extra),
+            "revalidation accounting")
     data.update(requests=counts["requests"], conflicts=counts["conflicts"], lock_cas_attempts=locks)
     for key in ("cas_attempts", "clock_cas_attempts", "lock_cas_attempts", "validations"):
         data[key+"_per_attempt"] = data[key]/data["attempts"]
@@ -111,7 +123,7 @@ def summarize(records, sessions=None):
     plan = schedule()
     observations, diagnostics, summaries, comparisons = [], [], [], []
     layouts, measured, medians = {}, defaultdict(dict), defaultdict(dict)
-    rejected = set()
+    rejected, used = set(), set()
     index = retries = 0
     for ordinal, rec in enumerate(records):
         item, row = rec["item"], rec["row"]
@@ -120,7 +132,9 @@ def summarize(records, sessions=None):
         require(rec["attempt"] == retries+1 <= 4, "unexpected retake")
         require(rec["session"] not in rejected, "missing recalibration")
         if sessions is not None:
-            require(sessions[rec["session"]]["build"] == kind(item), "wrong clock session")
+            sid = rec["session"]
+            require(sid in sessions and sessions[sid]["build"] == kind(item), "wrong clock session")
+            used.add(sid)
         detail = validate(item, row)
         engine, mode = item["engine"], item["mode"]
         layout = row["layout"] | row["versions"]
@@ -152,6 +166,7 @@ def summarize(records, sessions=None):
                                  resident_vm_bytes=row["resident_vm_bytes"], **rec["clock"],
                                  **times, **stats.counters([row], engine, mode)))
     require(index == len(plan) and not retries, "incomplete schedule")
+    require(sessions is None or used == sessions.keys(), "unreferenced calibration")
     for block in BLOCKS:
         for variant in GROUPS:
             meta = condition(block, variant)
@@ -200,10 +215,14 @@ def kind(item):
     return "diagnostic" if item["phase"] == "diagnostic" else "normal"
 
 
+def audit_items(build):
+    return {packed(spec(item)): item for item in schedule() if kind(item) == build}
+
+
 def preflight(build, binary):
     # One independent trace per distinct timed window. Exclude these runs
     # from the measurements and calibrate again before the warm-up.
-    items = {packed(spec(item)): item for item in schedule() if kind(item) == build}
+    items = audit_items(build)
     cases = {key: spec(item) for key, item in items.items()}
     require(len(cases) == (32 if build == "normal" else 16), "missing audit case")
     symbols = audit.inspect_symbols(binary, vg_comparison=True)
@@ -276,7 +295,13 @@ def reconstruct(raw, binaries):
                     and session["watchdog"] == end["watchdog"], "session mismatch")
             cal = session["calibration"]
             before = session["before"]
+            require([c["cpu"] for c in cal] == [c["cpu"] for c in session["pair_ns"]],
+                    "clock cost CPU")
             sessions[sid] = dict(build=kind(item), kernel=before["kernel"], os=before["os"],
+                                 microcode=before["microcode"], bios=before["bios"],
+                                 mem_total=before["mem_total"],
+                                 start_temp_mc=before["tctl_millidegrees_c"],
+                                 end_temp_mc=end["after"]["tctl_millidegrees_c"],
                                  start=before["utc"], end=end["after"]["utc"],
                                  clocks=[dict(pair, hz=c["hz"]) for c, pair in
                                          zip(cal, session["pair_ns"], strict=True)])
@@ -298,16 +323,45 @@ def reconstruct(raw, binaries):
     return info | dict(audit=read(raw/"audit.gz"), sessions=sessions, rounds_sha256=sha(data)), data
 
 
+def check_environment(info):
+    require(info["input_sha256"] == INPUT and info["stage"] == "vg-rlar"
+            and info["source"] == inputs.REVISION and info["file"] == SOURCE
+            and info["file_sha256"] == inputs.FILES[SOURCE] and info["seed"] == SEED
+            and info["schedule_sha256"] == sha(packed(schedule())), "wrong series")
+    cpu = info["cpu"]
+    require(cpu["ok"] and cpu["affinity"] == [0] and cpu["clocksource"] == "hpet"
+            and cpu["online"] == "0,2,4,6,8,10,12,14" and cpu["smt_active"] == "0",
+            "unexpected processor settings")
+    normal, diagnostic = (info["builds"][k] for k in ("normal", "diagnostic"))
+    require(re.fullmatch("[a-f0-9]{40}", normal["revision"])
+            and all(normal[k] == diagnostic[k] for k in ("revision", "cargo", "rustc", "lock",
+                    "target", "cpu", "profile", "build", "cargo_toml"))
+            and normal["binary"] != diagnostic["binary"], "different build settings")
+    for build, windows in (("normal", 32), ("diagnostic", 16)):
+        bundle = info["builds"][build]
+        features = bundle["features_tree"][0].split()[-1].split(",")
+        checks = info["audit"][build]
+        require("vg-comparison" in features and ("diagnostic" in features) == (build == "diagnostic")
+                and checks["recording"]["windows"] == windows and checks["recording"]["lock_rejection"]
+                and checks["recording"]["cases"] == sha(b"\n".join(audit_items(build)))
+                and checks["symbols"]["entries"]["kmeans"] == 22
+                and checks["symbols"]["runtime"] == bundle["runtime_sha256"]
+                and checks["symbols"]["map"] == bundle["map"], "wrong binary audit")
+    require({s["build"] for s in info["sessions"].values()} == {"normal", "diagnostic"},
+            "missing clock sessions")
+    for sid, session in info["sessions"].items():
+        clocks = session["clocks"]
+        require(re.fullmatch("[a-f0-9]{64}", sid)
+                and [c["cpu"] for c in clocks] == list(range(0, 16, 2))
+                and all(c["hz"] > 0 and c["n"] == 4096 and 0 <= c["min"] <= c["median"] <= c["max"]
+                        and c["instant_median"] > 0 for c in clocks), "bad calibration")
+
+
 def check(out, binaries=None):
     info = json.loads((out/"environment.json").read_bytes())
     data = gzip.decompress((out/"rounds.jsonl.gz").read_bytes())
-    require(info["rounds_sha256"] == sha(data) and info["schedule_sha256"] == sha(packed(schedule()))
-            and info["input_sha256"] == INPUT and info["stage"] == "vg-rlar", "wrong series")
-    for build, windows in (("normal", 32), ("diagnostic", 16)):
-        checks = info["audit"][build]
-        require(checks["recording"]["windows"] == windows and checks["recording"]["lock_rejection"]
-                and checks["symbols"]["entries"]["kmeans"] == 22
-                and checks["symbols"]["map"] == info["builds"][build]["map"], "wrong binary audit")
+    require(info["rounds_sha256"] == sha(data), "wrong series")
+    check_environment(info)
     if binaries:
         require(all(inputs.digest(path) == info["builds"][key]["binary"]
                     for key, path in binaries.items()), "wrong replay binary")

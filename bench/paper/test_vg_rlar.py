@@ -25,16 +25,20 @@ def record(item):
     if diag:
         heads = dict(off=34, legacy=10, rlar=6, new=2)[variant]
         locks = 2560*heads + 60*(heads-1) + 858 + 5*p
+        reads = 2560*34 + 850 + 5*p
         for i, w in enumerate(workers):
             writes = w["completed"] - 305
+            registered = reads//p + int(i < reads % p)
             clock = 0 if ss else writes
             diagnostics.append(dict(attempts=w["attempts"], clock_cas_attempts=clock,
                                     prefetches=0, prefetched_words=0, read_only=305,
                                     single_read_hints=0, single_write_hints=0,
-                                    single_reads=0, single_writes=0, read_registrations=0,
-                                    unlogged_reads=0, self_validations=0,
+                                    single_reads=0, single_writes=0,
+                                    read_registrations=registered + (2705 if ss else 0),
+                                    unlogged_reads=0 if ss else 2705, self_validations=0,
                                     cas_attempts=clock + locks//p + int(i < locks % p),
-                                    validations=writes, rechecked_versions=2, scans=8))
+                                    validations=writes, rechecked_versions=registered,
+                                    scans=registered*2))
     t = dict(off=100, legacy=120, rlar=80, new=40)[variant]
     if item["phase"] != "measure":
         t = 300
@@ -60,6 +64,56 @@ def record(item):
 
 
 class Comparison(unittest.TestCase):
+    def test_compact_environment_checks_builds_calibration_and_audit_coverage(self):
+        info = dict(input_sha256=vg.INPUT, stage="vg-rlar", source=vg.inputs.REVISION, file=vg.SOURCE,
+                    file_sha256=vg.inputs.FILES[vg.SOURCE], seed=vg.SEED,
+                    schedule_sha256=vg.sha(vg.packed(vg.schedule())),
+                    cpu=dict(ok=True, affinity=[0], clocksource="hpet", online="0,2,4,6,8,10,12,14",
+                             smt_active="0"), sessions={}, builds={}, audit={})
+        for i, build in enumerate(("normal", "diagnostic")):
+            flags = "vg-comparison" if not i else "diagnostic,vg-comparison"
+            info["builds"][build] = dict(revision="a"*40, cargo="cargo", rustc="rustc", lock="lock",
+                                         target="target", cpu="cpu", profile="paper", build="script",
+                                         cargo_toml="profile", binary=build, features_tree=[flags],
+                                         map="map", runtime_sha256="runtime")
+            info["sessions"][str(i)*64] = dict(build=build, clocks=[
+                dict(cpu=c, hz=3_000_000_000, n=4096, min=25, median=28, max=90, instant_median=200)
+                for c in range(0, 16, 2)])
+            info["audit"][build] = dict(
+                symbols=dict(entries=dict(kmeans=22), map="map", runtime="runtime"),
+                recording=dict(windows=16 if i else 32, lock_rejection=True,
+                               cases=vg.sha(b"\n".join(vg.audit_items(build)))))
+        vg.check_environment(info)
+        for path, value in [
+                (("builds", "diagnostic", "revision"), "b"*40),
+                (("builds", "normal", "binary"), "diagnostic"),
+                (("builds", "diagnostic", "features_tree"), ["vg-comparison"]),
+                (("audit", "normal", "recording", "cases"), "x"),
+                (("cpu", "affinity"), [2]),
+                (("sessions", "0"*64, "clocks"), []),
+                (("sessions", "1"*64, "clocks", 2, "hz"), 0),
+                (("sessions", "1"*64, "clocks", 7, "cpu"), 6)]:
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                copy = cursor = deepcopy(info)
+                for key in path[:-1]:
+                    cursor = cursor[key]
+                cursor[path[-1]] = value
+                vg.check_environment(copy)
+
+    def test_grouped_symbols_and_specialization_flags(self):
+        entries = [
+            (f"paper::existing::kmeans::run_with::<stm_backends::specialized::Specialized<"
+             f"stm_backends::wide::{engine}_grouped::Engine<stm_backends::atomic::Native, "
+             f"paper::existing::kmeans::tx::__{mode}VersionGroups, ()>, {pf}, true, true>>").encode()
+            for engine, pf in (("ss", "true"), ("tl2", "false")) for mode in ("", "Legacy", "Rlar")
+        ]
+        vg.audit.check_kmeans_maps(entries)
+        for broken in (entries[1:], entries + entries[:1],
+                       [e.replace(b"false,", b"true,") for e in entries],
+                       [e.replace(b"ss_grouped::", b"ss_stm::") for e in entries]):
+            with self.assertRaisesRegex(ValueError, "missing K-means grouping"):
+                vg.audit.check_kmeans_maps(broken)
+
     def test_audit_covers_each_measured_engine_without_duplicates(self):
         for build, size in (("normal", 32), ("diagnostic", 16)):
             rows = {vg.packed(vg.spec(item)): record(item)["row"] for item in vg.schedule()
@@ -159,8 +213,14 @@ class Comparison(unittest.TestCase):
             item = next(i for i in vg.schedule() if i["engine"] == backend
                         and i["phase"] == "diagnostic" and i["workers"] == 1)
             original = record(item)["row"]
-            for field in ("clock_cas_attempts", "cas_attempts", "attempts", "scans"):
+            for field in ("clock_cas_attempts", "cas_attempts", "attempts", "scans",
+                          "read_registrations", "unlogged_reads", "rechecked_versions"):
+                if backend == "ss" and field == "rechecked_versions":
+                    continue
                 row = deepcopy(original)
                 with self.subTest(field=field), self.assertRaises(ValueError):
-                    row["diagnostics"][0][field] += 1 if field != "scans" else -9
+                    if field == "scans":
+                        row["diagnostics"][0][field] = 0
+                    else:
+                        row["diagnostics"][0][field] += 1
                     vg.validate(item, row)
