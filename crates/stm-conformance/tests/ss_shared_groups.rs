@@ -16,6 +16,9 @@ use stm_backends::{
 };
 use stm_spi::VersionGroups;
 
+#[path = "ss_shared_groups/rows.rs"]
+mod rows;
+
 fn heads<M: VersionGroups, const N: usize>() -> [usize; N] {
     let store = GroupedSsStm::<M>::init([0; N]);
     core::array::from_fn(|i| store.version_head(i).unwrap())
