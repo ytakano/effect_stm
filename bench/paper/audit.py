@@ -49,7 +49,7 @@ def identity(diagnostic, binary=None):
                 build=digest(Path("bench/paper/build.sh")), cargo_toml=digest(Path("Cargo.toml")))
 
 
-def inspect_symbols(binary):
+def inspect_symbols(binary, *, vg_comparison=False):
     link = binary.with_suffix(".map").read_bytes()
     tree = (binary.parent / "runtime.txt").read_bytes()
     nm = command("nm", "-nSC", "--defined-only", binary)
@@ -59,6 +59,7 @@ def inspect_symbols(binary):
     require({b"stm-bench", b"stm", b"stm-spi", b"stm-backends", b"stm-delegation",
              b"stm-bench-clock"} <= set(re.findall(rb"^(\S+) v[0-9]", tree, re.M)), "runtime")
     entries, runs, dispatch = {}, Counter(), Counter()
+    comparison_maps = set()
     flags = {a: set() for a in APPS}
     for entry in NM.finditer(nm):
         name = entry[3]
@@ -73,6 +74,10 @@ def inspect_symbols(binary):
             family = next((k for k in ("tl2", "ss_stm") if f"::{k}::".encode() in name), None)
             if family:
                 flags[app].add((family, opts[1]))
+                if vg_comparison and app == "kmeans":
+                    for marker in (b"__VersionGroups", b"__LegacyVersionGroups", b"__RlarVersionGroups"):
+                        if b"::"+marker in name:
+                            comparison_maps.add((family, marker, opts[1]))
         elif name.endswith(b" as stm::dispatch::Store>::run"):
             dispatch[app] += 1
         else:
@@ -88,8 +93,15 @@ def inspect_symbols(binary):
     for a in APPS:
         # ThinLTO may merge equivalent transaction dispatchers, e.g. PF
         # on an application with no statically prefetchable reads.
-        require(runs[a] in (16, 18) and flags[a] == expected and dispatch[a] >= 8,
+        counts = (22,) if vg_comparison and a == "kmeans" else (16, 18)
+        require(runs[a] in counts and flags[a] == expected and dispatch[a] >= 8,
                 f"missing engine for {a}: {runs[a]}, {len(flags[a])}, {dispatch[a]}")
+    if vg_comparison:
+        require(comparison_maps == {
+            (family, marker, opts)
+            for family, opts in (("ss_stm", b"true, true, true"), ("tl2", b"false, true, true"))
+            for marker in (b"__VersionGroups", b"__LegacyVersionGroups", b"__RlarVersionGroups")
+        }, "missing K-means grouping or mismatched specialization flags")
     mapped = {}
     for entry in LLD.finditer(link):
         name = re.sub(rb" \(\.llvm\.[0-9]+\)$", b"", entry[3])
@@ -117,12 +129,16 @@ def inspect_symbols(binary):
 
 
 def recording(binary, diagnostic):
-    calibration = json.loads(command(binary, "calibrate"))["calibration"]
     cases = {}
     for item in schedule("diagnostic" if diagnostic else "smoke"):
         spec = dict(app=item["app"], engine=item["engine"], workers=item["workers"],
                     mode="task" if diagnostic else item["mode"], smoke=True, audit=True, timeout=300)
         cases[packed(spec)] = spec
+    return recording_windows(binary, cases, lambda row, spec: validate(row, spec, diagnostic))
+
+
+def recording_windows(binary, cases, check_row):
+    calibration = json.loads(command(binary, "calibrate"))["calibration"]
     with tempfile.TemporaryDirectory() as temp:
         lib = Path(temp) / "recording.so"
         log = Path(temp) / "trace"
@@ -141,7 +157,7 @@ def recording(binary, diagnostic):
             require(p.returncode == 0 and b"comparison-audit-ok" in p.stderr,
                     f"recording audit {spec}: {p.returncode}, {p.stderr[-500:]!r}")
             row = json.loads(p.stdout)
-            validate(row, spec, diagnostic)
+            check_row(row, spec)
             require(row["status"] == "complete", f"audit {spec}: {row['clock_error']}")
             replay(binary, [packed(evidence(row, calibration))+b"\n"])
             active, windows = False, 0
