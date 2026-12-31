@@ -70,7 +70,7 @@ class VersionGrouping(unittest.TestCase):
         self.assertEqual(selected[-1].tl2, Decimal("-12.45"))
         self.assertEqual([axis["metric"] for axis in axes],
                          ["active_version_words_reduction", "median_latency_reduction"])
-        self.assertEqual([axis["ticks"] for axis in axes], [[0, 25, 50], [-20, 0, 20, 40]])
+        self.assertEqual([axis["ticks"] for axis in axes], [[0, 25, 50], [-20, 0, 20, 40, 60]])
         for axis in axes:
             self.assertEqual(axis["unit"], "%")
             self.assertEqual(axis["apps"], apps)
@@ -120,6 +120,20 @@ class VersionGrouping(unittest.TestCase):
         fig.bbox.contains.return_value = False
         with self.assertRaisesRegex(ValueError, "clipped"):
             plot_grouping.check_labels(fig, ax, 224)
+
+    @unittest.skipUnless(find_spec("matplotlib"), "requires Matplotlib text extents")
+    def test_published_latency_extremes_fit_both_sides_of_zero(self):
+        # Seven-worker pooled medians from the selected K-means and Labyrinth runs.
+        for app, medians in (("kmeans", ("650.5", "1381.5", "1293.5", "1541.5")),
+                             ("labyrinth", ("110.0", "90.0", "80.0", "70.0"))):
+            for (engine, _), value in zip(FIGURES[3], medians, strict=True):
+                self.rows[app, engine]["median"] = value
+        selected, _ = plot_grouping.grouping_data(self.rows)
+        self.assertEqual([plot_grouping.change_label(r.ss) for r in selected[:2]], ["+52.9", "−22.2"])
+        output = io.BytesIO()
+        axes = plot_grouping.draw_grouping(self.rows, output, plot.WIDTH_MM)
+        self.assertEqual(axes[1]["ticks"][-1], 60)
+        self.assertTrue(output.getvalue().startswith(b"%PDF"))
 
     @unittest.skipUnless(find_spec("matplotlib"), "requires Matplotlib text extents")
     def test_reject_overlapping_stm_and_latency_labels(self):

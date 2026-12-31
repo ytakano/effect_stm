@@ -68,7 +68,7 @@ def grouping_data(rows):
     excluded = [r.app for r in results if not r.words]
     axes = [dict(metric=metric, apps=apps, no_groups=excluded, unit="%", ticks=ticks)
             for metric, ticks in (("active_version_words_reduction", [0, 25, 50]),
-                                  ("median_latency_reduction", [-20, 0, 20, 40]))]
+                                  ("median_latency_reduction", [-20, 0, 20, 40, 60]))]
     return selected, axes
 
 
@@ -139,8 +139,8 @@ def draw_bars(ax, width, bottom, selected, axes):
 
     ink, secondary, subtle = "#182d38", "#425762", "#d4dee2"
     ss, tl2 = "#185880", "#853a17"
-    origin, center = 60, 335
-    words_scale, latency_scale = 2.10, 2.25
+    origin, center = 60, 324
+    words_scale, latency_scale = 2.10, 2.04
 
     def text(x, y, label, align="left", size=8, weight="normal", color=ink, **kw):
         ax.text(x, y, label, ha=align, va="center", fontsize=size, fontweight=weight,
