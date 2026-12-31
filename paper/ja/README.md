@@ -19,11 +19,11 @@ Multiverse が29周、NOrec が2周だった。[判定と時計検査](data/stud
 
 | 比較 | 図と表 |
 |---|---|
-| 7並列の全9方式 | [図1](figures/figure1.pdf)、表5〜7、付録の表19・20 |
+| 7並列の全9方式 | [図1](figures/figure1.pdf)、表5〜7、付録の表18・19 |
 | 1・3・5・7並列の完了時間と仕事量 | [図2](figures/figure2.pdf)、表8〜10 |
 | SS-STM と TL2 の自動版共有 | [図3](figures/figure3.pdf)、表11 |
-| 直接実行、単一キーと複数キーの要求委譲 | [図4](figures/figure4.pdf)・[図5](figures/figure5.pdf)、表12・13 |
-| 取引コードの特殊化と別実行での診断 | [図6](figures/figure6.pdf)・[図7](figures/figure7.pdf)、表14〜18 |
+| 直接実行、単一キーと複数キーの要求委譲 | [図4](figures/figure4.pdf)・[図5](figures/figure5.pdf)、表12 |
+| 取引コードの特殊化と別実行での診断 | [図6](figures/figure6.pdf)・[図7](figures/figure7.pdf)、表13〜17 |
 
 図1では取引時間の短い方式どうしを比較しやすくするため、本測定後にアプリごとに縦軸の表示範囲を調整した。
 すべて0始まりの線形目盛で、単位は ns。パネル間で時間を比べるときは各縦軸の目盛を参照する。

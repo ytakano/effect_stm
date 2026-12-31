@@ -291,8 +291,8 @@ def scaling_tables(main, pairs):
     }
 
 
-def delegation_tables(main, pairs):
-    participation, outcome = [], []
+def delegation_table(main):
+    participation = []
     for a in APPS:
         name = NAMES[a]
         cases = [(f, e, main[f, a, e, 7]) for f in (4, 5) for e in ("single", "multi")]
@@ -304,18 +304,8 @@ def delegation_tables(main, pairs):
                                       count(r.get("entered")), count(r.get("exited")),
                                       pct(r.get("alternate_rate")), fmt(r.get("group_size")),
                                       us(r.get("mean_wait_ns")) if f == 4 else NA])
-        t = [main[4, a, e, 7] for e in ("ss", "single", "multi")]
-        outcome.append([name, *(us(r.get("median")) for r in t), *(us(r.get("p99")) for r in t),
-                        *(fmt(pairs[5, a, e, 7, "direct_over_policy"]["speedup"], 3)
-                          for e in ("single", "multi")),
-                        fmt(pairs[5, a, "multi", 7, "single_over_multi"]["speedup"], 3)])
-    return {
-        "delegates": tabular(["アプリ", "計測", "構成", "参加", "可能", "担当", "加入", "開始", "退出",
-                              "追加", "組", "待ち"], participation, left=3, groups=4),
-        "handoff": tabular(["アプリ", "D", "S", "M", "D", "S", "M",
-                            "D/S", "D/M", "S/M"], outcome,
-                           bands=((3, "中央値"), (3, "p99"), (3, "完了時間比"))),
-    }
+    return tabular(["アプリ", "計測", "構成", "参加", "可能", "担当", "加入", "開始", "退出",
+                    "追加", "組", "待ち"], participation, left=3, groups=4)
 
 
 def per_attempt(r, c):
@@ -370,7 +360,7 @@ def specialization_tables(main, pairs, details):
 def render(data):
     main, pairs, details, valid, work = checked_inputs(data)
     return (application_tables(main, pairs, valid) | scaling_tables(main, pairs)
-            | delegation_tables(main, pairs) | specialization_tables(main, pairs, details)
+            | {"delegates": delegation_table(main)} | specialization_tables(main, pairs, details)
             | {"variation": variation_table(work)} | engine_tables(main))
 
 

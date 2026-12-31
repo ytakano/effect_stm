@@ -8,7 +8,7 @@ import unittest
 from . import test_report
 from .report import export, summarize
 from .schedule import APPS, FIGURES, NAMES, schedule
-from .tables import (NA, delegation_tables, engine_tables, fmt, render, tabular, us, variation_records,
+from .tables import (NA, delegation_table, engine_tables, fmt, render, tabular, us, variation_records,
                      variation_table)
 
 
@@ -39,19 +39,15 @@ class Tables(unittest.TestCase):
 
     def test_delegates_include_both_modes_when_either_has_participation(self):
         main = {(f, a, e, 7): dict(active="0", entered="0", exited="0", active_rate="0")
-                for f in (4, 5) for a in APPS for e in ("ss", "single", "multi")}
-        pairs = {(5, a, e, 7, contrast): dict(speedup="1") for a in APPS
-                 for e in ("single", "multi") for contrast in ("direct_over_policy", "single_over_multi")}
-        empty = delegation_tables(main, pairs)
-        self.assertNotIn(" & Single & ", empty["delegates"])
+                for f in (4, 5) for a in APPS for e in ("single", "multi")}
+        self.assertNotIn(" & Single & ", delegation_table(main))
         main[5, "intruder", "multi", 7].update(entered="2", mean_wait_ns="9999")
         main[4, "kmeans", "single", 7].update(active="100", active_rate=".5", eligible_rate=".25",
                                                leaders_rate=".1", members_rate=".05",
                                                group_size="2", mean_wait_ns="1234")
         main[5, "kmeans", "multi", 7].update(alternate_rate=".875", mean_wait_ns="9999")
-        out = delegation_tables(main, pairs)
-        self.assertEqual(out["handoff"], empty["handoff"])
-        rows = [line.removesuffix(r" \\").split(" & ") for line in out["delegates"].splitlines()
+        out = delegation_table(main)
+        rows = [line.removesuffix(r" \\").split(" & ") for line in out.splitlines()
                 if " & Single & " in line or " & Multi & " in line]
         self.assertEqual([row[:3] for row in rows],
                          [[app if mode == "Tx" and e == "Single" else "", mode, e]
@@ -121,8 +117,10 @@ class Tables(unittest.TestCase):
                           "decision.json": decision}
             export(diagnostic, base/"diagnostic")
             out = render(base)
-            self.assertEqual(len(out), 16)
-            self.assertTrue({"engines1", "engines2"} <= out.keys())
+            self.assertEqual(set(out), {
+                "delegates", "engines1", "engines2", "hits", "latency", "limit", "one",
+                "paired", "relative", "scaling", "speed", "traits", "variation", "versions", "work",
+            })
             self.assertIn("経路点数 & 182,136 & 182,136 & 182,136 & 182,136", out["variation"])
             self.assertIn("Yada & 領域候補の棄却回数 & 5 & 5 & 5 & 5", out["variation"])
             self.assertIn("細分化回数 & 18.5 & 18.5 & 18.5 & 18.5", out["variation"])

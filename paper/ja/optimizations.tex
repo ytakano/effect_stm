@@ -41,15 +41,13 @@ Genome，Intruder，Yada では共有できる組がなく，両方式で統合�
 \label{sec:delegation}
 図\ref{fig:4}と図\ref{fig:5}では，直接実行だけを行う Direct と，
 競合履歴を使って要求委譲に参加する Single，Multi を比較した．
-表\ref{tab:handoff}では，Bayes を除く7本で Direct の完了時間の中央値がどちらの委譲構成よりも短い．
+Bayes を除く7本で Direct の完了時間の中央値がどちらの委譲構成よりも短い．
 Bayes でも Direct と Multi の反復別の完了時間比の第1・第3四分位数は0.997，1.004であり，
 Multi の方が短かったのは36組中20組だった．
 
 \figdata{4}{7並列の SS-STM における要求委譲と取引時間．Direct は直接実行，
 Single と Multi はそれぞれ単一キーと複数キーによる委譲を許す．}
 \figdata{5}{図4と同じ3構成で別に測ったタスク完了時間．各箱は36周の完了時間の分布を示す．}
-\resulttable{handoff}{Direct（D），Single（S），Multi（M）の取引時間の中央値と p99（$\mu$s，図4），
-および完了時間の中央値の比（図5）．}{3pt}
 \resulttable{delegates}{図4（Tx）と図5（Task）で参加があったアプリ．参加から加入までと追加の列は百分率，
 開始・退出は回数，組は平均人数，待ちは返信待ち1回の平均時間（$\mu$s）．}{2.5pt}
 
