@@ -12,10 +12,11 @@ import re
 from statistics import median
 import tomllib
 
+from . import kmeans_checks
 from .archive import inspect, journal_files, packed, publish, read, sha
-from .audit import executable
+from .audit import check_audit, executable
 from .inputs import digest
-from .schedule import APPS, FIGURES, mode, schedule
+from .schedule import APPS, FIGURES, KMEANS_FIGURES, VG_FIGURES, mode, schedule
 from .stats import counters, diagnostics, paired, pooled, ratio, repetition_ratios, require
 
 
@@ -38,15 +39,22 @@ def key(f, a, e, p):
     return dict(figure=f, app=a, engine=e, workers=p, mode=mode(f))
 
 
-def contrasts(f, e, p):
+def contrasts(f, e, p, *, kmeans=False):
     if f == 1 and e != "ss":
         yield "ss_over_engine", "ss", p
     elif f == 2:
         yield "scaling", e, 1
         if e == "ss":
             yield "mutex_over_ss", "mutex", p
-    elif f == 3 and e in ("ss", "tl2"):
-        yield "vg", "ss-all" if e == "ss" else "tl2-both", p
+    elif f in VG_FIGURES:
+        base = e.split("-")[0]
+        off = "ss-all" if base == "ss" else "tl2-both"
+        if e == base:
+            yield "vg", off, p
+            if kmeans:
+                yield "rlar_over_vg", base+"-rlar", p
+        elif kmeans and e != off:
+            yield "cell_over_"+e.split("-")[1], off, p
     elif f in (4, 5) and e != "ss":
         yield "direct_over_policy", "ss", p
         if e == "multi":
@@ -55,7 +63,41 @@ def contrasts(f, e, p):
         yield "specialization", e.split("-")[0]+"-base", p
 
 
-def summarize(records, invalid, phase, *, interrupted=False):
+def paired_conflicts(reference, target):
+    """Use only matched rounds, with equal fully completed work in each pair."""
+    a, b, completions = {}, {}, {}
+    total = 0
+    for rep in sorted(reference.keys() & target.keys()):
+        left, right = (Counter() for _ in range(2))
+        for counts, row in ((left, reference[rep]), (right, target[rep])):
+            for worker in row["workers"]:
+                counts.update(worker)
+        require(left["completed"] == right["completed"] > 0, "different K-means work")
+        a[rep], b[rep] = left["conflicts"], right["conflicts"]
+        completions[rep] = left["completed"]
+        total += left["completed"]
+    first, second = sum(a.values()), sum(b.values())
+    # Compare counts directly, so a zero in either arm still has a direction.
+    out = dict(paired_completions=total, reference_conflicts=first, target_conflicts=second,
+               reference_per_completion=ratio(first, total), target_per_completion=ratio(second, total),
+               conflict_reduction=ratio(first-second, first),
+               fewer=sum(b[i] < a[i] for i in a), tied=sum(b[i] == a[i] for i in a),
+               more=sum(b[i] > a[i] for i in a))
+    for side, n in (("reference", first), ("target", second)):
+        out[side+"_attempts"] = total+n
+        out[side+"_attempts_per_completion"] = ratio(total+n, total)
+        out[side+"_conflict_rate"] = ratio(n, total+n)
+    # Work is equal within each pair. Ratios of cost are target/reference,
+    # unlike the time speedup. Zero reference costs have no defined ratio.
+    for measure, offset in (("conflicts", {}), ("attempts", completions)):
+        spread = repetition_ratios({i: b[i]+offset.get(i, 0) for i in b},
+                                   {i: a[i]+offset.get(i, 0) for i in a})
+        out.update({measure+"_target_over_reference_"+k.removeprefix("ratio_"): v
+                    for k, v in spread.items() if k.startswith("ratio_")})
+    return out
+
+
+def summarize(records, invalid, phase, *, interrupted=False, kmeans=False):
     eligible = defaultdict(dict)
     warm = defaultdict(dict)
     warm_errors = defaultdict(list)
@@ -102,20 +144,26 @@ def summarize(records, invalid, phase, *, interrupted=False):
             medians[k][rep] = times.get("median")
         if phase == "diagnostic":
             require(ok, "incomplete diagnostic")
-            detail.append(dict(key(*k), actual_mode="task", requests=tally["requests"],
-                               **diagnostics(row)))
+            if kmeans:
+                metrics = kmeans_checks.diagnostic(kmeans_checks.comparison_item(item), row, tally)
+            else:
+                metrics = dict(requests=tally["requests"], **diagnostics(row))
+            detail.append(dict(key(*k), actual_mode="task", **metrics))
     tables = {"observations.csv.gz": each, "quality.csv.gz": workload}
     if failures:
         tables["incomplete-workers.csv"] = failures
     if interrupted:
         return tables
     if phase == "diagnostic":
-        require(len(detail) == 120, "diagnostic coverage")
+        require(len(detail) == (16 if kmeans else 120), "diagnostic coverage")
         return {"diagnostics.csv": detail, **tables}
-    require(len(eligible) == 336, "condition coverage")
+    apps = ("kmeans",) if kmeans else APPS
+    figures = KMEANS_FIGURES if kmeans else FIGURES
+    require(set(eligible) == {(f, a, e, p) for f, cases in figures.items()
+                              for a in apps for e, p in cases}, "condition coverage")
     # Use exactly the same order as the figure specification for the CSV.
-    for f, variants in FIGURES.items():
-        for a in APPS:
+    for f, variants in figures.items():
+        for a in apps:
             for e, p in variants:
                 k = (f, a, e, p)
                 rows = list(valid[k].values())
@@ -149,11 +197,13 @@ def summarize(records, invalid, phase, *, interrupted=False):
                         row.update({name: sum(values), name+"_min": min(values),
                                     name+"_max": max(values), name+"_median": median(values)})
                 aggregate.append(row)
-                for label, ref, count in contrasts(f, e, p):
+                for label, ref, count in contrasts(f, e, p, kmeans=kmeans):
                     comparison = paired(valid[f, a, ref, count], valid[k], mode(f))
                     comparison.update(repetition_ratios(medians[f, a, ref, count], medians[k]))
                     if label == "scaling":
                         comparison["efficiency"] = ratio(comparison["speedup"], p)
+                    if kmeans and f in VG_FIGURES:
+                        comparison.update(paired_conflicts(valid[f, a, ref, count], valid[k]))
                     comparisons.append(dict(key(*k), contrast=label, reference=ref,
                                             reference_workers=count, **comparison))
     return {"summary.csv": aggregate, "comparisons.csv": comparisons, **tables}
@@ -169,6 +219,8 @@ def environment(root, m, records):
     audit = read(root.parent/("diagnostic-audit.gz" if m["stage"] == "diagnostic"
                               else "normal-audit.gz"))
     require(sha(packed(audit)) == m["audit"] and audit["build"] == m["build"], "wrong audit")
+    if m.get("kmeans"):
+        check_audit(audit, m["build"], m["stage"] == "diagnostic", kmeans=True)
     settings = m["build"].copy()
     # Avoid publishing local paths, host names, and kernel session IDs.
     for key in ("features", "runtime"):
@@ -202,6 +254,8 @@ def environment(root, m, records):
                     source=m["source"], timeouts=m["timeouts"], sessions=summaries,
                     audit={k: audit[k] for k in ("symbols", "recording")})
     files = {"environment.json": settings, "clocks.csv": clocks}
+    if m.get("kmeans"):
+        settings["kmeans"] = True
     reviews = [read(path) for path in sorted((root/"reviews").glob("*.gz"))]
     if reviews:
         files["clock-reviews.csv"] = reviews
@@ -218,7 +272,9 @@ def environment(root, m, records):
 
 
 def check_freeze(m, pilot, decision, hashes):
-    require(decision["inputs"] == hashes and decision["schedule"] == sha(packed(schedule("study")))
+    kmeans = m.get("kmeans", False)
+    require(pilot.get("kmeans", False) is kmeans and decision["inputs"] == hashes
+            and decision["schedule"] == sha(packed(schedule("study", kmeans=kmeans)))
             and decision["pilot"] == sha(packed(pilot))
             and decision["build"] == pilot["build"]["binary"], "different pilot or inputs")
     if m["stage"] != "pilot":
@@ -231,14 +287,16 @@ def reconstruct(base, stage, *, feasibility=False, interrupted=False):
     if interrupted:
         require(stage == "study" and not feasibility, "only a study can be interrupted")
         require(not journal_files(root, "failure"), "unresolved terminal failure")
-    binary = executable(stage == "diagnostic")
+    kmeans = read(root/"manifest.gz").get("kmeans", False)
+    binary = executable(stage == "diagnostic", kmeans=kmeans)
     m, records, invalid, hashes = inspect(root, binary, complete=not interrupted)
-    require(m["stage"] == stage and m["build"]["binary"] == digest(binary), "different executable")
-    require(set(hashes) == set(APPS), "missing app inputs")
+    require(m["stage"] == stage and m.get("kmeans", False) is kmeans
+            and m["build"]["binary"] == digest(binary), "different executable")
+    require(set(hashes) == ({"kmeans"} if kmeans else set(APPS)), "missing app inputs")
     if interrupted:
         require(0 < len(records) < len(m["plan"]), "expected a nonempty, incomplete study")
         require(not invalid.get(len(records)), "unresolved environmental rejection")
-    tables = summarize(records, invalid, stage, interrupted=interrupted)
+    tables = summarize(records, invalid, stage, interrupted=interrupted, kmeans=kmeans)
     tables.update(environment(root, m, records))
     if feasibility:
         require(stage == "pilot" and not (base/"freeze.gz").exists()
@@ -249,6 +307,11 @@ def reconstruct(base, stage, *, feasibility=False, interrupted=False):
         decision = read(base/"freeze.gz")
         pilot = m if stage == "pilot" else read(base/"pilot"/"manifest.gz")
         check_freeze(m, pilot, decision, hashes)
+        if kmeans:
+            require(m["controller"] == pilot["controller"] and m["cpu"] == pilot["cpu"]
+                    and (m["build"]["revision"] == pilot["build"]["revision"]
+                         if stage == "diagnostic" else m["build"] == pilot["build"]),
+                    "different K-means build or collection settings")
         if interrupted:
             require(m["build"] == pilot["build"] and m["inputs"] == decision["inputs"],
                     "different study build or frozen inputs")
@@ -256,7 +319,7 @@ def reconstruct(base, stage, *, feasibility=False, interrupted=False):
                                               planned=len(m["plan"]))
         if stage == "pilot":
             from .runner import decide
-            for field, value in decide(records).items():
+            for field, value in decide(records, kmeans=kmeans).items():
                 require(decision[field] == value, f"wrong pilot {field}")
         tables["decision.json"] = decision
     return tables
@@ -289,8 +352,11 @@ def export(tables, directory, check=False):
         # and every existing file before publishing any missing ones.
         names.sort(key=lambda name: (name not in existing, name != env))
     elif not check and (directory/env).exists():
-        require(json.loads((directory/env).read_bytes()).get("stage") != "interrupted",
-                "cannot overwrite an interrupted study")
+        previous = json.loads((directory/env).read_bytes())
+        require(previous.get("stage") != "interrupted", "cannot overwrite an interrupted study")
+        require(env in tables and all(previous.get(k) == tables[env].get(k)
+                                      for k in ("stage", "kmeans", "manifest_sha256")),
+                "cannot overwrite a different measurement series")
     for name in names:
         table = tables[name]
         path = directory/name

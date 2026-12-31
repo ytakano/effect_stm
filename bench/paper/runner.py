@@ -14,10 +14,10 @@ import subprocess
 import time
 
 from bench import hx90, hx90_snapshot
-from . import inputs
+from . import inputs, kmeans_checks
 from .archive import (check_decision, confirm_review, inspect, journal_files, packed, pending_file,
                       read, record_round, remember, resume, review_note, save, sha, specification)
-from .audit import command, executable, identity
+from .audit import check_audit, command, executable, identity
 from .schedule import APPS, schedule
 from .stats import pooled, require
 from .verify import validate
@@ -106,11 +106,12 @@ def frequencies(before, after):
     return mhz
 
 
-def decide(records):
+def decide(records, *, kmeans=False):
     """Consider every valid duration for limits and only completions for layout."""
     limits, medians = {}, defaultdict(list)
     incomplete = []
-    plan = schedule("pilot")
+    plan = schedule("pilot", kmeans=kmeans)
+    apps = ("kmeans",) if kmeans else APPS
     require(set(records) == set(range(len(plan))), "missing pilot decisions")
     for index, item in enumerate(plan):
         rec = records[index]
@@ -123,29 +124,32 @@ def decide(records):
             incomplete.append(dict(id=item["id"], status=row["status"], elapsed_ns=row["elapsed_ns"]))
         elif item["figure"] in (1, 2):
             medians[key].append(pooled([row], item["mode"])["median"])
-    require(len(limits) == 16 and max(limits.values()) <= 6500, "unsupported timeout")
+    require(len(limits) == 2*len(apps) and max(limits.values()) <= 6500, "unsupported timeout")
     orders = {}
     for mode in ("tx", "task"):
-        counts = {a: len(medians[a+"-"+mode]) for a in APPS}
+        counts = {a: len(medians[a+"-"+mode]) for a in apps}
         require(all(counts.values()), "pilot layout coverage")
-        values = {a: median(medians[a+"-"+mode]) for a in APPS}
-        order = sorted(APPS, key=values.get)
-        orders[mode] = dict(medians=values, completed=counts, rows=[order[:4], order[4:]])
+        values = {a: median(medians[a+"-"+mode]) for a in apps}
+        order = sorted(apps, key=values.get)
+        orders[mode] = dict(medians=values, completed=counts,
+                            rows=[order[i:i+4] for i in range(0, len(order), 4)])
     return dict(timeouts=limits, panels=orders, pilot_incomplete=incomplete)
 
 
-def freeze(base):
+def freeze(base, *, kmeans=False):
     pilot = base/"pilot"
-    binary = executable(False)
+    binary = executable(False, kmeans=kmeans)
     m, records, invalid, hashes = inspect(pilot, binary)
+    require(m.get("kmeans", False) is kmeans and m["stage"] == "pilot"
+            and m["controller"] == controller(), "different pilot series")
     require(m["build"] == identity(False, binary), "pilot executable changed")
-    settings = decide(records)
+    settings = decide(records, kmeans=kmeans)
     forecast = dict(study_seconds=math.ceil(sum(r["wall_ns"] for r in records.values())*39/SECOND),
                     study_bytes=39*sum(p.stat().st_size for d in ("rounds", "histograms")
                                        for p in (pilot/d).glob("*.gz")),
                     retakes=sum(map(len, invalid.values())))
     settings.update(forecast=forecast, inputs=hashes, pilot=sha(packed(m)),
-                    build=m["build"]["binary"], schedule=sha(packed(schedule("study"))))
+                    build=m["build"]["binary"], schedule=sha(packed(schedule("study", kmeans=kmeans))))
     path = base/"freeze.gz"
     if path.exists():
         require(read(path) == settings, "pilot decision changed")
@@ -156,39 +160,47 @@ def freeze(base):
 
 def controller():
     paths = [Path("bench/paper", mod+".py") for mod in
-             ("archive", "audit", "inputs", "runner", "schedule", "stats", "verify")]
+             ("archive", "audit", "inputs", "kmeans_checks", "runner", "schedule", "stats", "verify")]
     paths.extend(map(Path, ("bench/hx90.py", "bench/hx90_snapshot.py", "bench/stamp/audit.py",
                             "bench/evaluation/recording.c")))
     return {str(path): inputs.digest(path) for path in paths}
 
 
-def setup(base, stage):
+def setup(base, stage, *, kmeans=False):
     diagnostic = stage == "diagnostic"
-    binary = executable(diagnostic)
+    binary = executable(diagnostic, kmeans=kmeans)
     build = identity(diagnostic, binary)
     audit = read(base/("diagnostic-audit.gz" if diagnostic else "normal-audit.gz"))
-    require(audit["build"] == build and audit["recording"]["lock_rejection"]
-            and audit["recording"]["windows"] == (120 if diagnostic else 288),
-            "different or missing recording audit")
+    check_audit(audit, build, diagnostic, kmeans=kmeans)
     inputs.verify()
     machine = check()
     m = dict(format=2, stage=stage, build=build, audit=sha(packed(audit)), cpu=machine,
              controller=controller(),
-             plan=schedule(stage), inputs={}, timeouts={}, python=platform.python_version(),
+             plan=schedule(stage, kmeans=kmeans), inputs={}, timeouts={}, python=platform.python_version(),
              source=inputs.REVISION, input_files=inputs.FILES)
+    if kmeans:
+        m["kmeans"] = True
     if stage in ("study", "diagnostic"):
         settings = read(base/"freeze.gz")
         pilot = read(base/"pilot"/"manifest.gz")
-        require(settings["schedule"] == sha(packed(schedule("study")))
+        if kmeans:
+            require(settings["inputs"] == {"kmeans": kmeans_checks.FULL_INPUT}
+                    and settings["timeouts"].keys() == {"kmeans-tx", "kmeans-task"}
+                    and all(type(t) is int and 300 <= t <= 6500 for t in settings["timeouts"].values()),
+                    "invalid frozen K-means inputs or timeouts")
+        require(pilot.get("kmeans", False) is kmeans and pilot["stage"] == "pilot"
+                and pilot["plan"] == schedule("pilot", kmeans=kmeans)
+                and settings["schedule"] == sha(packed(schedule("study", kmeans=kmeans)))
                 and settings["pilot"] == sha(packed(pilot))
                 and settings["build"] == pilot["build"]["binary"]
-                and (pilot["build"]["revision"] == build["revision"] if diagnostic
+                and (pilot["build"]["revision"] == build["revision"]
+                     and pilot["build"]["binary"] != build["binary"] if diagnostic
                      else pilot["build"] == build)
                 and pilot["controller"] == m["controller"] and pilot["cpu"] == machine,
                 "different pilot settings")
         m.update(inputs=settings["inputs"], timeouts=settings["timeouts"], freeze=sha(packed(settings)))
     elif stage == "smoke":
-        m["timeouts"] = {a+"-"+mode: 300 for a in APPS for mode in ("task", "tx")}
+        m["timeouts"] = {item["app"]+"-"+item["mode"]: 300 for item in m["plan"]}
     _, records, invalid, hashes = resume(base/stage, binary, m)
     return binary, m, records, invalid, hashes
 
@@ -221,7 +233,7 @@ def execute(binary, spec, session_data):
     return json.loads(p.stdout)
 
 
-def review(base, stage, ordinal, diagnosis):
+def review(base, stage, ordinal, diagnosis, *, kmeans=False):
     """Record a diagnosis without starting a measurement or changing an outcome."""
     root = base/stage
     require(not (root/"seal.gz").exists() and pending_file(root) is None
@@ -229,8 +241,9 @@ def review(base, stage, ordinal, diagnosis):
     paths = journal_files(root, "rounds")
     require(paths and paths[-1].name == f"{ordinal:06}.gz", "review only the last attempt")
     m = read(root/"manifest.gz")
-    binary = executable(stage == "diagnostic")
-    require(m["stage"] == stage and m["build"] == identity(stage == "diagnostic", binary)
+    binary = executable(stage == "diagnostic", kmeans=kmeans)
+    require(m.get("kmeans", False) is kmeans and m["plan"] == schedule(stage, kmeans=kmeans)
+            and m["stage"] == stage and m["build"] == identity(stage == "diagnostic", binary)
             and m["controller"] == controller() and m["cpu"] == check(), "different campaign")
     inputs.verify()
     rec = read(paths[-1])
@@ -246,9 +259,9 @@ def review(base, stage, ordinal, diagnosis):
     print(json.dumps(note, ensure_ascii=False))
 
 
-def run(base, stage, limit, progress):
+def run(base, stage, limit, progress, *, kmeans=False):
     root = base/stage
-    binary, m, records, invalid, hashes = setup(base, stage)
+    binary, m, records, invalid, hashes = setup(base, stage, kmeans=kmeans)
     plan = m["plan"]
     series = sha(packed(m))
     ordinal = len(records) + sum(map(len, invalid.values()))
@@ -281,7 +294,7 @@ def run(base, stage, limit, progress):
                         rec["after_cppc"] = feedback(spec["workers"])
                         rec["tctl_after"] = temperature()
                         rec["mhz"] = frequencies(rec["before_cppc"], rec["after_cppc"])
-                    validate(row, spec, stage == "diagnostic")
+                    validate(row, spec, stage == "diagnostic", kmeans=kmeans)
                     remember(hashes, row)
                     after, log = hx90.check(clocksource="hpet"), monitor.read()
                     if after != m["cpu"] or log != data["watchdog"]:
@@ -320,6 +333,8 @@ def main():
     cli = argparse.ArgumentParser()
     cli.add_argument("stage", choices=("smoke", "pilot", "study", "diagnostic", "freeze"))
     cli.add_argument("root", type=Path)
+    cli.add_argument("--kmeans", action="store_true",
+                     help="use only the K-means series, including the four VG configurations per STM")
     cli.add_argument("--limit", type=int, help="stop after this many new decisions")
     cli.add_argument("--progress", type=int, default=10)
     cli.add_argument("--review", type=int, metavar="ORDINAL", help="record a clock diagnosis and stop")
@@ -332,11 +347,11 @@ def main():
         if opts.review is not None or opts.diagnosis is not None:
             require(opts.review is not None and opts.diagnosis and opts.stage != "freeze"
                     and opts.limit is None, "supply --review and --diagnosis for a measurement stage")
-            review(opts.root, opts.stage, opts.review, opts.diagnosis)
+            review(opts.root, opts.stage, opts.review, opts.diagnosis, kmeans=opts.kmeans)
         elif opts.stage == "freeze":
-            freeze(opts.root)
+            freeze(opts.root, kmeans=opts.kmeans)
         else:
-            run(opts.root, opts.stage, opts.limit, opts.progress)
+            run(opts.root, opts.stage, opts.limit, opts.progress, kmeans=opts.kmeans)
 
 
 if __name__ == "__main__":

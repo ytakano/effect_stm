@@ -160,15 +160,16 @@ class Tables(unittest.TestCase):
                 with self.subTest(contrast=contrast):
                     if contrast == "mutex_over_ss":
                         self.assertEqual((row["faster"], row["ratio_pairs"]), (36, 36))
-                    export({"comparisons.csv": [r for r in comparisons if r is not row]}, base/"study")
+                    export({"environment.json": env, "comparisons.csv": [
+                        r for r in comparisons if r is not row]}, base/"study")
                     with self.assertRaisesRegex(ValueError, f"missing {contrast} comparison"):
                         render(base)
                     field = "efficiency" if contrast == "scaling" else "ratio_median"
                     invalid = [r | {field: "-1"} if r is row else r for r in comparisons]
-                    export({"comparisons.csv": invalid}, base/"study")
+                    export({"environment.json": env, "comparisons.csv": invalid}, base/"study")
                     with self.assertRaisesRegex(ValueError, "invalid value"):
                         render(base)
-            export({"comparisons.csv": comparisons}, base/"study")
+            export({"environment.json": env, "comparisons.csv": comparisons}, base/"study")
             diagnostic["environment.json"]["binary"] = "a"
             export(diagnostic, base/"diagnostic")
             with self.assertRaisesRegex(ValueError, "diagnostic build"):

@@ -14,14 +14,10 @@ import re
 from . import archive, audit, inputs, report, runner, stats, verify
 from .archive import packed, publish, read, save, sha
 from .schedule import shuffled
+from .kmeans_checks import CHANGES, COUNTS, GROUPS, INPUT, diagnostic
 from .stats import require
 
 SOURCE = "kmeans/inputs/random-n65536-d32-c16.txt"
-# Independent sequential calculation for the first 512 points and MT19937 seed 7.
-INPUT = "5ab11091dc19d45cc74b2d2977d07b5ae79117d0ef8083375d7338d7da171a36"
-COUNTS = [59, 18, 80, 31, 30, 68, 34, 12, 10, 39, 20, 36, 22, 34, 19]
-CHANGES = [512, 14, 1, 1, 0]
-GROUPS = {"off": (0, 0), "legacy": (120, 480), "rlar": (60, 480), "new": (15, 495)}
 BLOCKS = list(product(("ss", "tl2"), (1, 7), ("tx", "task")))
 SEED = 42
 
@@ -80,56 +76,6 @@ def validate(item, row):
             and (v["inferred_groups"], v["inferred_cells"]) ==
             GROUPS["new" if variant == "off" else variant], "unexpected VG map")
     return diagnostic(item, row, counts) if row["diagnostic_build"] else None
-
-
-def diagnostic(item, row, counts):
-    data = stats.diagnostics(row)
-    ss = item["backend"] == "ss"
-    p = item["workers"]
-    for w in row["diagnostics"]:
-        require("rechecked_versions" in w and "validations" in w and "cas_attempts" in w
-                and "clock_cas_attempts" in w and "read_registrations" in w
-                and "unlogged_reads" in w, "missing VG diagnostic")
-        require(w["rechecked_versions"] <= w["scans"], "rechecks exceed scans")
-        require(0 <= w["clock_cas_attempts"] <= w["cas_attempts"]
-                and (w["clock_cas_attempts"] == 0 if ss else
-                     w["validations"] <= w["clock_cas_attempts"] <= w["attempts"]),
-                "clock CAS accounting")
-    locks = data["cas_attempts"] - data["clock_cas_attempts"]
-    # A contribution changes membership plus all the heads cleared for one
-    # cluster. Each claim/publish takes one lock, and advance takes two.
-    heads = {"off": 33, "legacy": 9, "rlar": 5, "new": 1}[item["variant"]]
-    required = (512*(1+heads) + 170 + p)*len(CHANGES)
-    required += (15*heads + 2)*(len(CHANGES)-1)
-    updates = counts["completed"] - 61*p*len(CHANGES)
-    extra = 34*counts["conflicts"]
-    require(required <= locks <= required + (1+heads)*counts["conflicts"], "lock CAS accounting")
-    require(data["validations"] >= updates and (ss or data["clock_cas_attempts"]
-            <= updates + counts["conflicts"]), "update validations or TL2 reservations")
-    # Contributions, claims and publishes always register their distinct
-    # reads. Each worker also reads delta and 60 nine-word aggregates.
-    logged = (512*34 + 170 + p)*len(CHANGES)
-    expected = logged + 541*p*len(CHANGES)
-    observed = data["read_registrations"] + data["unlogged_reads"]
-    require(logged <= data["read_registrations"] and expected <= observed <= expected + extra
-            and (not ss or not data["unlogged_reads"]), "logical read accounting")
-    # No transaction starts with two directly addressable reads. SS checks
-    # each prior head once per new head. All reads of an update are covered
-    # by its locks. TL2 validates each logged read even for grouped locks.
-    if ss:
-        aggregate = {"off": 9, "legacy": 3, "rlar": 2, "new": 1}[item["variant"]]
-        cost = math.comb(heads+1, 2)
-        rechecks = (512*cost + 60*p*math.comb(aggregate, 2))*len(CHANGES)
-        extra = max(cost, math.comb(aggregate, 2))*counts["conflicts"]
-    else:
-        rechecks = logged
-    require(data["prefetches"] == 0 and data["scans"] > 0
-            and rechecks <= data["rechecked_versions"] <= rechecks + extra,
-            "revalidation accounting")
-    data.update(requests=counts["requests"], conflicts=counts["conflicts"], lock_cas_attempts=locks)
-    for key in ("cas_attempts", "clock_cas_attempts", "lock_cas_attempts", "validations"):
-        data[key+"_per_attempt"] = data[key]/data["attempts"]
-    return data
 
 
 def summarize(records, sessions=None):

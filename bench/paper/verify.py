@@ -2,6 +2,7 @@
 import re
 from collections import Counter
 
+from . import kmeans_checks
 from .stats import histogram, require
 
 BACKENDS = {"gl": "global-try", "mutex": "mutex", "2plsf": "2plsf-bounded-64",
@@ -104,10 +105,14 @@ def configuration(row, engine, diagnostic):
     require(layout["id"] == expected, f"expected {expected}, got {layout['id']}")
 
 
-def validate(row, spec, diagnostic=False, *, initial_series=False):
+def validate(row, spec, diagnostic=False, *, initial_series=False, kmeans=False):
     require(row["case"] == spec, "different request")
     engine = spec["engine"]
-    configuration(row, engine, diagnostic)
+    # All grouped maps for one STM must have identical specialization flags.
+    base = engine
+    if kmeans and kmeans_checks.VARIANTS.get(engine) in ("legacy", "rlar"):
+        base = engine.split("-")[0]
+    configuration(row, base, diagnostic)
     require(re.fullmatch("[0-9a-f]{64}", row["input_sha256"]), "input hash")
     status = row["status"]
     require(status in ("complete", "exhausted", "timeout", "environment"), "run status")
@@ -189,4 +194,6 @@ def validate(row, spec, diagnostic=False, *, initial_series=False):
         for flag, key in (("pf", "prefetches"), ("ro", "read_only"), ("rw", "single_reads"),
                           ("rw", "single_writes")):
             require(row["layout"][flag] or not d[key], f"inactive {flag} used")
+    if kmeans:
+        kmeans_checks.check(row, counts)
     return counts

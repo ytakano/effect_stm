@@ -20,8 +20,10 @@ from .verify import validate
 BUILD = Path("target/paper")
 
 
-def executable(diagnostic):
-    return (BUILD / ("current-diagnostic" if diagnostic else "current-normal")).resolve(strict=True) / "paper"
+def executable(diagnostic, *, kmeans=False):
+    kind = "diagnostic" if diagnostic else "normal"
+    prefix = "current-vg-" if kmeans else "current-"
+    return (BUILD / (prefix + kind)).resolve(strict=True) / "paper"
 
 
 def command(*args):
@@ -138,13 +140,39 @@ def inspect_symbols(binary, *, vg_comparison=False):
                 directly_called=len(targets), tsc_sequences=len(fences))
 
 
-def recording(binary, diagnostic):
+def recording_cases(diagnostic, *, kmeans=False):
     cases = {}
-    for item in schedule("diagnostic" if diagnostic else "smoke"):
+    for item in schedule("diagnostic" if diagnostic else "smoke", kmeans=kmeans):
         spec = dict(app=item["app"], engine=item["engine"], workers=item["workers"],
                     mode="task" if diagnostic else item["mode"], smoke=True, audit=True, timeout=300)
         cases[packed(spec)] = spec
-    return recording_windows(binary, cases, lambda row, spec: validate(row, spec, diagnostic))
+    expected = (49, 16) if kmeans else (288, 120)
+    require(len(cases) == expected[diagnostic], "missing recording cases")
+    return cases
+
+
+def recording(binary, diagnostic, *, kmeans=False):
+    cases = recording_cases(diagnostic, kmeans=kmeans)
+    return recording_windows(binary, cases,
+                             lambda row, spec: validate(row, spec, diagnostic, kmeans=kmeans))
+
+
+def check_audit(audit, build, diagnostic, *, kmeans=False):
+    cases = recording_cases(diagnostic, kmeans=kmeans)
+    recording = audit["recording"]
+    require(audit["build"] == build and recording["lock_rejection"] is True
+            and recording["windows"] == len(cases)
+            and recording["cases"] == sha(b"\n".join(cases)),
+            "different or missing recording audit")
+    if kmeans:
+        symbols = audit["symbols"]
+        features = build["features"].splitlines()[0].split()[-1].split(",")
+        require("vg-comparison" in features and ("vg-diagnostic" in features) == diagnostic
+                and ("diagnostic" in features) == diagnostic
+                and ("conflict-diagnostic" in build["features"]) == diagnostic
+                and symbols["entries"]["kmeans"] == 22
+                and symbols["runtime"] == sha(build["runtime"].encode())
+                and symbols["map"] == build["map"], "wrong K-means binary audit")
 
 
 def recording_windows(binary, cases, check_row):
@@ -190,14 +218,15 @@ def recording_windows(binary, cases, check_row):
     return dict(windows=len(cases), cases=sha(b"\n".join(cases)), lock_rejection=True)
 
 
-def audit(root, diagnostic):
-    binary = executable(diagnostic)
+def audit(root, diagnostic, *, kmeans=False):
+    binary = executable(diagnostic, kmeans=kmeans)
     before = identity(diagnostic, binary)
-    symbols = inspect_symbols(binary)
-    windows = recording(binary, diagnostic)
+    symbols = inspect_symbols(binary, vg_comparison=kmeans)
+    windows = recording(binary, diagnostic, kmeans=kmeans)
     require(identity(diagnostic, binary) == before, "binary changed during audit")
-    save(root / ("diagnostic-audit.gz" if diagnostic else "normal-audit.gz"),
-         dict(build=before, symbols=symbols, recording=windows))
+    result = dict(build=before, symbols=symbols, recording=windows)
+    check_audit(result, before, diagnostic, kmeans=kmeans)
+    save(root / ("diagnostic-audit.gz" if diagnostic else "normal-audit.gz"), result)
     print(symbols, windows)
 
 
@@ -205,5 +234,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("root", type=Path)
     parser.add_argument("--diagnostic", action="store_true")
+    parser.add_argument("--kmeans", action="store_true",
+                        help="audit the vg-comparison binary for the K-means series")
     args = parser.parse_args()
-    audit(args.root, args.diagnostic)
+    audit(args.root, args.diagnostic, kmeans=args.kmeans)

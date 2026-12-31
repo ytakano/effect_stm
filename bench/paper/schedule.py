@@ -19,11 +19,23 @@ FIGURES = {
     6: variants("ss-base ss-pf ss-ro ss-rw ss-both ss-all tl2-base tl2-ro tl2-rw tl2-both"),
     7: variants("ss-base ss-both ss-all tl2-base tl2-both", 1),
 }
-EXPERIMENT = {1: 1, 2: 2, 3: 3, 4: 4, 5: 4, 6: 5, 7: 5}
+VG_ENGINES = "ss-all ss-legacy ss-rlar ss tl2-both tl2-legacy tl2-rlar tl2"
+VG_FIGURES = (3, 8, 9, 10)
+KMEANS_FIGURES = {
+    1: FIGURES[1],
+    2: FIGURES[2],
+    3: variants(VG_ENGINES),
+    4: FIGURES[4],
+    5: FIGURES[5],
+    8: variants(VG_ENGINES, 1),
+    9: variants(VG_ENGINES),
+    10: variants(VG_ENGINES, 1),
+}
+EXPERIMENT = {1: 1, 2: 2, 3: 3, 4: 4, 5: 4, 6: 5, 7: 5, 8: 3, 9: 3, 10: 3}
 
 
 def mode(figure):
-    return "task" if figure in (2, 5) else "tx"
+    return "task" if figure in (2, 5, 9, 10) else "tx"
 
 
 def shuffled(rng, items):
@@ -62,7 +74,33 @@ def balanced(rng, items):
     return [order for row in shuffled(rng, pairs) for order in (row, row[::-1])]
 
 
-def schedule(stage):
+def shuffled_vg(rng, items):
+    first, last = shuffled(rng, (items[:4], items[4:]))
+    return shuffled(rng, first) + shuffled(rng, last)
+
+
+def balanced_vg(rng, items):
+    """Keep each STM's four configurations together in every reversal pair."""
+    def leading_orders(block):
+        # Each STM leads once per pair. Four Latin squares give 16 orders,
+        # then two rotations put each label in two columns of the same parity.
+        # Reversing these orders for the trailing block gives nine visits
+        # per local position and four or five per absolute position.
+        rows = []
+        for offsets in [range(4)] * 4 + [(0, 2)]:
+            labels = shuffled(rng, block)
+            rows.extend(labels[i:] + labels[:i] for i in offsets)
+        return shuffled(rng, rows)
+
+    orders = []
+    for ss, tl2, reverse in zip(leading_orders(items[:4]), leading_orders(items[4:]),
+                                shuffled(rng, [True, False] * 9), strict=True):
+        row = ss + tl2[::-1]
+        orders.extend((row[::-1], row) if reverse else (row, row[::-1]))
+    return orders
+
+
+def schedule(stage, *, kmeans=False):
     """Each measurement ID belongs to one figure only. No shared samples."""
     if stage not in ("pilot", "study", "diagnostic", "smoke"):
         raise ValueError(stage)
@@ -77,15 +115,20 @@ def schedule(stage):
                                  experiment=EXPERIMENT[figure], figure=figure, mode=mode(figure),
                                  app=app, workers=workers, engine=engine, rep=rep, position=position))
 
-    for f, items in FIGURES.items():
-        if stage == "diagnostic" and f < 6:
+    apps = ("kmeans",) if kmeans else APPS
+    figures = KMEANS_FIGURES if kmeans else FIGURES
+    for f, items in figures.items():
+        if stage == "diagnostic" and f not in ((9, 10) if kmeans else (6, 7)):
             continue
+        grouped = kmeans and f in VG_FIGURES
+        shuffle = shuffled_vg if grouped else shuffled
         if stage != "study":
-            emit(f, stage, 1, shuffled(rng, APPS), {a: shuffled(rng, items) for a in APPS})
+            emit(f, stage, 1, shuffled(rng, apps), {a: shuffle(rng, items) for a in apps})
             continue
         for r in range(1, 4):
-            emit(f, "warm", r, shuffled(rng, APPS), {a: shuffled(rng, items) for a in APPS})
-        orders = {a: balanced(rng, items) for a in APPS}
-        for rep, apps in enumerate(balanced(rng, APPS), 1):
-            emit(f, "study", rep, apps, {a: order[rep-1] for a, order in orders.items()})
+            emit(f, "warm", r, shuffled(rng, apps), {a: shuffle(rng, items) for a in apps})
+        balance = balanced_vg if grouped else balanced
+        orders = {a: balance(rng, items) for a in apps}
+        for rep, app_order in enumerate(balanced(rng, apps), 1):
+            emit(f, "study", rep, app_order, {a: order[rep-1] for a, order in orders.items()})
     return rows

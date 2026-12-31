@@ -1,6 +1,7 @@
 # 論文用の STAMP 評価
 
-[測定仕様](../../plan/paper_eval.md)の8アプリ・336条件を1系列として扱う。
+[測定仕様](../../plan/paper_eval.md)の8アプリ・336条件を第4系列とし、
+K-means の部分再測定と版共有の比較を第5系列として保存する。
 変更時の[レビューと計算量の見積り](review.md)を併記した。
 短い動作確認、全条件での最大規模の予備測定、特殊化の診断、本測定の順に実行する。
 [従来の4アプリ](../stamp/README.md)の予定表、バイナリ、測定値は使わない。
@@ -45,7 +46,60 @@ python3 -B -m unittest discover -s bench
 実験中は他の作業と定期監視を止める。各セッションの前後でカーネルログと環境を記録する。
 終了後の復帰手順は [HX90 手順の第6節](../hx90.md#6-ubuntu-の標準設定に戻す)を参照。
 
-## 検査、短縮実行、再開
+## 第5系列の実行
+
+第4系列のデータを保持したまま、専用起動で下記を実行する。
+測定用の Rust ソースをコミットしてから両ビルドを作る。
+時計の検査、再開、打切り、保存と最終化には下記の共通手順を使う。
+収集時は再開や調査記録の追加でも `--kmeans` を指定する。
+再集計と最終化では保存した予定表の種別を読み取る。
+
+```sh
+set -eu
+python3 -B -m bench.paper.inputs
+cargo +stable test --locked -p stm-bench --bin paper --features vg-diagnostic
+sh bench/paper/build.sh vg-normal
+sh bench/paper/build.sh vg-diagnostic
+python3 -B bench/hx90.py check --expect-clocksource hpet
+mkdir -p results
+run=$(mktemp -d results/paper-kmeans-XXXXXXXX)
+out="$run/publication"
+python3 -B -m bench.paper.audit "$run" --kmeans
+python3 -B -m bench.paper.audit "$run" --kmeans --diagnostic
+python3 -B -m bench.paper.runner smoke "$run" --kmeans
+python3 -B -m bench.paper.report smoke "$run" "$run/smoke-report"
+python3 -B -m bench.paper.report smoke "$run" "$run/smoke-report" --check
+python3 -B -m bench.paper.runner pilot "$run" --kmeans
+python3 -B -m bench.paper.runner freeze "$run" --kmeans
+for stage in pilot diagnostic study
+do
+    if [ "$stage" != pilot ]; then
+        python3 -B -m bench.paper.runner "$stage" "$run" --kmeans --progress 20
+    fi
+    python3 -B -m bench.paper.report "$stage" "$run" "$out/$stage"
+    python3 -B -m bench.paper.report "$stage" "$run" "$out/$stage" --check
+done
+```
+
+通常版の固有の実行条件は49通り、診断版は16通りである。監査では実行条件が同じものを
+1回ずつ検査する。通常版の本測定は55条件を独立に測る。予定表の `figure` 列で1・2・4・5は
+第4系列と同じ構成である。3・8は7・1並列の取引計測、9・10は7・1並列のタスク計測である。
+各 STM の版共有4構成を連続実行し、36周の各実行位置に各構成が9回現れるようにする。
+診断は9・10の構成を各1周測る。通常版で診断機能が無効であることを依存先まで検査する。
+
+[検査処理](kmeans_checks.py)で入力、各反復の所属変更数、最終件数、誤差、要求数と版の構成を調べる。
+診断の `conflict_*` 5列の合計をワーカー別に全競合中止数と照合する。
+TL2 では時計 CAS の試行数が検証開始数と時計予約失敗数の和になることも検査する。
+`lock_cas_attempts` は時計分を除いたロックの CAS 試行数である。
+既読版の再検証数は TL2 でロック取得時に保存した版との照合も含む。
+
+`comparisons.csv` の `rlar_over_vg` は RLAR が基準、VG が対象。
+完走した反復の共通集合から、時間比は基準÷対象、競合中止数と試行数の
+`*_target_over_reference_*` は対象÷基準を求める。比の計算では分母ゼロを除き、
+減少・同値・増加の件数にはゼロ同士も含める。`conflict_reduction` は対応する全反復を合計し、
+両側で同じ完了数を確認した上で（基準の中止数－対象の中止数）÷基準の中止数を求めた値である。
+
+## 全8アプリの検査、短縮実行、再開
 
 ```sh
 python3 -B bench/hx90.py check --expect-clocksource hpet
