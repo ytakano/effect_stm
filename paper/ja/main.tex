@@ -2,7 +2,7 @@
 \begin{document}
 \thispagestyle{plain}
 \begin{center}
-  {\color{accent}\sffamily\small EffectSTM \quad 論文草稿 \quad 2026年12月31日\par}
+  {\color{accent}\sffamily\small EffectSTM \quad 論文草稿 \quad 2027年1月1日\par}
   \vspace{5pt}
   {\color{ink}\sffamily\bfseries\LARGE Rust 向け STM ライブラリ EffectSTM の設計と評価\par}
   \vspace{4pt}
@@ -15,17 +15,19 @@
 同じ記述から共有データの読書きを解析し，事前コンパイル（AOT）時に実行コードを最適化する．
 この解析を活用する STM アルゴリズムとして，共有時計を使わない SS-STM を提案する．
 取引冒頭で静的に特定できる読取り先の版を先読みし，各値を読んだ直後に版を照合して既読集合の再検証を省く．
-さらに，全取引の書込みを解析し，常に一緒に更新するセルに一つの版を割り当てる自動版共有を提案する．一部のセルだけを読む取引も許す．
-STAMP の8アプリを移植し，7ワーカーで評価した．単一の Mutex と比べ，SS-STM で取引時間の中央値が短かったのは1本だが，タスク完了時間の中央値は6本で短かった．
-Bayes では版の先読みだけを有効にすると，1試行あたりの既読版の再検証数が52.4\%減ったが，取引時間の中央値は変わらなかった．
-K-means では版共有なしに比べ，取引時間の中央値が SS-STM で46.9\%，TL2 で13.0\%短縮した．
+さらに，全取引の書込みを解析し，常に一緒に更新するセルに一つの版を割り当てる自動版共有（VG）を提案する．
+一部のセルだけを読む取引があっても，更新時のロックをまとめられる．
+STAMP の8アプリを移植して7並列で評価した．単一の Mutex と比べ，SS-STM で取引時間の中央値が短かったのは1本，タスク完了時間の中央値が短かったのは6本だった．
+K-means では，セルごとに版を持つ場合に比べ，VG で取引時間の中央値が SS-STM で52.9\%，TL2 で16.1\%短縮した．
+常に一緒にアクセスするセルをまとめる既存手法 RLAR と比べても，VG では完了要求あたりの競合中止数が
+それぞれ7.1\%，27.6\%減少し，タスク完了時間の中央値は4.9\%，1.9\%短縮した．
 \end{abstract}
 
 \input{introduction}
+\clearpage
 \input{method}
 \input{performance}
 \input{optimizations}
 \input{discussion}
 \input{references}
-\input{appendix}
 \end{document}

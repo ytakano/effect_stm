@@ -190,7 +190,8 @@
         -20,
         0,
         20,
-        40
+        40,
+        60
       ]
     }
   ],
@@ -240,7 +241,7 @@
       ]
     },
     {
-      "metric": "paired_task_increase",
+      "metric": "paired_task_change",
       "apps": [
         "kmeans",
         "intruder"
@@ -248,11 +249,12 @@
       "unit": "%",
       "ticks": [
         0,
-        2.5,
-        5,
-        7.5,
+        2,
+        4,
+        6,
+        8,
         10,
-        12.5
+        12
       ]
     }
   ],

@@ -8,8 +8,8 @@ export MPLCONFIGDIR ?= $(abspath ../../target/paper-mpl)
 export TZ := UTC
 export SOURCE_DATE_EPOCH ?= $(shell cat data/SOURCE_DATE_EPOCH)
 TEXFLAGS := -interaction=nonstopmode -halt-on-error -file-line-error -output-directory=$(OUT)
-PLOT := $(PYTHON) -B -m bench.paper.plot paper/ja/data/study
-TABLES := $(PYTHON) -B -m bench.paper.tables paper/ja/data paper/ja/tables
+PLOT := $(PYTHON) -B -m bench.paper.plot --publication paper/ja/data
+TABLES := $(PYTHON) -B -m bench.paper.tables --publication paper/ja/data paper/ja/tables
 
 .PHONY: all pdf compile regenerate figures tables check check-pdf
 all: pdf
