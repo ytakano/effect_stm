@@ -1,0 +1,34 @@
+\input{preamble}
+\begin{document}
+\thispagestyle{plain}
+\begin{center}
+  {\color{accent}\sffamily\small EffectSTM \quad 評価論文草稿 \quad 2026年12月31日\par}
+  \vspace{5pt}
+  {\color{ink}\sffamily\bfseries\LARGE 取引時間と並列タスクの完了時間\par}
+  \vspace{4pt}
+  {\sffamily\large STAMP の8アプリケーションによる SS-STM の評価\par}
+\end{center}
+
+\begin{abstract}
+Rust の処理系 EffectSTM で，ソフトウェア・トランザクショナル・メモリ（STM）の
+1要求の速さが，アプリケーション全体の速さにどう関係するかを調べた．
+STAMP の8アプリを移植し，固定した最大規模の入力で336条件を各36回測定した．
+7ワーカーで SS-STM の取引時間の中央値が単一の Mutex を下回ったのは Yada のみだった．
+一方，99.9パーセンタイルは全8本で短く，タスク完了時間の中央値は6本で短かった．
+例えば Genome の取引時間の中央値は SS-STM が130\,ns，Mutex が90\,nsで，
+完了時間の中央値はそれぞれ31.82\,ms，118.67\,msだった．
+K-means では一緒に更新するセルの版をまとめると，SS-STM の取引時間の中央値は
+1,393.5\,nsから740.5\,nsに縮んだ．同じアプリで複数キーの要求委譲は競合率を下げたが，
+完了時間を約11\%延ばした．本測定12,096周のうち31周は再投入上限で未完了となった．
+これらはすべて Vacation の2方式で生じ，時間の比較は双方が完了した反復に限定した．
+\end{abstract}
+
+\input{introduction}
+\input{method}
+\input{outcomes}
+\input{performance}
+\input{optimizations}
+\input{discussion}
+\input{references}
+\input{appendix}
+\end{document}
