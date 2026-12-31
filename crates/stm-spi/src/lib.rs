@@ -184,6 +184,9 @@ pub struct Counters {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SpecializationDetails {
     pub attempts: u64,
+    /// TL2 clock CAS attempts (including lost races), also in the total CAS count.
+    #[cfg(feature = "clock-cas")]
+    pub clock_cas_attempts: u64,
     /// Attempts that collected at least one version in the prefix pass.
     pub prefetches: u64,
     pub prefetched_words: u64,

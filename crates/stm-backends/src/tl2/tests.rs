@@ -140,6 +140,11 @@ fn intervening_commits_at_read_lock_clock_and_validation_boundaries() {
     tx.write(0, 99).unwrap();
     assert_eq!(tx.commit(), Err(Fault::Conflict(WriteLock)));
     state(&STORE, &scratch, 2, [1, 2], [2, 4]);
+    #[cfg(feature = "clock-cas")]
+    assert_eq!(
+        scratch.counts.specialization().unwrap().clock_cas_attempts,
+        0
+    );
     assert_eq!(
         Tl2WithCounters::take_counters(&mut scratch),
         counts(2, 0, 1)
@@ -151,6 +156,11 @@ fn intervening_commits_at_read_lock_clock_and_validation_boundaries() {
     tx.write(0, 99).unwrap();
     assert_eq!(tx.commit(), Err(Fault::Conflict(ClockReservation)));
     state(&STORE, &scratch, 3, [1, 3], [2, 6]);
+    #[cfg(feature = "clock-cas")]
+    assert_eq!(
+        scratch.counts.specialization().unwrap().clock_cas_attempts,
+        1
+    );
     assert_eq!(
         Tl2WithCounters::take_counters(&mut scratch),
         counts(2, 0, 0)
@@ -163,6 +173,11 @@ fn intervening_commits_at_read_lock_clock_and_validation_boundaries() {
     tx.write(0, 99).unwrap();
     assert_eq!(tx.commit(), Err(Fault::Conflict(Validation)));
     state(&STORE, &scratch, 5, [1, 4], [2, 10]);
+    #[cfg(feature = "clock-cas")]
+    assert_eq!(
+        scratch.counts.specialization().unwrap().clock_cas_attempts,
+        1
+    );
     assert_eq!(
         Tl2WithCounters::take_counters(&mut scratch),
         counts(2, 1, 1)
@@ -265,6 +280,12 @@ fn exhaustion_allows_reads_and_never_wraps_or_leaks_a_lock() {
             };
             assert_eq!(result, Err(Fault::VersionExhausted));
             state(&store, &scratch, limit, values, locks);
+            // Only the first of these two attempts reached the clock CAS.
+            #[cfg(feature = "clock-cas")]
+            assert_eq!(
+                scratch.counts.specialization().unwrap().clock_cas_attempts,
+                1
+            );
             assert_eq!(
                 Tl2WithCounters::take_counters(&mut scratch),
                 counts(4, 1, 1)

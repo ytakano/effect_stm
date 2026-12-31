@@ -61,6 +61,8 @@ pub(super) fn reserve<H: Observer>(
     }
     let wv = current + 1;
     counts.cas();
+    #[cfg(feature = "clock-cas")]
+    counts.count(|d| &mut d.clock_cas_attempts);
     version::cas::<H>(clock, current, wv)
         .map_err(|_| Fault::Conflict(ConflictReason::ClockReservation))?;
     Ok(wv)
