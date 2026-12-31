@@ -35,8 +35,7 @@
   ],
   "figures": {
     "1": {
-      "height_pt": 78,
-      "median_labels": true
+      "focus": true
     },
     "2": {
       "height_pt": 87

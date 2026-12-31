@@ -18,13 +18,16 @@ Yada の細分化回数は419,944～423,310の範囲で変化した．いずれ�
 
 \subsection{7並列の取引時間}
 \label{sec:tx}
-図\ref{fig:1}，表\ref{tab:relative}に9方式の比較を示す．8種類の STM で SS-STM の中央値が
+図\ref{fig:1}は方式ごとに完了周の全要求を統合した分布，表\ref{tab:relative}は対応する反復での中央値の比を示す．
+8種類の STM のうち SS-STM の中央値が
 最も短かったのは Intruder，K-means，SSCA2，Yada だった．Vacation では2PLSF が331\,ns，
-SS-STM が341\,nsだった．Intruder の2PLSF は中央値が962.5\,ns，上ひげが59.58\,$\mu$sで，
-箱もひげも他の方式に比べて長い．
+SS-STM が341\,nsだった．Intruder では SS-STM と Mutex の中央値はともに110\,nsだが，
+第3四分位数はそれぞれ170\,nsと341\,nsだった．2PLSF の上ひげが59.58\,$\mu$sに達するため，
+この差を読み取れるよう図では取引時間の短い範囲を拡大した．
 
-\figdata{1}{7並列の取引時間．完了周の全要求を統合した推定値．Vacation の MV は7周，NOrec は34周，他は36周．
-SS は SS-STM，MV は Multiverse を表す．縦軸は行ごとに共通．最下段には中央値（ns）も示す．}
+\figdata{1}{7並列の取引時間（ns）．SS は SS-STM，MV は Multiverse．縦軸はアプリ別の線形目盛．
+予備測定を完走した各方式の中央値を並べ，その中央値の2倍を目盛に合わせて切り上げ，表示上限とした．
+上限を超えた中央値は $\blacktriangle$ と数値で示し（16条件），箱やひげの上部を省いた箇所に $\triangle$ を付けた（30条件）．}
 
 \resulttable{relative}{図1の対応する完了反復で，SS-STM の取引時間の中央値を各列の方式の中央値で割った値．
 1を下回ると SS-STM の方が短い．}{4pt}
