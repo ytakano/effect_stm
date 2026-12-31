@@ -105,6 +105,22 @@ def tabular(header, rows, *, left=1, groups=0, bands=()):
     return "\n".join([*lines, r"\bottomrule", r"\end{tabular*}", ""])
 
 
+def check_task_comparisons(main, pairs):
+    """Check the Figure 2 results published in CSV alongside the paper."""
+    for a in APPS:
+        for e, p in FIGURES[2]:
+            k = (2, a, e, p)
+            number(main[k].get("median"))
+            contrasts = ("scaling", "mutex_over_ss") if e == "ss" else ("scaling",)
+            for contrast in contrasts:
+                row = pairs.get((*k, contrast))
+                require(row is not None, f"missing {contrast} comparison {k}")
+                for field in ("speedup", "ratio_q1", "ratio_median", "ratio_q3", "faster", "ratio_pairs"):
+                    number(row[field])
+                if contrast == "scaling":
+                    number(row["efficiency"])
+
+
 def checked_inputs(data):
     study = data/"study"
     diag = data/"diagnostic"
@@ -123,6 +139,7 @@ def checked_inputs(data):
     grid = {(f, a, e, p) for f, cases in FIGURES.items() for a in APPS for e, p in cases}
     require(set(main) == grid and set(details) == {k for k in grid if k[0] in (6, 7)},
             "wrong study grid")
+    check_task_comparisons(main, pairs)
     valid = defaultdict(list)
     completed = {}
     for item, row in zip(schedule("study"), csv_rows(study/"observations.csv.gz"), strict=True):
@@ -265,32 +282,6 @@ def engine_tables(main):
     return tables
 
 
-def scaling_tables(main, pairs):
-    scaling, paired = [], []
-    for a in APPS:
-        for e in ("ss", "mutex"):
-            row = [NAMES[a] if e == "ss" else "", "SS" if e == "ss" else "Mutex"]
-            row.extend(fmt(main[2, a, e, p].get("median"), 2, 1e-6) for p in (1, 3, 5, 7))
-            for p in (3, 5, 7):
-                s = pairs[2, a, e, p, "scaling"]
-                row.extend([fmt(s["speedup"]), pct(s["efficiency"])])
-            scaling.append(row)
-        comparison = [pairs[2, a, "ss", p, "mutex_over_ss"] for p in (1, 3, 5, 7)]
-        last = comparison[-1]
-        paired.append([NAMES[a], *(fmt(r["speedup"], 3) for r in comparison),
-                       *(fmt(last[c], 3) for c in ("ratio_q1", "ratio_median", "ratio_q3")),
-                       f'{last["faster"]}/{last["ratio_pairs"]}'])
-    return {
-        "scaling": tabular(["アプリ", "方式", "$T_1$", "$T_3$", "$T_5$", "$T_7$",
-                            "$S_3$", "$E_3$", "$S_5$", "$E_5$", "$S_7$", "$E_7$"],
-                           scaling, left=2, groups=2,
-                           bands=((4, "完了時間 (ms)"), (2, "3並列"), (2, "5並列"), (2, "7並列"))),
-        "paired": tabular(["アプリ", "$p{=}1$", "$p{=}3$", "$p{=}5$", "$p{=}7$",
-                           "$Q_1$", "中央値", "$Q_3$", "SS短縮"], paired,
-                          bands=((4, "中央値の比"), (4, "7並列の反復別の比"))),
-    }
-
-
 def delegation_table(main):
     participation = []
     for a in APPS:
@@ -359,7 +350,7 @@ def specialization_tables(main, pairs, details):
 
 def render(data):
     main, pairs, details, valid, work = checked_inputs(data)
-    return (application_tables(main, pairs, valid) | scaling_tables(main, pairs)
+    return (application_tables(main, pairs, valid)
             | {"delegates": delegation_table(main)} | specialization_tables(main, pairs, details)
             | {"variation": variation_table(work)} | engine_tables(main))
 

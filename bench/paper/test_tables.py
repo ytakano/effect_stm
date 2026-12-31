@@ -119,7 +119,7 @@ class Tables(unittest.TestCase):
             out = render(base)
             self.assertEqual(set(out), {
                 "delegates", "engines1", "engines2", "hits", "latency", "limit", "one",
-                "paired", "relative", "scaling", "speed", "traits", "variation", "versions", "work",
+                "relative", "speed", "traits", "variation", "versions", "work",
             })
             self.assertIn("経路点数 & 182,136 & 182,136 & 182,136 & 182,136", out["variation"])
             self.assertIn("Yada & 領域候補の棄却回数 & 5 & 5 & 5 & 5", out["variation"])
@@ -131,10 +131,25 @@ class Tables(unittest.TestCase):
             self.assertIn("TL2 到達率", out["one"])
             self.assertEqual(out["work"].count("SS (1)"), len(APPS))
             self.assertEqual(out["hits"].count("TL2 (7)"), len(APPS))
-            self.assertIn("36/36", out["paired"])
             self.assertIn("16.67", out["versions"])
             self.assertIn("1.500", out["work"])
             self.assertIn(r"\cmidrule(lr){2-6}", out["speed"])
+            comparisons = tables["comparisons.csv"]
+            for contrast in ("scaling", "mutex_over_ss"):
+                row = next(r for r in comparisons if r["figure"] == 2 and r["app"] == "bayes"
+                           and r["workers"] == 7 and r["engine"] == "ss" and r["contrast"] == contrast)
+                with self.subTest(contrast=contrast):
+                    if contrast == "mutex_over_ss":
+                        self.assertEqual((row["faster"], row["ratio_pairs"]), (36, 36))
+                    export({"comparisons.csv": [r for r in comparisons if r is not row]}, base/"study")
+                    with self.assertRaisesRegex(ValueError, f"missing {contrast} comparison"):
+                        render(base)
+                    field = "efficiency" if contrast == "scaling" else "ratio_median"
+                    invalid = [r | {field: "-1"} if r is row else r for r in comparisons]
+                    export({"comparisons.csv": invalid}, base/"study")
+                    with self.assertRaisesRegex(ValueError, "invalid value"):
+                        render(base)
+            export({"comparisons.csv": comparisons}, base/"study")
             diagnostic["environment.json"]["binary"] = "a"
             export(diagnostic, base/"diagnostic")
             with self.assertRaisesRegex(ValueError, "diagnostic build"):
