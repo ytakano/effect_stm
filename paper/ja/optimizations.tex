@@ -1,6 +1,6 @@
-\section{静的解析と要求委譲の効果}
+\subsection{静的解析と要求委譲の効果}
 \label{sec:optimizations}
-\subsection{自動版共有}
+\subsubsection{自動版共有}
 図\ref{fig:3}と表\ref{tab:versions}に示すように，版語数の削減率は SSCA2 で，取引時間の短縮率は K-means で最大だった．
 K-means の取引時間の中央値は SS-STM で1,393.5\,nsから740.5\,nsに，TL2 で1,473.5\,nsから1,281.5\,nsに縮んだ．
 どちらも36組すべてで版を共有する方が短い．SS-STM では競合率が81.96\%から72.20\%に，
@@ -37,7 +37,7 @@ Vacation の TL2 では統合中央値が391\,nsから381\,nsに縮んだ．
 Genome，Intruder，Yada では共有できる組がなく，両方式で統合中央値は変わらなかった．
 
 \clearpage
-\subsection{適応的な要求委譲}
+\subsubsection{適応的な要求委譲}
 \label{sec:delegation}
 7並列の SS-STM で，直接実行だけを行う Direct と，委譲先を主キーだけで探す Single，追加のキーも使う Multi を比較した．
 8アプリすべてで，Single と Multi の取引時間の統合中央値は Direct と同じか，10〜20\,ns長かった．
@@ -76,7 +76,7 @@ Bayes では Multi が Direct より0.10\%短く，36組中20組で早く完了�
 Yada は参加しても加入はなく，残る5本は参加もなかった．
 そのうち Genome の完了時間の中央値は Direct で31.91\,ms，Multi で38.90\,msだった．参加判定や生成コードの違いも比較に含まれる．
 
-\subsection{特殊化による取引時間の変化}
+\subsubsection{特殊化による取引時間の変化}
 7並列で各構成を特殊化なしの Base と比べると，取引時間の統合中央値は64比較中17件で短縮し，
 39件で変わらず，8件で延びた（図\ref{fig:6}）．差があった25件のうち22件は10\,ns差だった．
 
@@ -97,7 +97,7 @@ Vacation では逆に1並列で10\,ns延び，7並列で10\,ns短縮した．
 \code{RetryLimit} 到達は要求ごとに1件と数え，1並列で0件，7並列で最大でも100万要求あたり2.5件だった
 （K-means の TL2，RO 単独）．再投入上限を使い切った要求はなかった．
 
-\subsection{診断で確認した処理と取引時間}
+\subsubsection{診断で確認した処理と取引時間}
 \label{sec:diagnostic}
 Labyrinth の TL2 では読取り登録とログ探索が減り，取引時間の中央値も短くなった．
 一方，Bayes の SS-STM では既読版の再検証が半分以下になっても，中央値は変わらなかった．
