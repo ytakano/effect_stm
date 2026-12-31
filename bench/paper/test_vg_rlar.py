@@ -26,6 +26,9 @@ def record(item):
         heads = dict(off=34, legacy=10, rlar=6, new=2)[variant]
         locks = 2560*heads + 60*(heads-1) + 858 + 5*p
         reads = 2560*34 + 850 + 5*p
+        prior = dict(off=561, legacy=45, rlar=15, new=1)[variant]
+        aggregate = dict(off=36, legacy=3, rlar=1, new=0)[variant]
+        checks = 2560*prior + 300*p*aggregate if ss else reads
         for i, w in enumerate(workers):
             writes = w["completed"] - 305
             registered = reads//p + int(i < reads % p)
@@ -37,8 +40,8 @@ def record(item):
                                     read_registrations=registered + (2705 if ss else 0),
                                     unlogged_reads=0 if ss else 2705, self_validations=0,
                                     cas_attempts=clock + locks//p + int(i < locks % p),
-                                    validations=writes, rechecked_versions=registered,
-                                    scans=registered*2))
+                                    validations=writes, rechecked_versions=checks//p+int(i < checks % p),
+                                    scans=registered*2+checks//p))
     t = dict(off=100, legacy=120, rlar=80, new=40)[variant]
     if item["phase"] != "measure":
         t = 300
@@ -215,8 +218,6 @@ class Comparison(unittest.TestCase):
             original = record(item)["row"]
             for field in ("clock_cas_attempts", "cas_attempts", "attempts", "scans",
                           "read_registrations", "unlogged_reads", "rechecked_versions"):
-                if backend == "ss" and field == "rechecked_versions":
-                    continue
                 row = deepcopy(original)
                 with self.subTest(field=field), self.assertRaises(ValueError):
                     if field == "scans":
@@ -224,3 +225,8 @@ class Comparison(unittest.TestCase):
                     else:
                         row["diagnostics"][0][field] += 1
                     vg.validate(item, row)
+            row = deepcopy(original)
+            w = row["diagnostics"][0]
+            w["rechecked_versions"] = w["scans"] + 1
+            with self.assertRaisesRegex(ValueError, "rechecks exceed scans"):
+                vg.validate(item, row)

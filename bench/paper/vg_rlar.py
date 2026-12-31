@@ -88,7 +88,9 @@ def diagnostic(item, row, counts):
     p = item["workers"]
     for w in row["diagnostics"]:
         require("rechecked_versions" in w and "validations" in w and "cas_attempts" in w
-                and "clock_cas_attempts" in w, "missing VG diagnostic")
+                and "clock_cas_attempts" in w and "read_registrations" in w
+                and "unlogged_reads" in w, "missing VG diagnostic")
+        require(w["rechecked_versions"] <= w["scans"], "rechecks exceed scans")
         require(0 <= w["clock_cas_attempts"] <= w["cas_attempts"]
                 and (w["clock_cas_attempts"] == 0 if ss else
                      w["validations"] <= w["clock_cas_attempts"] <= w["attempts"]),
@@ -101,7 +103,7 @@ def diagnostic(item, row, counts):
     required += (15*heads + 2)*(len(CHANGES)-1)
     updates = counts["completed"] - 61*p*len(CHANGES)
     extra = 34*counts["conflicts"]
-    require(required <= locks <= required + extra, "lock CAS accounting")
+    require(required <= locks <= required + (1+heads)*counts["conflicts"], "lock CAS accounting")
     require(data["validations"] >= updates and (ss or data["clock_cas_attempts"]
             <= updates + counts["conflicts"]), "update validations or TL2 reservations")
     # Contributions, claims and publishes always register their distinct
@@ -111,7 +113,18 @@ def diagnostic(item, row, counts):
     observed = data["read_registrations"] + data["unlogged_reads"]
     require(logged <= data["read_registrations"] and expected <= observed <= expected + extra
             and (not ss or not data["unlogged_reads"]), "logical read accounting")
-    require(data["scans"] > 0 and (ss or logged <= data["rechecked_versions"] <= logged + extra),
+    # No transaction starts with two directly addressable reads. SS checks
+    # each prior head once per new head. All reads of an update are covered
+    # by its locks. TL2 validates each logged read even for grouped locks.
+    if ss:
+        aggregate = {"off": 9, "legacy": 3, "rlar": 2, "new": 1}[item["variant"]]
+        cost = math.comb(heads+1, 2)
+        rechecks = (512*cost + 60*p*math.comb(aggregate, 2))*len(CHANGES)
+        extra = max(cost, math.comb(aggregate, 2))*counts["conflicts"]
+    else:
+        rechecks = logged
+    require(data["prefetches"] == 0 and data["scans"] > 0
+            and rechecks <= data["rechecked_versions"] <= rechecks + extra,
             "revalidation accounting")
     data.update(requests=counts["requests"], conflicts=counts["conflicts"], lock_cas_attempts=locks)
     for key in ("cas_attempts", "clock_cas_attempts", "lock_cas_attempts", "validations"):
