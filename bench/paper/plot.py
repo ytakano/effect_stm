@@ -26,18 +26,23 @@ LABELS = {
 
 
 class Summary(dict):
-    """Keep the box lookup unchanged and retain run counts even for missing boxes."""
+    """Keep the box lookup and the extra data used by the optional publication views."""
 
-    def __init__(self):
+    def __init__(self, observations=None):
         super().__init__()
+        self.observations = observations
         self.runs = {}
         self.grouping = {}
+        self.delegation = {4: {}, 5: {}}
 
 
 def table(path):
     with path.open(newline="") as src:
-        rows = list(csv.DictReader(src))
-    data = Summary()
+        return read_summary(csv.DictReader(src), path.with_name("observations.csv.gz"))
+
+
+def read_summary(rows, observations):
+    data = Summary(observations)
     for r in rows:
         f, p = int(r["figure"]), int(r["workers"])
         k = f, r["app"], r["engine"], p
@@ -50,6 +55,8 @@ def table(path):
         if f == 3:
             # Keep the original decimal medians and version layout for the optional comparison.
             data.grouping[r["app"], r["engine"]] = r
+        if f in data.delegation:
+            data.delegation[f][r["app"], r["engine"]] = r
         data[k] = None
         if complete:
             values = [float(r[name]) for name in ("lower", "q1", "median", "q3", "upper")]
@@ -287,6 +294,10 @@ def draw(f, data, decision, layout, output):
     if f == 3 and opts.get("version_grouping") is True:
         from .plot_grouping import draw_grouping
         return draw_grouping(data.grouping, output, WIDTH_MM)
+    if f in (4, 5) and opts.get("delegation") is True:
+        from .plot_delegation import draw_delegation
+        return draw_delegation(f, data.delegation[f], decision.get("inputs", {}), data.observations,
+                               output, WIDTH_MM)
 
     import matplotlib.pyplot as plt
     from matplotlib.ticker import FuncFormatter
