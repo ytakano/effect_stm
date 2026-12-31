@@ -72,8 +72,7 @@ class Delegation(unittest.TestCase):
                        dict(workers="1"), dict(mode="task"), dict(input_sha256="wrong"),
                        dict(calls="0"), dict(attempts="0"), dict(active="0"), dict(members="-1"),
                        dict(followers="5"), dict(members_rate="0.5"), dict(conflicts="0"),
-                       dict(p95="100"), dict(p999="7000"), dict(p99="Infinity"),
-                       dict(members="0", followers="0", members_rate="0")):
+                       dict(p95="100"), dict(p99="Infinity")):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 delegation.check_summary(4, rows | {key: rows[key] | change}, INPUTS)
         other = rows["yada", "single"]
@@ -111,25 +110,31 @@ class Delegation(unittest.TestCase):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, "inconsistent"):
                 delegation.paired_increases(rows | {key: rows[key] | change}, samples)
 
-    def test_fastest_annotation_requires_every_direct_run_to_win(self):
+    def test_paired_axis_covers_ties_reversals_and_large_changes(self):
         rows, samples = fixture(5)
         row = rows["kmeans", "single"]
         # Change an extreme observation while keeping both the median and total consistent.
-        for rep, duration in ((1, 101_000_000), (36, 153_000_000)):
+        for rep, duration in ((1, 101_000_000), (1, 98_000_000), (36, 153_000_000)):
             sample = next(s for s in samples if s["id"] == f"study-f5-kmeans-single-p7-r{rep:02}")
             new = sample | dict(elapsed_ns=str(duration), sum=str(duration))
             changed = dict(row, sum=str(int(row["sum"])-int(sample["elapsed_ns"])+duration))
             stream = (new if s is sample else s for s in samples)
-            with self.subTest(rep=rep), self.assertRaisesRegex(ValueError, "Direct not fastest or increase"):
-                delegation.paired_increases(rows | {("kmeans", "single"): changed}, stream)
+            changes = delegation.paired_increases(rows | {("kmeans", "single"): changed}, stream)
+            ticks = delegation.change_ticks(changes)
+            self.assertIn(0, ticks)
+            delta = changes["kmeans", "single"][rep-1]
+            self.assertEqual(delta, delegation.percent(duration-(100+rep)*10**6, (100+rep)*10**6))
+            self.assertLessEqual(ticks[0], delta)
+            self.assertGreaterEqual(ticks[-1], delta)
+            self.assertLessEqual(len(ticks), 7)
 
     def test_dot_positions_preserve_percentages_and_refuse_row_overflow(self):
-        points = list(zip(*delegation.swarm([5, 5, 5, 6]), strict=True))
+        points = list(zip(*delegation.swarm([5, 5, 5, 6], [0, 12.5]), strict=True))
         self.assertEqual([x for x, _ in points[:3]], [101+368*5/12.5]*3)
         for i, point in enumerate(points):
             self.assertTrue(all(math.dist(point, prev) > 3.14 for prev in points[:i]))
         with self.assertRaisesRegex(ValueError, "exceed"):
-            delegation.swarm([5]*36)
+            delegation.swarm([5]*36, [0, 12.5])
 
     def test_layout_routes_both_figures_with_exact_rows_and_observations_path(self):
         data = plot.Summary("observations.csv.gz")

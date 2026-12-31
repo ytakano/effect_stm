@@ -4,6 +4,7 @@ import csv
 import json
 import math
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from .schedule import APPS, FIGURES, NAMES, mode
 from .stats import require
@@ -40,6 +41,14 @@ class Summary(dict):
 def table(path):
     with path.open(newline="") as src:
         return read_summary(csv.DictReader(src), path.with_name("observations.csv.gz"))
+
+
+def publication_data(selected):
+    """Use the same source for the boxes, pilot axes and paired task observations."""
+    rows = (selected.main[f, a, e, p] for f, cases in FIGURES.items()
+            for a in APPS for e, p in cases)
+    tasks = [r for r in selected.observations if r["figure"] == "5" and r["phase"] == "study"]
+    return read_summary(rows, tasks), selected.decision
 
 
 def read_summary(rows, observations):
@@ -357,6 +366,17 @@ def draw(f, data, decision, layout, output):
     return decisions
 
 
+def render_all(data, decision, layout, output):
+    output.mkdir(parents=True, exist_ok=True)
+    # A failed axis or label check must not leave a partially updated figure set.
+    with TemporaryDirectory(dir=output) as directory:
+        tmp = Path(directory)
+        scales = {f: draw(f, data, decision, layout, tmp/f"figure{f}.pdf") for f in FIGURES}
+        (tmp/"axes.json").write_text(json.dumps(scales, indent=2, ensure_ascii=False)+"\n")
+        for path in tmp.iterdir():
+            path.replace(output/path.name)
+
+
 def main():
     import matplotlib
     matplotlib.use("Agg")
@@ -365,13 +385,18 @@ def main():
     cli.add_argument("data", type=Path)
     cli.add_argument("output", type=Path)
     cli.add_argument("--layout", type=Path)
+    cli.add_argument("--publication", action="store_true",
+                     help="read the selected comparisons under the publication data root")
     args = cli.parse_args()
-    data = table(args.data/"summary.csv")
-    decision = json.loads((args.data/"decision.json").read_text())
+    if args.publication:
+        from .publication import checked
+        data, decision = publication_data(checked(args.data))
+    else:
+        require(not (args.data.parent/"selection.csv").exists(), "use --publication on the data root")
+        data = table(args.data/"summary.csv")
+        decision = json.loads((args.data/"decision.json").read_text())
     layout = json.loads(args.layout.read_text()) if args.layout else {}
-    args.output.mkdir(parents=True, exist_ok=True)
-    scales = {f: draw(f, data, decision, layout, args.output/f"figure{f}.pdf") for f in FIGURES}
-    (args.output/"axes.json").write_text(json.dumps(scales, indent=2, ensure_ascii=False)+"\n")
+    render_all(data, decision, layout, args.output)
 
 
 if __name__ == "__main__":

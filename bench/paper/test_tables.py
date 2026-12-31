@@ -10,10 +10,44 @@ from . import test_report, test_stats
 from .report import export, summarize
 from .schedule import APPS, FIGURES, NAMES, schedule
 from .tables import (NA, check_specialization, delegation_table, engine_tables, fmt, render,
-                     tabular, us, variation_records, variation_table)
+                     tabular, us, variation_records, variation_table, vg_tables)
 
 
 class Tables(unittest.TestCase):
+    def test_vg_keep_measurement_modes_and_pair_directions_separate(self):
+        from .test_check_kmeans import fixture
+
+        def tables(stage):
+            plan = schedule(stage, kmeans=True)
+            return summarize({i: dict(fixture(item), ordinal=i) for i, item in enumerate(plan)},
+                             {}, stage, kmeans=True)
+
+        def index(rows, comparison=False):
+            return {(r["figure"], r["app"], r["engine"], r["workers"],
+                     *((r["contrast"],) if comparison else ())): {k: str(v) for k, v in r.items()}
+                    for r in rows if not r["engine"].endswith("-legacy")}
+
+        study = tables("study")
+        main = index(study["summary.csv"])
+        pairs = index(study["comparisons.csv"], True)
+        details = index(tables("diagnostic")["diagnostics.csv"])
+        main[9, "kmeans", "ss", 7]["median"] = "2222099999"
+        result = vg_tables(main, pairs, details)
+        self.assertIn(r"VG & 36 & 0.513 & 0.513 & 0.513 & 0.513 & 36 & 2.222", result["vgtimes"])
+        self.assertIn(" & 36 & 0 & 0 & 36 & 0.333 & 0.333 & 0.333 & 1.000", result["vgpairs"])
+        self.assertEqual(result["vgcosts"].count(" & RLAR & "), 2)
+        self.assertNotIn("legacy", "".join(result.values()))
+        vg = main[9, "kmeans", "ss", 7]
+        vg.update(complete="35", requests=str(35*5445506))
+        c = pairs[9, "kmeans", "ss", 7, "rlar_over_vg"]
+        c.update(pairs="35", conflicts_target_over_reference_pairs="0",
+                 attempts_target_over_reference_pairs="35", fewer="0", more="35")
+        result = vg_tables(main, pairs, details)
+        self.assertIn(r"0 & 0 & 35 & 0 & \na & \na & \na & 1.000", result["vgpairs"])
+        c["reference"] = "ss-all"
+        with self.assertRaisesRegex(ValueError, "incomplete comparison"):
+            vg_tables(main, pairs, details)
+
     def test_engine_appendix_order_units_missing_and_mutex(self):
         main = {(1, app, e, p): dict(complete="35", median="1234", mean="1500", p99="2000",
                                      p999="3456", conflict_rate=".0123",

@@ -382,11 +382,84 @@ def specialization_table(pairs, details):
                    bands=((3, "診断版（1試行あたり）"), (2, "通常版（36周）")))
 
 
-def render(data):
-    main, pairs, details, valid, work = checked_inputs(data)
+def publication_inputs(data, selected):
+    main, pairs = selected.main, selected.pairs
+    check_task_comparisons(main, pairs)
+    details = {k: r for k, r in selected.details.items() if k[0] in (6, 7)}
+    medians = defaultdict(dict)
+    for r in selected.observations:
+        k = key(r)
+        if k in details and r["phase"] == "study" and r["status"] == "complete":
+            medians[k][int(r["rep"])] = number(r["median"])
+    check_specialization(main, pairs, details, medians)
+    work = variation_records(selected.completed.copy(), csv_rows(data/"study"/"quality.csv.gz"))
+    return main, pairs, details, selected.valid, work
+
+
+def per_request(row, field):
+    requests = int(row.get("requests") or 0)
+    return fmt(Decimal(row[field])/requests, 3) if requests else NA
+
+
+def vg_tables(main, pairs, details):
+    """Separate wall-clock runs from timed transactions and diagnostic passes."""
+    times, matched, costs = [], [], []
+    for p, tx, task in ((7, 3, 9), (1, 8, 10)):
+        for e, label, off in (("ss", "SS-STM", "ss-all"), ("tl2", "TL2", "tl2-both")):
+            for variant, name in ((off, "セル別"), (e+"-rlar", "RLAR"), (e, "VG")):
+                k = (task, "kmeans", variant, p)
+                t, w, d = main[tx, *k[1:]], main[k], details[k]
+                require(all(int(r.get("requests") or 0) == int(r["complete"])*int(d["requests"])
+                            for r in (t, w)) and int(d["conflict_begin"]) == 0,
+                        f"unexpected VG work {k}")
+                require(p != 1 or all(int(r.get("conflicts") or 0) == 0 for r in (t, w, d)),
+                        f"unexpected single-worker conflict {k}")
+                times.append([str(p) if variant == off else "", label if variant == off else "", name,
+                              count(t["complete"]), *(us(t.get(c)) for c in ("median", "mean", "p95", "p99")),
+                              count(w["complete"]), fmt(w.get("median"), 3, "1e-9"), per_request(w, "conflicts"),
+                              fmt(w.get("attempts_per_completion"), 3), fmt(w.get("conflict_rate"), 2, 100)])
+                if p == 7:
+                    costs.append([label if variant == off else "", name, *(per_request(d, c) for c in
+                                  ("lock_cas_attempts", "clock_cas_attempts", "rechecked_versions",
+                                   "conflict_read", "conflict_validation", "conflict_write",
+                                   "conflict_clock"))])
+            if p == 7:
+                for f, kind in ((task, "完了"), (tx, "取引")):
+                    c = pairs[f, "kmeans", e, p, "rlar_over_vg"]
+                    n, defined = int(c["pairs"]), int(c["conflicts_target_over_reference_pairs"])
+                    require(c["reference"] == e+"-rlar" and 0 <= defined <= n <= 36
+                            and int(c["attempts_target_over_reference_pairs"]) == n
+                            and sum(int(c[h]) for h in ("fewer", "tied", "more")) == n,
+                            f"incomplete comparison {f} {e}")
+                    matched.append([label if f == task else "", kind,
+                                    *(fmt(c[s+"_per_completion"], 3) for s in ("reference", "target")),
+                                    *(count(c[h]) for h in ("fewer", "tied", "more")), count(defined),
+                                    *(fmt(c[m+"_target_over_reference_"+q], 3) if size else NA
+                                      for m, size in (("conflicts", defined), ("attempts", n))
+                                      for q in ("q1", "median", "q3"))])
+    return {
+        "vgtimes": tabular(["並列", "方式", "構成", "周", "中央値", "平均", "p95", "p99",
+                            "周", "秒", "中止", "試行", r"競合\%"], times, left=3, groups=3,
+                           bands=((5, r"取引時間（$\mu$s）"), (5, "タスク計測"))),
+        "vgpairs": tabular(["方式", "計時", "RLAR", "VG", "減", "同", "増",
+                            "$n$", "25", "50", "75", "25", "50", "75"], matched, left=2, groups=2,
+                           bands=((2, "中止／要求"), (3, "組数"), (4, "中止数比"), (3, "試行数比"))),
+        "vgcosts": tabular(["方式", "構成", "ロック", "時計", "再検証", "読取り", "検証", "書込み", "時計"],
+                           costs, left=2, groups=3,
+                           bands=((2, "CAS 試行"), (1, "既読版"), (4, "競合による中止"))),
+    }
+
+
+def render(data, selected=None):
+    if selected is None:
+        main, pairs, details, valid, work = checked_inputs(data)
+        vg = {}
+    else:
+        main, pairs, details, valid, work = publication_inputs(data, selected)
+        vg = vg_tables(main, pairs, selected.details)
     return (application_tables(main, pairs, valid)
             | {"delegates": delegation_table(main), "work": specialization_table(pairs, details)}
-            | {"variation": variation_table(work)} | engine_tables(main))
+            | {"variation": variation_table(work)} | engine_tables(main) | vg)
 
 
 def run():
@@ -394,8 +467,16 @@ def run():
     cli.add_argument("data", type=Path)
     cli.add_argument("output", type=Path)
     cli.add_argument("--check", action="store_true")
+    cli.add_argument("--publication", action="store_true",
+                     help="use the selected comparisons and verify the source index")
     args = cli.parse_args()
-    tables = render(args.data)
+    selected = None
+    if args.publication:
+        from .publication import checked
+        selected = checked(args.data)
+    else:
+        require(not (args.data/"selection.csv").exists(), "use --publication on the data root")
+    tables = render(args.data, selected)
     if not args.check:
         args.output.mkdir(parents=True, exist_ok=True)
     for name, tex in tables.items():

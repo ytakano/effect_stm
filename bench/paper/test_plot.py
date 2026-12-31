@@ -3,6 +3,8 @@ import math
 import unittest
 from decimal import Decimal
 from importlib.util import find_spec
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from . import plot, plot_grouping
@@ -12,6 +14,36 @@ from .schedule import APPS, FIGURES, NAMES, mode
 
 
 class VersionGrouping(unittest.TestCase):
+    def test_failed_render_does_not_mix_the_old_and_new_figures(self):
+        output = Path(self.enterContext(TemporaryDirectory()))
+        (output/"figure1.pdf").write_bytes(b"original")
+
+        def draw_one(f, data, decision, layout, path):
+            path.write_bytes(b"new")
+            if f == 3:
+                raise ValueError("bad axes")
+
+        with patch.object(plot, "draw", side_effect=draw_one), self.assertRaisesRegex(ValueError, "bad axes"):
+            plot.render_all(None, {}, {}, output)
+        self.assertEqual(list(output.iterdir()), [output/"figure1.pdf"])
+        self.assertEqual((output/"figure1.pdf").read_bytes(), b"original")
+
+    def test_publication_selects_only_original_plot_grid_and_task_observations(self):
+        selected = Mock()
+        selected.main = {(f, a, e, p): dict(figure=str(f), app=a, engine=e, workers=str(p),
+                                          mode=mode(f), complete="36", planned="36",
+                                          lower=1, q1=2, median=3, q3=4, upper=5)
+                         for f, cases in FIGURES.items() for a in APPS for e, p in cases}
+        selected.main[3, "kmeans", "ss-rlar", 7] = {}
+        selected.main[9, "kmeans", "ss", 7] = {}
+        selected.observations = [{"figure": f, "phase": phase}
+                                 for f in ("4", "5", "9") for phase in ("warm", "study")]
+        data, decision = plot.publication_data(selected)
+        self.assertIs(decision, selected.decision)
+        self.assertEqual(len(data), 336)
+        self.assertEqual(len(data.grouping), 32)
+        self.assertEqual(data.observations, [{"figure": "5", "phase": "study"}])
+
     def setUp(self):
         self.rows = {}
         for app, count in zip(APPS, (1, 0, 0, 5, 4, 2, 3, 0), strict=True):

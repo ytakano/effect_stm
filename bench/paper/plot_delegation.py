@@ -15,9 +15,6 @@ LABELS = ("Direct", "Single", "Multi")
 SHOWN = {4: ["kmeans"], 5: ["kmeans", "intruder"]}
 REPS = range(1, 37)
 QUANTILES = ("median", "p95", "p99", "p999")
-CONFLICTS = [0, 20, 40, 60, 80]
-LATENCY = [0, 2, 4, 6]
-INCREASE = [0, 2.5, 5, 7.5, 10, 12.5]
 DOT_START, DOT_SPAN = 101, 368
 
 
@@ -63,14 +60,12 @@ def check_summary(f, rows, inputs):
                 and int(row["incomplete"]) == 0, f"wrong inputs or incomplete study for {a} {e}")
         c = counters(row)
         require(int(row["n"]) == (len(REPS) if f == 5 else c["requests"]), "wrong sample count")
-        if e != "ss":
-            require(bool(c["members"]) == (a in SHOWN[f]), f"unexpected delegated calls for {a} {e}")
-        if a in SHOWN[f]:
-            require(percent(c["conflicts"], c["attempts"]) <= CONFLICTS[-1], "conflicts out of range")
+        if e != "ss" and a not in SHOWN[f]:
+            require(not c["members"], f"unexpected delegated calls for {a} {e}")
         if f == 4:
             times = [Decimal(row[k])/1000 for k in QUANTILES]
-            require(all(t.is_finite() and t > 0 for t in times) and times == sorted(times)
-                    and (a not in SHOWN[f] or times[-1] < 7), "invalid or out-of-range latency")
+            require(all(t.is_finite() and t > 0 for t in times) and times == sorted(times),
+                    "invalid latency")
 
 
 def paired_increases(rows, observations):
@@ -90,8 +85,6 @@ def paired_increases(rows, observations):
         elapsed = int(r["elapsed_ns"])
         require(elapsed > 0 and elapsed == int(r["sum"]) and int(r["n"]) == 1, "invalid duration")
         c = counters(r)
-        if e != "ss":
-            require(bool(c["members"]) == (a in SHOWN[5]), "unexpected task run delegation")
         durations[key][rep] = elapsed
         totals[key].update(c)
     for key, row in rows.items():
@@ -104,19 +97,34 @@ def paired_increases(rows, observations):
     for a in SHOWN[5]:
         direct = durations[a, "ss"]
         for e in ENGINES[1:]:
-            sample = [percent(durations[a, e][i] - direct[i], direct[i]) for i in REPS]
-            require(min(sample) > 0 and max(sample) < INCREASE[-1],
-                    f"Direct not fastest or increase out of range for {a} {e}")
-            changes[a, e] = sample
+            changes[a, e] = [percent(durations[a, e][i] - direct[i], direct[i]) for i in REPS]
     return changes
 
 
-def swarm(sample):
+def change_ticks(changes):
+    """Include zero and both extreme paired differences."""
+    values = [float(x) for sample in changes.values() for x in sample]
+    low, high = min(0, min(values)), max(0, max(values))
+    span = max(1., high-low)
+    for factor in (1, 2, 2.5, 5, 10):
+        step = factor * 10**math.floor(math.log10(span/5))
+        first = math.floor(low/step)
+        last = math.ceil(high/step)
+        if last-first <= 6:
+            return [i*step for i in range(first, max(first+1, last)+1)]
+    raise ValueError("invalid task changes")
+
+
+def position(value, ticks):
+    return DOT_START + (float(value)-ticks[0])*DOT_SPAN/(ticks[-1]-ticks[0])
+
+
+def swarm(sample, ticks):
     """Place dots without moving them along the percentage axis."""
     spacing = 3.15
     spots = []
     for value in sorted(sample):
-        x = DOT_START + float(value)*DOT_SPAN/INCREASE[-1]
+        x = position(value, ticks)
         choices = [0]
         for u, z in spots:
             if x-u < spacing:
@@ -154,9 +162,9 @@ class Chart:
         self.ax.add_patch(Rectangle((x, y), width, height, facecolor=face, edgecolor=edge,
                                     hatch=hatch, linewidth=.55, zorder=2))
 
-    def conflict_axis(self, start, span, bottom, size):
-        for tick in CONFLICTS:
-            x = start + span*tick/CONFLICTS[-1]
+    def conflict_axis(self, start, span, bottom, size, ticks):
+        for tick in ticks:
+            x = start + span*tick/ticks[-1]
             self.text(x, 24, str(tick), "center", size, color=MUTED)
             self.line(x, 33, x, bottom, RULE if tick else MUTED, .48 if tick else .7)
 
@@ -176,7 +184,7 @@ def share(row, field):
     return "—" if row["engine"] == "ss" else number(percent(row[field], row["calls"]))
 
 
-def transaction_chart(chart, rows):
+def transaction_chart(chart, rows, conflicts, latency):
     text, line, bar, w = chart.text, chart.line, chart.bar, chart.width
     data = [rows["kmeans", e] for e in ENGINES]
     text(3, 9, "K-means", size=10, weight="bold")
@@ -195,11 +203,11 @@ def transaction_chart(chart, rows):
             text(x, 44+22*i, share(row, field), "center", 8.8,
                  "bold" if field == "members" and i else "normal")
     text(332.5, 9, "Conflicts (% of attempts)", "center", 9.2, "bold")
-    chart.conflict_axis(223, 219, 99, 8.2)
+    chart.conflict_axis(223, 219, 99, 8.2, conflicts)
     for i, row in enumerate(data):
         y = 44+i*22
         rate = percent(row["conflicts"], row["attempts"])
-        dx = float(rate)*219/CONFLICTS[-1]
+        dx = float(rate)*219/conflicts[-1]
         bar(i, 223, y-5, dx, 10)
         text(227+dx, y, number(rate), weight="bold", size=8.4,
              bbox=dict(facecolor="white", edgecolor="none", pad=.35))
@@ -208,8 +216,9 @@ def transaction_chart(chart, rows):
     for i, x in enumerate((279, 351, 423)):
         bar(i, x, 114.7, 12, 8.6)
         text(x+16, 119, LABELS[i], size=8.6)
-    for tick in LATENCY:
-        y = 292-22.7*tick
+    scale = 143/latency[-1]
+    for tick in latency:
+        y = 292-scale*tick
         text(16, y, str(tick), "right", 8.4, color=MUTED)
         line(22, y, w-1, y, MUTED if not tick else RULE, .68 if not tick else .55)
     for j, (name, field) in enumerate(zip(("Median", "p95", "p99", "p99.9"), QUANTILES, strict=True)):
@@ -218,16 +227,16 @@ def transaction_chart(chart, rows):
         for i, row in enumerate(data):
             x = center+32*(i-1)
             value = Decimal(row[field])/1000
-            height = float(value)*22.7
+            height = float(value)*scale
             bar(i, x-12, 292-height, 24, height)
             text(x, 285-height, number(value, 3), "center", 8.3,
                  bbox=dict(facecolor="white", edgecolor="none", pad=.28))
     line(1, 318, w-1, 318, MUTED, .68)
-    text(3, 330, "Of the eight applications, only K-means delegated calls during the transaction timing runs.",
+    text(3, 330, "Participating calls can still complete locally. Delegated calls ran on another worker.",
          size=8.35, color=MUTED)
 
 
-def task_chart(chart, rows, changes):
+def task_chart(chart, rows, changes, conflicts, ticks):
     text, line, w = chart.text, chart.line, chart.width
     text(3, 9, "App", size=9, weight="bold")
     text(3, 24, "7 workers", size=8.2, color=MUTED)
@@ -241,7 +250,7 @@ def task_chart(chart, rows, changes):
     text(451, 24, "vs. Direct", "center", 8.2, color=MUTED)
     line(207, 2, 207, 153)
     line(375, 2, 375, 153)
-    chart.conflict_axis(218, 124, 153, 8.1)
+    chart.conflict_axis(218, 124, 153, 8.1, conflicts)
     for y in (33, 93, 153):
         line(1, y, w-1, y, MUTED, .68)
     for j, a in enumerate(SHOWN[5]):
@@ -256,20 +265,21 @@ def task_chart(chart, rows, changes):
             text(119, y, share(row, "active"), "center", 8.6)
             text(176, y, share(row, "members"), "center", 8.6, "bold" if i else "normal")
             rate = percent(row["conflicts"], row["attempts"])
-            dx = 1.55*float(rate)
+            dx = 124*float(rate)/conflicts[-1]
             chart.bar(i, 218, y-4.8, dx, 9.6)
             text(221.5+dx, y, number(rate), size=8.35, weight="bold",
                  bbox=dict(facecolor="white", edgecolor="none", pad=.25))
             value = Decimal(row["median"])
             text(401, y, number(value/10**6), "center", 8.6)
             delta = percent(value-direct, direct)
-            text(451, y, "+"+number(delta)+"%" if i else "—", "center", 8.65, "bold" if i else "normal")
+            sign = "+" if delta > 0 else ""
+            text(451, y, sign+number(delta)+"%" if i else "—", "center", 8.65, "bold" if i else "normal")
 
-    text(3, 170, "Increase in task completion time relative to Direct (%)", size=9.5, weight="bold")
+    text(3, 170, "Change in task completion time relative to Direct (%)", size=9.5, weight="bold")
     text(w-3, 170, "36 paired runs per comparison", "right", size=8.3, color=MUTED)
-    for tick in INCREASE:
-        x = DOT_START+DOT_SPAN*tick/INCREASE[-1]
-        text(x, 186, str(tick), "center", 8.1, color=MUTED)
+    for tick in ticks:
+        x = position(tick, ticks)
+        text(x, 186, f"{tick:g}", "center", 8.1, color=MUTED)
         line(x, 195, x, 315, RULE if tick else MUTED, .48 if tick else .7)
     for y in (195, 255, 315):
         line(1, y, w-1, y, MUTED, .68)
@@ -279,21 +289,31 @@ def task_chart(chart, rows, changes):
         for i, e in enumerate(ENGINES[1:]):
             y = 210+j*60+i*30
             text(55, y, LABELS[i+1], size=8.5, weight="bold")
-            xs, offsets = swarm(changes[a, e])
+            xs, offsets = swarm(changes[a, e], ticks)
             chart.ax.scatter(xs, [y+z for z in offsets], s=6.7, marker="o", linewidths=.5,
                              edgecolors="#184b36", facecolors="#f5faf1" if i else "#30684b", zorder=3)
-    text(3, 327, "Each dot compares one run with Direct in the same repetition. "
-         "Direct was fastest in all 36 for both apps.", size=8.2, color=MUTED)
-    text(3, 340, "Only K-means and Intruder delegated calls in the task completion runs.",
+    text(3, 327, "Each dot compares one run with Direct in the same repetition. Positive values mean a slower run.",
+         size=8.2, color=MUTED)
+    text(3, 340, "The table compares medians across repetitions. Individual transactions were untimed.",
          size=8.2, color=MUTED)
 
 
 def draw_delegation(f, rows, inputs, observations, output, width_mm):
     try:
         check_summary(f, rows, inputs)
+        highest = max(percent(r["conflicts"], r["attempts"]) for (a, _), r in rows.items() if a in SHOWN[f])
+        conflicts = list(range(0, 101 if highest > 80 else 81, 20))
         if f == 5:
-            with gzip.open(observations, "rt", newline="") as src:
-                changes = paired_increases(rows, csv.DictReader(src))
+            if isinstance(observations, list):
+                changes = paired_increases(rows, observations)
+            else:
+                with gzip.open(observations, "rt", newline="") as src:
+                    changes = paired_increases(rows, csv.DictReader(src))
+            ticks = change_ticks(changes)
+        else:
+            top = max(Decimal(rows["kmeans", e]["p999"])/1000 for e in ENGINES)
+            step = max(1, math.ceil(top/4))
+            ticks = list(range(0, step*math.ceil(top/step)+1, step))
     except (InvalidOperation, KeyError, TypeError) as exc:
         raise ValueError("missing or invalid delegation data") from exc
 
@@ -307,19 +327,19 @@ def draw_delegation(f, rows, inputs, observations, output, width_mm):
         try:
             chart = Chart(fig, width, height)
             if f == 4:
-                transaction_chart(chart, rows)
+                transaction_chart(chart, rows, conflicts, ticks)
                 title = "STAMP / K-means / SS-STM delegation / 7 workers"
             else:
-                task_chart(chart, rows, changes)
+                task_chart(chart, rows, changes, conflicts, ticks)
                 title = "STAMP / Task completion time for K-means and Intruder / SS-STM / 7 workers"
             chart.check_labels(fig)
             fig.savefig(output, format="pdf", metadata={"CreationDate": None, "ModDate": None,
                                                         "Title": title})
         finally:
             plt.close(fig)
-    axes = [dict(metric="conflict_rate", apps=SHOWN[f], unit="%", ticks=CONFLICTS)]
+    axes = [dict(metric="conflict_rate", apps=SHOWN[f], unit="%", ticks=conflicts)]
     if f == 4:
-        axes.append(dict(metric="pooled_transaction_latency", apps=SHOWN[f], unit="µs", ticks=LATENCY))
+        axes.append(dict(metric="pooled_transaction_latency", apps=SHOWN[f], unit="µs", ticks=ticks))
     else:
-        axes.append(dict(metric="paired_task_increase", apps=SHOWN[f], unit="%", ticks=INCREASE))
+        axes.append(dict(metric="paired_task_change", apps=SHOWN[f], unit="%", ticks=ticks))
     return axes
