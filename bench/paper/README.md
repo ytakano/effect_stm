@@ -141,6 +141,11 @@ python3 -B -m bench.paper.report study "$run" "$out/study" --check
   呼出し数で、率の分母は `calls`。`alternate_rate` は追加キーでの加入数を追加キーでの
   加入CAS数で割る。`group_size` は担当者を含む組サイズの平均。
   返信待ちの平均 `mean_wait_ns` は取引モードの `wait_ns / waits`。
+  図4で[加入した呼出し](../../crates/stm-delegation/src/lib.rs#L855)では、加入直後から返信受領までを
+  `std::time::Instant` で計時する。2回の読取りは取引時間の TSC 計時区間にも含む。
+  [校正](../../paper/ja/data/study/clocks.csv)の `instant_median` は連続読取り4,096対の中央値で、
+  全24校正で1,466 nsだった。返信待ちにも取引時間にもこの値を差し引く補正はしていない。
+  [完了時間の測定](../../crates/stm-bench/src/paper/main.rs#L239)では返信待ちの個別計時を止める。
 - `comparisons.csv` は双方が完了した反復の共通集合での比較。速度比は `reference_ns / target_ns`。
   取引時間ではそれぞれの要求を統合して中央値を計算する。反復間の変動は各対の中央値の比を使い、
   `ratio_q1/median/q3` と、対象の方が短い・等しい・長い対の件数を別に記録する。
