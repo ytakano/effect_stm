@@ -35,7 +35,7 @@ Fig.~\ref{fig:latency} shows the distributions of transaction latency for the ei
 For each application and implementation, we estimated the box and whisker positions from the pooled histogram of all completed runs.
 We set the upper limit of the vertical axis separately for each application to make differences among the lower latencies visible.
 
-\figdata{1}{latency}{Transaction latency (ns) with seven workers. SS denotes SS-STM and MV denotes Multiverse.
+\figdata[.95\textwidth]{1}{latency}{Transaction latency (ns) with seven workers. SS denotes SS-STM and MV denotes Multiverse.
 Boxes span the first to third quartiles, with a line at the median.
 Whiskers extend to the minimum and maximum within 1.5 interquartile ranges below and above the box.
 All vertical axes are linear.
@@ -94,7 +94,7 @@ All 36 runs completed under each of the 160 conditions.
 
 Fig.~\ref{fig:scaling} shows how task completion time for SS-STM and Mutex changed as the worker count increased from one to three, five, and seven.
 
-\figdata{2}{scaling}{Task completion time (ms) for SS-STM and Mutex.
+\figdata[.95\textwidth]{2}{scaling}{Task completion time (ms) for SS-STM and Mutex.
 Each application has its own upper limit on the vertical axis.
 Points mark the median of 36 runs and vertical bars span the first to third quartiles.
 Individual transaction timing was disabled.}

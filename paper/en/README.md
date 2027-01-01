@@ -41,9 +41,10 @@ pdflatex -no-shell-escape -halt-on-error main.tex
 
 ## Refresh the figures and tables from the repository
 
-These maintenance commands run from the repository root. They require the
-[publication data](../ja/README.md#再現用資料) and
-[Python environment](../ja/README.md#図表の再生成) used for the Japanese edition.
+These maintenance commands run from the repository root. They use Python 3
+and the [publication data](../ja/README.md#再現用資料). The English build
+copies the existing plots. Only [redrawing the plots](../ja/README.md#図表の再生成)
+requires Matplotlib.
 
 ```sh
 make -C paper/en check

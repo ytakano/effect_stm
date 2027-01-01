@@ -16,6 +16,9 @@
 \renewcommand{\dbltopfraction}{.95}
 \renewcommand{\textfraction}{.05}
 \emergencystretch=1em
+\clubpenalty=10000
+\widowpenalty=10000
+\displaywidowpenalty=10000
 
 \lstdefinestyle{tx}{
   basicstyle=\footnotesize\ttfamily,columns=fullflexible,keepspaces=true,
@@ -36,10 +39,10 @@
 \newcommand{\algorithmcaption}[1]{%
   \refstepcounter{algorithm}\textbf{Algorithm~\thealgorithm.} #1\par\smallskip\hrule\smallskip}
 
-\newcommand{\figdata}[3]{%
+\newcommand{\figdata}[4][\textwidth]{%
   \begin{figure*}[tbh]\centering
-    \includegraphics[width=\textwidth]{figures/figure#1.pdf}
-    \caption{#3}\label{fig:#2}
+    \includegraphics[width=#1]{figures/figure#2.pdf}
+    \caption{#4}\label{fig:#3}
   \end{figure*}}
 \newcommand{\resultbody}[3]{%
   \centering\footnotesize

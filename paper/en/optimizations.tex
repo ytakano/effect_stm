@@ -110,7 +110,8 @@ Computing each centroid takes four calls to \code{aggregate}. Each reads one wor
 Updating 15 centroids 62 times gives 3,720 calls per run.
 The nine words use nine version words with per-cell versions, two with RLAR, and one with VG.
 Prefetching does not apply, so the corresponding counts are 36, one, and zero revalidations per attempt.
-In each expression below, the first term counts revalidations by \code{contribute} and the second by \code{aggregate}.
+
+In each sum below, the first term counts revalidations by \code{contribute} and the second counts those by \code{aggregate}.
 \[
 \begin{aligned}
   \text{Per cell}\quad &561\times4{,}063{,}232+36\times3{,}720\\
@@ -207,7 +208,7 @@ On Bayes, SS-STM prefetched five versions in 54.3\% of attempts.
 Revalidations per attempt fell from 5.126 to 2.438, a reduction of 52.4\%.
 In the standard build, median latencies were equal in all 36 pairs and both pooled medians were 70\,ns.
 
-Intruder reassembles the fragments of each flow and searches for strings that indicate attacks.
+Intruder reassembles each flow from its fragments and scans the result for strings that indicate attacks.
 In our port, the \code{take} transaction dequeues the ID of a flow whose fragments have all arrived.
 Prefetching the versions of the queue head and tail words saves one revalidation of the head when reading the tail.
 If the queue is nonempty, the transaction must read the head to determine which array element to read.

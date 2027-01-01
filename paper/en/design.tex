@@ -67,8 +67,8 @@ grouping in Section~\ref{sec:compile}.
 \subsection{Consistency Checks and Version Prefetching in SS-STM}
 \label{sec:ssstm}
 
-When a reservation commits in Listing~\ref{lst:hotel}, the pair
-$(\mathit{vacant},\mathit{booked})$ changes from $(1,0)$ to $(0,1)$.
+In Listing~\ref{lst:hotel}, a reservation changes the two counters
+$(\mathit{vacant},\mathit{booked})$ from $(1,0)$ to $(0,1)$ at commit.
 A transaction that reads the old vacancy count and the new booking count
 would observe $(1,1)$, a state that never committed. If the system detected
 the inconsistency only at commit time, the transaction body might already
@@ -88,7 +88,7 @@ cells can share a version word.
 \begingroup
 \renewcommand{\arraystretch}{1.12}
 \newcommand{\stepno}[1]{{\sffamily\footnotesize\color{ink}#1}}
-\newcommand{\markop}[1]{{\sffamily\bfseries\footnotesize\color{accent}#1}}
+\newcommand{\markop}[1]{\mbox{\sffamily\bfseries\footnotesize\color{accent}#1}}
 \begin{tabularx}{.96\linewidth}{@{}r@{\quad}Y@{\hspace{3em}}r@{\quad}Y@{}}
 \multicolumn{2}{@{}l}{\sffamily\bfseries\color{ink}(a) Without prefetching} &
 \multicolumn{2}{@{}l}{\sffamily\bfseries\color{ink}(b) With version prefetching (PF)}\\[2pt]
@@ -124,9 +124,9 @@ between lines~2 and~6. Both values therefore coexisted at line~2, so SS-STM
 can omit the revalidation on line~5 of part~(a).
 
 \subsubsection{Cost of revalidation}
-In Transactional Locking II (TL2)~\cite{tl2}, transactions that update
-disjoint cells can contend when advancing a shared clock. SS-STM dispenses
-with the shared clock and checks per-cell versions. In
+Two transactions in Transactional Locking II (TL2)~\cite{tl2} can
+contend when advancing a shared clock even if they update disjoint cells.
+SS-STM checks per-cell versions without relying on a shared clock. In
 Algorithm~\ref{alg:reserve}(a), each read of a new cell requires
 revalidation of the set of cells already read (the read set)~\cite{rstm}.
 Suppose an attempt starts by reading $k$ distinct cells once each, with
@@ -298,8 +298,8 @@ width $d$ is the greatest common divisor of the array length and the
 divisors obtained for all writes to that word. If a write can target
 an arbitrary index, the width for that word is one.
 
-For example, when analyzing the eight writes to \code{sums[8*c+i]}, the
-compiler substitutes $i=0,\ldots,7$. The writes cover every column of row
+For the eight writes to \code{sums[8*c+i]}, the compiler substitutes
+$i=0,\ldots,7$ during analysis. The writes cover every column of row
 $c$ at width eight. Both the row count and the row index match those of
 \code{counts} at width one. VG can therefore group the one-word count and
 the 32 words of coordinate sums for each cluster. The generated code
@@ -308,9 +308,9 @@ retains the loop, array bounds checks, and arithmetic checks at run time.
 For comparison, we apply RLAR's AAT condition to each committing path $t$
 in the DSL. We replace the write targets in Algorithm~\ref{alg:group} with
 the union of the read and write targets. We refer to this comparison
-implementation as RLAR hereafter. The \code{aggregate} transaction, used
-to recompute cluster centers, reads only the point count and the sums for
-eight specified dimensions. It reads the sums from two elements of
+implementation as RLAR hereafter. The \code{aggregate} transaction
+supplies data for centroid recomputation. Each call reads the point
+count and the sums for eight specified dimensions. It reads the sums from two elements of
 \code{sums} at indices $8c+2j$ and $8c+2j+1$, where $j$ ranges from 0
 to~3. Including these reads gives \code{sums} a width of two and 60 rows.
 RLAR can therefore group the sums in blocks of eight words, but cannot

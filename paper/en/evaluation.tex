@@ -106,12 +106,12 @@ We counted requests with normal responses, including unsuccessful reservations, 
 and counted application-level successes separately.
 
 We measured transaction latency and task completion time in separate runs using a timestamp counter (TSC) calibrated on each CPU.
-For an STM, transaction latency spans the interval from just before the first binding of the request input to the transaction
-until the worker receives the result, including retries and resubmissions.
+For an STM, we started timing just before the worker first bound the request inputs to the transaction.
+We stopped when the worker received the result, so the interval includes all retries and resubmissions.
 For Mutex, the interval starts just before the worker attempts to acquire the lock and ends just after it releases the lock.
 
-Task completion time starts just before the start signal, once all workers are ready,
-and ends after all workers have reported completion and the application has finished any required aggregation.
+Once all workers were ready, we started the task timer immediately before issuing the start signal.
+We stopped it after all workers had reported completion and the application had finished any required aggregation.
 We disabled individual transaction timing in these runs.
 Both measures exclude input preparation and result validation.
 
@@ -179,8 +179,7 @@ With one worker, we tested Base and RO+RW for both STMs and All for SS-STM.
 
 Table~\ref{tab:platform} lists the hardware, worker placement, and build settings.
 We reserved one core for the control thread and assigned up to seven workers to the remaining seven cores.
-For each application within an experiment, we used the same standard-build executable for all configurations under comparison.
-We selected the implementation and timing mode before timing began.
+Before each timed run, we selected the implementation and timing mode in the standard executable for that comparison.
 We also built a diagnostic executable from the same source to count operations.
 We ran it once for each of the 12 K-means configurations in Experiment~3 and each of the 120 conditions in Experiment~4.
 We disabled individual request timing in the diagnostic build and excluded diagnostic runs from timing comparisons.
@@ -206,7 +205,7 @@ Other & \code{panic=unwind}. Debug information, debug assertions, and implicit i
 \end{tabularx}
 \end{table}
 
-We preallocated memory for the input, shared store, per-worker workspaces, histograms, and clock checks.
-Before timing, we touched every page and verified that \code{mlockall(MCL_CURRENT)} had locked the pages in memory.
+We allocated memory in advance for the input buffers, the shared store, each worker's workspace, the histograms, and the clock checks.
+We touched every page and verified that the call to \code{mlockall(MCL_CURRENT)} had locked the pages in memory before timing began.
 In preliminary checks with smaller inputs, we monitored memory allocations and deallocations and traced system calls.
 These checks confirmed that recording measurements required no dynamic memory management or file I/O during the timed interval.

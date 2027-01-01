@@ -51,23 +51,23 @@ These results illustrate why we check request counts and result quality and meas
 \subsection{Applying VG to Object-Level Versioning}
 \label{sec:objectvg}
 
-The implementation of VG evaluated in Section~\ref{sec:optimizations} operates on cells.
-In K-means, storing each cluster's point count and 32 coordinate sums in a single object would allow a per-object version to protect the aggregates at the same granularity as VG.
-Our implementation keeps the counts and sums in separate arrays.
+We evaluated VG on cells (Section~\ref{sec:optimizations}).
+In K-means, one version per object would give the same granularity as VG if each object held one cluster's point count and 32 coordinate sums.
+Our implementation keeps counts and sums in separate arrays.
 The compiler infers one group per cluster from the writes in \code{contribute} and \code{clear}.
 Suppose instead that the transaction takes separate cluster indices $i$ and $j$ for the counts and sums.
 Even if callers always supply $i=j$, the compiler cannot establish equality from the transaction body alone.
 VG then keeps the versions of the two arrays separate.
 
-If the count and sums for one cluster reside in two objects, those objects can share a version when transactions always update both together.
-A transaction that reads only the count already conflicts with an update to both objects because both access the count.
+Two objects holding a cluster's count and sums can share a version if transactions always update both together.
+Even with separate versions, a read of the count alone conflicts with such an update.
 
-Suppose we choose the count's version to represent both objects and then add a transaction that corrects only the sums.
-If this correction advances only the sums' own version, a transaction that reads the sums and checks the representative version misses the correction.
+Suppose the count's version represents both objects and we add a transaction that corrects only the sums.
+If the correction advances only the sums' own version, a reader of the sums that checks the representative version misses the correction.
 Advancing the representative version as well makes the correction visible but creates a false conflict with a transaction that reads only the count.
-A user who declares which objects are always written together would need to revisit that declaration when adding the correction.
-VG examines all transactions at each compilation and would assign two versions in this example.
-The store fixes the assignment at initialization and all transactions use it.
+With user-declared groups, the programmer would need to revisit the declaration when adding the correction.
+VG reanalyzes all transactions at each compilation and would assign two versions here.
+The store fixes this assignment for all transactions at initialization.
 
 In general, reinterpret $W(t)$ in Section~\ref{sec:compile} as the set of objects updated by committing path $t$, and $G$ as a set of objects sharing a version.
 If every committing path updates either all of $G$ or none of it, grouping introduces no additional false conflicts between committing paths relative to per-object versioning.
