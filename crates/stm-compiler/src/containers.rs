@@ -389,6 +389,11 @@ struct Builder<'a> {
     fields: &'a HashMap<Ident, usize>,
     locals: HashMap<Ident, usize>,
     mutable: HashMap<Ident, (usize, Ty)>,
+    unrolled: Option<Vec<usize>>,
+    promote: bool,
+    linear: bool,
+    saw_fixed: bool,
+    limit_hit: bool,
     scratch: HashMap<Ident, (usize, stm_ir::containers::Local)>,
     bindings: Vec<Ident>,
     types: Vec<Ty>,
@@ -424,6 +429,11 @@ impl<'a> Builder<'a> {
             fields,
             locals: HashMap::new(),
             mutable: HashMap::new(),
+            unrolled: None,
+            promote: false,
+            linear: false,
+            saw_fixed: false,
+            limit_hit: false,
             scratch: HashMap::new(),
             bindings: Vec::new(),
             types: vec![],
@@ -538,6 +548,7 @@ impl<'a> Builder<'a> {
     fn push(&mut self, step: Step, t: Ty, span: Span) -> Result<usize> {
         let r = self.types.len();
         if self.instructions == MAX_INSTRUCTIONS {
+            self.limit_hit = true;
             return Err(Error::new(span, "too many container instructions"));
         }
         self.instructions += 1;
@@ -555,6 +566,7 @@ impl<'a> Builder<'a> {
             return Err(Error::new(span, "too many input components"));
         }
         if self.components > MAX_REGISTERS {
+            self.limit_hit = true;
             return Err(Error::new(span, "too many register components"));
         }
         if self.helpers.is_none() {

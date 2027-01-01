@@ -585,3 +585,55 @@ mod containers {
         }
     }
 }
+
+mod fixed {
+    use super::*;
+    fixture! {
+        pub mod unrolled {
+            pub shared { cell:u32=1 }
+            pub transaction wide() -> u64 {
+                local { n:u64=0u64 }
+                for i in 0..32 { n=n+1u64; }
+                n
+            }
+            pub transaction words() -> u32 {
+                local { n:u32=0 }
+                for i in 0..32 { n=n+read(cell); }
+                n
+            }
+        }
+    }
+
+    #[test]
+    fn forwarded_values_retain_wide_transfer_charges() {
+        use unrolled::*;
+        let m = stm_compiler::containers::compile(SOURCE.parse().unwrap()).unwrap();
+        let tx = &m.transactions[0];
+        let mut model = Model::new(&m.store)
+            .with_initial(vec![vec![U32(1)]])
+            .unwrap();
+        let mut meter = Meter::default();
+        assert_eq!(
+            model.run_observed(&tx.args, &tx.code, &[], &mut meter),
+            Ok(Value::U64(32))
+        );
+        assert_eq!(meter.0, 2 + 32 * 5 + 2);
+        assert_eq!(wide::K, meter.0);
+        let db = Stm::<SsStm>::new().unwrap();
+        let mut cx = Context::<SsStm>::new();
+        let call = wide::bind(&db).unwrap();
+        assert_eq!(
+            call.run(&mut cx, policy(wide::K - 1)).result,
+            Err(Failure::Stm(Fault::Budget))
+        );
+        assert_eq!(call.run_metered(&mut cx, policy(wide::K)).result, Ok(32));
+        assert_eq!(call.run(&mut cx, policy(wide::K)).result, Ok(32));
+        assert_eq!(
+            words::bind(&db)
+                .unwrap()
+                .run(&mut cx, policy(words::K))
+                .result,
+            Ok(32)
+        );
+    }
+}

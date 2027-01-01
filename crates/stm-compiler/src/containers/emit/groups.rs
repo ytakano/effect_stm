@@ -311,6 +311,7 @@ impl Analysis {
                 | Step::LocalDecl(_)
                 | Step::LocalFill { .. }
                 | Step::LocalInit { .. }
+                | Step::LocalTransfer { .. }
                 | Step::LocalRead { .. }
                 | Step::LocalWrite { .. }
                 | Step::LocalSet { .. }

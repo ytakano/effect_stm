@@ -229,6 +229,15 @@ impl Builder<'_> {
         if !locals.is_empty() {
             self.push(Step::LocalDecl(locals), Ty::Unit, span)?;
         }
+        if self.promote
+            && !self.mutable.is_empty()
+            && self
+                .mutable
+                .values()
+                .all(|(_, t)| !matches!(t, Ty::Value(Type::Struct(_))))
+        {
+            self.unrolled = Some(Vec::with_capacity(self.mutable.len()));
+        }
         for Initializer {
             span: at,
             dest,
@@ -257,6 +266,11 @@ impl Builder<'_> {
             }
             self.expect(value, ty, at)?;
             let step = match dest {
+                Destination::Variable(_) if self.unrolled.is_some() => {
+                    self.unrolled.as_mut().unwrap().push(value);
+                    self.transfer_alias(value, ty, at)?;
+                    continue;
+                }
                 Destination::Variable(local) => Step::LocalInit { local, ty, value },
                 Destination::Array(local, _) => Step::LocalFill { local, value },
             };
@@ -303,6 +317,15 @@ impl Builder<'_> {
         Ok((Some(index), Ty::Value(*field_ty)))
     }
 
+    // SSA aliases need neither a mutable slot nor a second register. Keep
+    // wide transfers in the instruction stream at their original positions.
+    fn transfer_alias(&mut self, value: usize, ty: Ty, at: Span) -> Result<()> {
+        if ty.words(self.store.definitions()) != Some(1) {
+            self.push(Step::LocalTransfer { ty, value }, Ty::Unit, at)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn read_local(
         &mut self,
         input: ParseStream,
@@ -312,6 +335,11 @@ impl Builder<'_> {
     ) -> Result<usize> {
         self.require_body(at)?;
         let (field, ty) = self.local_field(input, ty)?;
+        if let Some(aliases) = &self.unrolled {
+            let value = aliases[local];
+            self.transfer_alias(value, ty, at)?;
+            return Ok(value);
+        }
         // Reuse a whole single-word write's immutable source in the same block.
         // A branch or loop that may update this local ends the equivalence.
         if field.is_none() && ty.words(self.store.definitions()) == Some(1) {
@@ -350,6 +378,7 @@ impl Builder<'_> {
     }
 
     pub(super) fn assign_local(&mut self, input: ParseStream, depth: usize) -> Result<()> {
+        self.require_body(input.span())?;
         let id = name(input)?;
         let (local, ty) = self.mutable[&id];
         let (field, ty) = self.local_field(input, ty)?;
@@ -357,6 +386,15 @@ impl Builder<'_> {
         let value = self.value_expr(input, 0, depth)?;
         self.expect(value, ty, id.span())?;
         input.parse::<Token![;]>()?;
+        if let Some(aliases) = &mut self.unrolled {
+            if !self.linear {
+                // This alias would escape its SSA block. Keep the original
+                // resource diagnostic instead of lowering an invalid join.
+                return Err(Error::new(id.span(), "local needs mutable storage"));
+            }
+            aliases[local] = value;
+            return self.transfer_alias(value, ty, id.span());
+        }
         self.push(
             Step::LocalWrite {
                 local,

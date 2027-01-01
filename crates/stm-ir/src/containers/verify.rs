@@ -557,6 +557,7 @@ impl Verifier<'_> {
                     | Step::Neg(_)
                     | Step::Cast(..)
                     | Step::LocalInit { .. }
+                    | Step::LocalTransfer { .. }
                     | Step::LocalFill { .. }
             );
             if !prefix && fills.peek().is_some() {
@@ -568,6 +569,7 @@ impl Verifier<'_> {
                     | Step::LocalOp { .. }
                     | Step::LocalFill { .. }
                     | Step::LocalInit { .. }
+                    | Step::LocalTransfer { .. }
                     | Step::LocalRead { .. }
                     | Step::LocalWrite { .. }
             ) {
@@ -596,6 +598,16 @@ impl Verifier<'_> {
                     let defs = self.store.definitions();
                     self.expect(value, ty.local_target(None, defs)?)?;
                     self.value_locals.push(ty);
+                    path.transfer(ty, defs)?;
+                    Ty::Unit
+                }
+                Step::LocalTransfer { ty, value } => {
+                    self.store.shared_layout()?;
+                    let defs = self.store.definitions();
+                    self.expect(value, ty.local_target(None, defs)?)?;
+                    if ty.words(defs)? <= 1 {
+                        return None;
+                    }
                     path.transfer(ty, defs)?;
                     Ty::Unit
                 }

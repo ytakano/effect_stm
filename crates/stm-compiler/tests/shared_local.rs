@@ -212,7 +212,7 @@ fn initializer_helpers_are_rejected_before_inlining_or_parsing_arguments() {
     let helpers = (0..count)
         .map(|i| {
             let next = (i + 1) % count;
-            format!("fn f{i}()->u32 {{ local {{ a:u32=f{next}() }} a }}")
+            format!("fn stage{i}()->u32 {{ local {{ a:u32=stage{next}() }} a }}")
         })
         .collect::<String>();
     let module = source("i").replace("pub transaction", &format!("{helpers} pub transaction"));
@@ -264,4 +264,41 @@ fn typed_container_capacity_is_in_words_but_indices_are_in_elements() {
             message,
         );
     }
+}
+
+#[test]
+fn fixed_unrolling_preserves_the_register_and_instruction_limits() {
+    let prefix = "read(x);".repeat(64);
+    parsed(&format!(
+        "local {{a:u32=0}} {prefix} for j in 0..1 {{a=j;}} a"
+    ));
+    reject(
+        &format!("local {{a:u32=0}} {prefix} a"),
+        "register components",
+    );
+    let body = "local {a:u32=0} if false {return 0;} for j in 0..32 {a=a+read(x);} a";
+    let hash = |s: &str| {
+        let m = parsed(s);
+        m.transactions[0].program_hash(&m.store)
+    };
+    assert_eq!(hash(body), hash(&body.replace("for j", "for bounded")));
+    parsed("local {a:u32=0} for j in 0..32 {a=a+read(x);} if true {abort(1);} a");
+    reject(
+        "local {a:u32=0} if true {a=1;} for j in 0..32 {a=a+read(x);} a",
+        "register components",
+    );
+    parsed("local {a:u32=0} for j in 0..32 {0;0;0;0;0;0; a=a;} a");
+    reject(
+        "local {a:u32=0} for j in 0..32 {a=a+read(x);} a+1",
+        "register components",
+    );
+    reject(
+        "local {a:u32=0} for j in 0..32 {0;0;0;0;0;0;0; a=a;} a",
+        "instructions",
+    );
+    reject("local {a:u32=0,b:u32=a} for j in 0..32 {a=a+j;} b", "pure");
+    reject(
+        "local {a:u32=0,b:u32=or_else({a=1;i},{i})} for j in 0..32 {a=a+j;} b",
+        "pure",
+    );
 }

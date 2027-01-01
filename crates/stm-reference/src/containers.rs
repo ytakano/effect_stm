@@ -941,6 +941,7 @@ impl<'a> Model<'a> {
                     | Step::LocalDecl(_)
                     | Step::LocalFill { .. }
                     | Step::LocalInit { .. }
+                    | Step::LocalTransfer { .. }
                     | Step::LocalRead { .. }
                     | Step::LocalWrite { .. }
             ) {
@@ -992,6 +993,17 @@ impl<'a> Model<'a> {
                     }
                     local::transfer(*ty, defs, observer)?;
                     self.variables.push(initial.clone());
+                    unit
+                }
+                Step::LocalTransfer { ty, value } => {
+                    if self.schema.shared_layout().is_none()
+                        || ty.local_target(None, defs).is_none()
+                        || ty.words(defs).is_none_or(|n| n <= 1)
+                        || reg(*value)?.0 != *ty
+                    {
+                        return Err(Failure::Invalid.into());
+                    }
+                    local::transfer(*ty, defs, observer)?;
                     unit
                 }
                 Step::LocalRead { local, field } => {

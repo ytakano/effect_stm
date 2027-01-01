@@ -56,6 +56,7 @@ impl ContainerHash {
                 }
                 Step::LocalFill { .. }
                 | Step::LocalInit { .. }
+                | Step::LocalTransfer { .. }
                 | Step::LocalRead { .. }
                 | Step::LocalWrite { .. }
                 | Step::Break => {

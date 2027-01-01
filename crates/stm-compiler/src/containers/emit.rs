@@ -539,6 +539,7 @@ fn step(
                 let mut #name: #t = #value;
             };
         }
+        Step::LocalTransfer { ty, .. } => return local::transfer(ty, store.definitions()),
         Step::LocalRead { local, field } => {
             let (place, charge) =
                 local::target(local, field, targets.variables, store.definitions());

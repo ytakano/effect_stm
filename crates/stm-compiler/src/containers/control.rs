@@ -39,6 +39,7 @@ pub(super) enum Block {
     Function,
     Arm,
     Statements,
+    Fixed,
     Conditional,
 }
 pub(super) enum Flow {
@@ -97,23 +98,36 @@ impl<'a> Builder<'a> {
         helpers: &'a HashMap<Ident, Function>,
     ) -> Result<(Transaction, Vec<Ty>)> {
         let mut builder = Self::new(store, fields, Some(helpers));
-        builder.output = f.result;
-        let mut args = vec![];
-        for (arg, t) in &f.params {
-            let r = builder.push(Step::Param(args.len()), *t, arg.span())?;
-            builder.bind(arg.clone(), r)?;
-            args.push(*t);
-        }
-        builder.components = 0;
-        builder.active.push(id.clone());
-        (|body: ParseStream| {
-            if builder.starts_local(body) {
-                builder.local_declarations(body, helpers.contains_key(&id))?;
+        let parse = |builder: &mut Self| {
+            builder.output = f.result;
+            builder.active.push(id.clone());
+            for (i, (arg, t)) in f.params.iter().enumerate() {
+                let r = builder.push(Step::Param(i), *t, arg.span())?;
+                builder.bind(arg.clone(), r)?;
             }
-            builder.shared_block(body, 0, Block::Function)
-        })
-        .parse2(f.body.clone())?;
-        builder.finish(id, args)
+            builder.components = 0;
+            (|body: ParseStream| {
+                if builder.starts_local(body) {
+                    builder.local_declarations(body, helpers.contains_key(&id))?;
+                }
+                builder.shared_block(body, 0, Block::Function)
+            })
+            .parse2(f.body.clone())
+        };
+        // Retry a static limit failure at most once. A fixed loop may
+        // occur after the original failure. Distinguish writes at joins
+        // from straight-line assignments, independently of identifier names.
+        if let Err(original) = parse(&mut builder) {
+            if !builder.limit_hit {
+                return Err(original);
+            }
+            builder = Self::new(store, fields, Some(helpers));
+            builder.promote = true;
+            if parse(&mut builder).is_err() || !builder.saw_fixed {
+                return Err(original);
+            }
+        }
+        builder.finish(id, f.params.iter().map(|(_, t)| *t).collect())
     }
 
     fn leave_scope(&mut self, scope: usize) {
@@ -123,6 +137,19 @@ impl<'a> Builder<'a> {
     }
 
     pub(super) fn shared_block(
+        &mut self,
+        input: ParseStream,
+        depth: usize,
+        block: Block,
+    ) -> Result<Flow> {
+        let outer = self.linear;
+        self.linear = block == Block::Function || (outer && block == Block::Fixed);
+        let result = self.shared_statements(input, depth, block);
+        self.linear = outer;
+        result
+    }
+
+    fn shared_statements(
         &mut self,
         input: ParseStream,
         depth: usize,
@@ -224,7 +251,7 @@ impl<'a> Builder<'a> {
                 } else if input.peek(Token![;]) {
                     input.parse::<Token![;]>()?;
                     continue;
-                } else if matches!(block, Block::Statements | Block::Conditional) {
+                } else if matches!(block, Block::Statements | Block::Fixed | Block::Conditional) {
                     return Err(input.error("expected a semicolon after statement"));
                 }
                 if !input.is_empty() {
@@ -245,7 +272,7 @@ impl<'a> Builder<'a> {
                 return Ok(Flow::Exit);
             }
         }
-        if !matches!(block, Block::Statements | Block::Conditional) {
+        if !matches!(block, Block::Statements | Block::Fixed | Block::Conditional) {
             return Err(input.error("missing transaction or arm result"));
         }
         Ok(Flow::Continue)
@@ -323,6 +350,7 @@ impl<'a> Builder<'a> {
         if input.peek(Ident) {
             return self.bounded_loop(input, depth, index);
         }
+        self.saw_fixed = true;
         let count = number(input)?;
         if !(1..=32).contains(&count) {
             return Err(input.error("expected loop bound in 1..=32"));
@@ -337,7 +365,7 @@ impl<'a> Builder<'a> {
             self.bind(index.clone(), r)?;
             let pass = body.fork();
             if matches!(
-                self.shared_block(&pass, depth + 1, Block::Statements)?,
+                self.shared_block(&pass, depth + 1, Block::Fixed)?,
                 Flow::Exit
             ) {
                 return Err(body.error("unconditional exit from loop body"));
@@ -428,6 +456,7 @@ impl<'a> Builder<'a> {
         let outer = std::mem::take(&mut self.code);
         let params = std::mem::take(&mut self.locals);
         let mutable = std::mem::take(&mut self.mutable);
+        let unrolled = self.unrolled.take();
         let scope = self.bindings.len();
         let base = self.types.len();
         let output = std::mem::replace(&mut self.output, f.result);
@@ -453,6 +482,7 @@ impl<'a> Builder<'a> {
         self.bindings.truncate(scope);
         self.locals = params;
         self.mutable = mutable;
+        self.unrolled = unrolled;
         self.active.pop();
         let register = self.push(
             Step::Inline {

@@ -510,6 +510,11 @@ pub enum Step {
         ty: Ty,
         value: usize,
     },
+    /// Transfer cost of a wide local already represented by an SSA value.
+    LocalTransfer {
+        ty: Ty,
+        value: usize,
+    },
     /// Snapshot a value into an immutable SSA result.
     LocalRead {
         local: usize,

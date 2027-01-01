@@ -608,3 +608,26 @@ fn typed_scratch_transfers_charge_element_width_and_do_not_touch_shared_logs() {
         );
     }
 }
+
+#[test]
+fn promoted_transfers_require_wide_values_of_the_declared_type() {
+    let store = value_store();
+    let wide = Ty::Value(Type::U64);
+    let valid = |input, ty, value| {
+        store
+            .verify_shared(
+                &[input],
+                input,
+                &[
+                    Step::Param(0),
+                    Step::LocalTransfer { ty, value },
+                    Step::Return(0),
+                ],
+            )
+            .is_some()
+    };
+    assert!(valid(wide, wide, 0));
+    assert!(!valid(WORD, WORD, 0));
+    assert!(!valid(wide, Ty::Value(Type::I64), 0));
+    assert!(!valid(wide, wide, 1));
+}
