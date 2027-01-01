@@ -41,6 +41,34 @@ CAS、ログ走査、再試行規則への追加はない。全セルの照合�
 1比較の統合分布の計算は反復数を r として O(rB + B log B)、反復間の比の四分位数は O(r log r) である。
 個々の要求には展開しない。これらの検査は計測後に実行する。
 
+### 再検証件数の検算
+
+[2.5節の表1](../../paper/ja/method.tex#L267)は固定長ストアで競合なく確定する更新を扱う。
+[SS-STM](../../crates/stm-backends/src/ss_grouped.rs#L339) は取得したロックで確認済みの版を再検証から除く。
+[TL2](../../crates/stm-backends/src/tl2_grouped.rs#L222) と
+[DCTL・DCOTL](../../crates/stm-backends/src/dctl.rs#L439) は自分がロックしたセルも保存した情報と照合する。
+
+[K-means の取引定義](../../crates/stm-bench/src/paper/kmeans.rs#L36)と[反復処理](../../crates/stm-bench/src/paper/kmeans.rs#L268)から、
+1並列・62反復の1周に各取引が何回実行されるかを求めた。次の表は1試行あたりの再検証件数を示す。
+SS-STM の3列では版の先読みがなく、更新取引で読んだセルはすべて書込み先に含まれる。
+TL2 は更新時に限り、3構成とも読取りログをセルごとに再検証する。
+
+| 取引 | 1周の実行回数 | SS-STM セル別 | SS-STM RLAR | SS-STM VG | TL2 全3構成 |
+|---|---:|---:|---:|---:|---:|
+| `contribute` | 65,536 × 62 | 561 | 15 | 1 | 34 |
+| `aggregate` | 15 × 4 × 62 | 36 | 1 | 0 | 0 |
+| `claim` | 21,845 × 62 | 0 | 0 | 0 | 1 |
+| `publish` | 62 | 0 | 0 | 0 | 1 |
+| `changes` | 62 | 0 | 0 | 0 | 0 |
+| `clear` | 15 × 61 | 0 | 0 | 0 | 0 |
+| `advance` | 61 | 0 | 0 | 0 | 0 |
+
+各反復の先頭3点は担当が決まっているので、`claim` は残る65,533点を3点ずつ受け取るために21,845回実行する。
+各行の実行回数を掛けて合計すると、SS-STM は[3.3.2節の計算](../../paper/ja/optimizations.tex#L92)のとおり、
+TL2 は `34 × 4,063,232 + 21,845 × 62 + 62 = 139,504,340` 件となる。
+[診断記録](../../paper/ja/data/kmeans/diagnostic/diagnostics.csv)の `workers=1` で、セル別（`ss-all`、`tl2-both`）、
+RLAR（`ss-rlar`、`tl2-rlar`）、VG（`ss`、`tl2`）の6行とも中止と先読みが0で、合計が `rechecked_versions` と一致した。
+
 ## 測定値の扱いに関わる指摘
 
 | 影響 | 箇所 | 条件、影響と対処 |
@@ -143,7 +171,7 @@ CAS、ログ走査、再試行規則への追加はない。全セルの照合�
   図6の64個の差と図7の32点の横位置を確認した。
   表14の6例では診断版の各計数を試行数で割り、通常版では同じ反復番号の中央値を比べて
   短縮・同値・延長の組数を検算した。全120条件で上限到達率と特殊化の適用率も元の計数から求め直した。
-- 3.3.5節の[先読み単独の比較](../../paper/ja/optimizations.tex#L156)には、図6の `ss-base` と
+- 3.3.5節の[先読み単独の比較](../../paper/ja/optimizations.tex#L167)には、図6の `ss-base` と
   `ss-pf` を使った。7並列の[診断版各1周](../../paper/ja/data/diagnostic/diagnostics.csv)で
   `rechecked_versions / attempts` を求め、丸め前の比から Bayes の52.4%減と Intruder の45.3%減を確認した。
   [通常版各36周](../../paper/ja/data/study/observations.csv.gz)の反復別中央値で短縮・同値・延長を数えると、
@@ -177,7 +205,7 @@ CAS、ログ走査、再試行規則への追加はない。全セルの照合�
   [Intruder の `take`](../../crates/stm-bench/src/paper/intruder.rs#L41) を容量2のキューで実行すると、
   読取り時と確定時を合わせた再検証は空のとき1回から0回、要素が1個のとき5回から4回になった。
   後者では配列要素の読取り時に先頭と末尾、確定時に末尾と配列要素の版を再検証する。
-  [3.3.4節の再検証数](../../paper/ja/optimizations.tex#L156)はアプリ全体の試行あたりの平均である。
+  [3.3.4節の再検証数](../../paper/ja/optimizations.tex#L167)はアプリ全体の試行あたりの平均である。
 - 版の先読みは、[コンパイラが抽出した直接の読取り先](../../crates/stm-compiler/src/containers/emit.rs#L854)が対象。
   版共有なしで異なる k 語（2 ≤ k ≤ 16）を冒頭で一度ずつ競合なく読み、全語の版を先読みできるとき、
   [読取り時の既読版の再検証](../../crates/stm-backends/src/ss_stm.rs#L700)は k(k−1)/2 回から0回に減る。
