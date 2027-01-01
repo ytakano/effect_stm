@@ -617,6 +617,8 @@ impl<'a> Builder<'a> {
                 let r = if body.peek(Token![:]) {
                     body.parse::<Token![:]>()?;
                     self.value_expr(&body, 0, depth)?
+                } else if let Some(&(local, ty)) = self.mutable.get(&field) {
+                    self.read_local(&body, local, ty, field.span())?
                 } else {
                     *self
                         .locals

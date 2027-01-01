@@ -111,11 +111,8 @@ impl Builder<'_> {
                 locals.push(local);
             } else {
                 let t = ty(&declarations, self.store.definitions())?;
-                if !matches!(t, Ty::Value(t) if t.is_integer() || t == Type::Bool) {
-                    return Err(Error::new(
-                        id.span(),
-                        "expected an integer or bool local value",
-                    ));
+                if t.local_target(None, self.store.definitions()).is_none() {
+                    return Err(Error::new(id.span(), "expected a reference-free DSL value"));
                 }
                 declarations.parse::<Token![=]>()?;
                 // Delay expressions until all scratch declarations occupy their single prefix.
@@ -180,19 +177,46 @@ impl Builder<'_> {
         if !self.mutable.contains_key(&id) {
             return Ok(false);
         }
+        if look.peek(Token![.]) {
+            look.parse::<Token![.]>()?;
+            name(&look)?;
+        }
         Ok(look.peek(Token![=]) && !look.peek(Token![==]))
+    }
+
+    fn local_field(&self, input: ParseStream, ty: Ty) -> Result<(Option<usize>, Ty)> {
+        if !input.peek(Token![.]) {
+            return Ok((None, ty));
+        }
+        input.parse::<Token![.]>()?;
+        let field = name(input)?;
+        let Ty::Value(Type::Struct(id)) = ty else {
+            return Err(Error::new(field.span(), "expected a struct local"));
+        };
+        let (index, (_, field_ty)) = self
+            .store
+            .definitions()
+            .structure(id)
+            .unwrap()
+            .fields
+            .iter()
+            .enumerate()
+            .find(|(_, (f, _))| field == f)
+            .ok_or_else(|| Error::new(field.span(), "unknown local field"))?;
+        Ok((Some(index), Ty::Value(*field_ty)))
     }
 
     pub(super) fn read_local(
         &mut self,
-        _input: ParseStream,
+        input: ParseStream,
         local: usize,
         ty: Ty,
         at: Span,
     ) -> Result<usize> {
+        let (field, ty) = self.local_field(input, ty)?;
         // Reuse a whole single-word write's immutable source in the same block.
         // A branch or loop that may update this local ends the equivalence.
-        if ty.words(self.store.definitions()) == Some(1) {
+        if field.is_none() && ty.words(self.store.definitions()) == Some(1) {
             for step in self.code.iter().rev() {
                 match *step {
                     Step::LocalWrite {
@@ -209,12 +233,13 @@ impl Builder<'_> {
                 }
             }
         }
-        self.push(Step::LocalRead { local, field: None }, ty, at)
+        self.push(Step::LocalRead { local, field }, ty, at)
     }
 
     pub(super) fn assign_local(&mut self, input: ParseStream, depth: usize) -> Result<()> {
         let id = name(input)?;
         let (local, ty) = self.mutable[&id];
+        let (field, ty) = self.local_field(input, ty)?;
         input.parse::<Token![=]>()?;
         let value = self.value_expr(input, 0, depth)?;
         self.expect(value, ty, id.span())?;
@@ -222,7 +247,7 @@ impl Builder<'_> {
         self.push(
             Step::LocalWrite {
                 local,
-                field: None,
+                field,
                 value,
             },
             Ty::Unit,

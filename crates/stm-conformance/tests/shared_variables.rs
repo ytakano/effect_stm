@@ -206,3 +206,151 @@ check_integer!(signed8, i8, I8);
 check_integer!(signed16, i16, I16);
 check_integer!(signed32, i32, I32);
 check_integer!(signed64, i64, I64);
+
+mod records {
+    use super::*;
+    fixture! {
+        pub mod walk {
+            pub struct Cursor { prev: u32, current: u32, distance: u64 }
+            pub enum Status { Waiting, Done { code: u64 } }
+            pub shared { cell: u32 = 0 }
+            pub transaction swap(n:u32, start:u64) -> Cursor {
+                local { c: Cursor = Cursor {prev:1, current:2, distance:start} }
+                write(cell, 5);
+                for i in 0..bounded(n, 4) {
+                    if i == 3 { break; }
+                    c = Cursor { prev:c.current, current:c.prev, distance:c.distance + 1u64 };
+                    c.distance = c.distance + 1u64;
+                }
+                c
+            }
+            pub transaction status(n:u32) -> Status {
+                local { s: Status = Status::Waiting }
+                for i in 0..bounded(n,4) {
+                    let code = cast::<u64>(i);
+                    s = Status::Done { code };
+                }
+                s
+            }
+            pub transaction float(n:u32, start:f64, step:f32) -> f64 {
+                local { a:f64=start, b:f32=step }
+                for i in 0..bounded(n,4) {
+                    if b == 0.0f32 { break; }
+                    a = a + 0.5f64;
+                    b = b - 1.0f32;
+                }
+                a
+            }
+        }
+    }
+
+    #[test]
+    fn wide_updates_are_simultaneous_and_fail_without_publishing() {
+        use walk::*;
+        let m = stm_compiler::containers::compile(SOURCE.parse().unwrap()).unwrap();
+        let tx = &m.transactions[0];
+        let mut cx = Context::<SsStm>::new();
+        for (n, start) in [
+            (0, 0),
+            (1, 0),
+            (2, 1),
+            (4, 1),
+            (5, 0),
+            (1, u64::MAX),
+            (1, u64::MAX - 1),
+        ] {
+            let mut model = Model::new(&m.store)
+                .with_initial(vec![vec![U32(0)]])
+                .unwrap();
+            let mut meter = Meter::default();
+            let result =
+                model.run_observed(&tx.args, &tx.code, &[U32(n), Value::U64(start)], &mut meter);
+            let steps = n.min(3);
+            let (a, b) = if steps % 2 == 0 { (1, 2) } else { (2, 1) };
+            let expected = if n > 4 {
+                Err(Fault::OutOfBounds)
+            } else {
+                start
+                    .checked_add(2 * u64::from(steps))
+                    .ok_or(Fault::Arithmetic)
+            };
+            assert_eq!(
+                result,
+                expected
+                    .map(|d| Value::Struct {
+                        id: 0,
+                        fields: vec![U32(a), U32(b), Value::U64(d)]
+                    })
+                    .map_err(ModelFailure::Stm)
+            );
+            for budget in [meter.0 - 1, meter.0, swap::K] {
+                let db = Stm::<SsStm>::new().unwrap();
+                let result = swap::bind(&db, n, start)
+                    .unwrap()
+                    .run(&mut cx, policy(budget))
+                    .result;
+                let want = if budget < meter.0 {
+                    Err(Fault::Budget)
+                } else {
+                    expected
+                };
+                assert_eq!(
+                    result.map(|c| (c.prev, c.current, c.distance)),
+                    want.map(|d| (a, b, d)).map_err(Failure::Stm)
+                );
+                assert_eq!(db.into_values().cell, if want.is_ok() { 5 } else { 0 });
+            }
+        }
+    }
+
+    #[test]
+    fn enum_tags_and_float_bits_survive_multiple_iterations() {
+        use walk::*;
+        let m = stm_compiler::containers::compile(SOURCE.parse().unwrap()).unwrap();
+        let mut model = Model::new(&m.store)
+            .with_initial(vec![vec![U32(0)]])
+            .unwrap();
+        let db = Stm::<SsStm>::new().unwrap();
+        let mut cx = Context::<SsStm>::new();
+        for n in [0, 1, 4] {
+            let tx = &m.transactions[1];
+            let code = match status::bind(&db, n)
+                .unwrap()
+                .run_metered(&mut cx, policy(status::K))
+                .result
+                .unwrap()
+            {
+                Status::Done { code } => Some(code),
+                Status::Waiting => None,
+            };
+            assert_eq!(code, n.checked_sub(1).map(u64::from));
+            assert_eq!(
+                model.run(&tx.args, &tx.code, &[U32(n)]),
+                Ok(Value::Enum {
+                    id: 1,
+                    tag: usize::from(n != 0),
+                    fields: code.into_iter().map(Value::U64).collect()
+                })
+            );
+            let tx = &m.transactions[2];
+            let expected = (0..n.min(2)).fold(-0.0f64, |a, _| a + 0.5).to_bits();
+            let args = [
+                U32(n),
+                Value::F64Bits((-0.0f64).to_bits()),
+                Value::F32Bits(2.0f32.to_bits()),
+            ];
+            assert_eq!(
+                model.run(&tx.args, &tx.code, &args),
+                Ok(Value::F64Bits(expected))
+            );
+            assert_eq!(
+                float::bind(&db, n, -0.0, 2.0)
+                    .unwrap()
+                    .run(&mut cx, policy(float::K))
+                    .result
+                    .map(f64::to_bits),
+                Ok(expected)
+            );
+        }
+    }
+}
