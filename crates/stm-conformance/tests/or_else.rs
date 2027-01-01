@@ -33,14 +33,17 @@ fixture! {
             or_else({ check(read(a)); read(b) + read(c) }, { read(d) })
         }
         pub transaction choose(input: u32, right: bool, finish: u32) -> u32 {
-            let base = read(b) + input;
+            local { selected:u32=input }
+            let base = read(b) + selected;
             write(x, base);
             let v = or_else({
-                write(x, 20);
+                selected = 20;
+                write(x, selected);
                 write(y, 30);
                 check(read(a));
                 read(c) + read(x)
             }, {
+                if selected != input { abort(91); }
                 let next = read(x) + read(d);
                 write(z, next);
                 check(right);

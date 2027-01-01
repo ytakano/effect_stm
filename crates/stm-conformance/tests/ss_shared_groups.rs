@@ -72,7 +72,9 @@ macro_rules! accumulators {
                 }
 
                 pub transaction tail(i: u32) -> u32 {
-                    read(last[i])
+                    local { row:u32=0 }
+                    if i != 0 { row=i; }
+                    read(last[row])
                 }
             }
         }

@@ -33,7 +33,7 @@ fixture! {
 
         pub transaction cut(a: u32, b: u32, steps: u32) -> bool {
             local {
-                queue: Queue<u32, 4>,
+                queue: Queue<u64, 4>,
                 visited: BitSet<4>,
             }
             let row = read(edges[a]);
@@ -42,10 +42,10 @@ fixture! {
             write(edges[b], read(edges[b]) & !(1 << a));
             if !visited.insert(a) { abort(2); }
             if !queue.is_empty() { abort(3); }
-            queue.push_back(a);
+            queue.push_back(cast::<u64>(a));
             for i in 0..bounded(steps, 4) {
                 if queue.is_empty() { break; }
-                let v = queue.pop_front();
+                let v = cast::<u32>(queue.pop_front());
                 let links = read(edges[v]);
                 for j in 0..bounded(4, 4) {
                     if (links & (1 << j)) != 0 {
@@ -54,7 +54,7 @@ fixture! {
                                 queue.clear();
                                 return true;
                             }
-                            queue.push_back(j);
+                            queue.push_back(cast::<u64>(j));
                         }
                     }
                 }
@@ -65,11 +65,12 @@ fixture! {
         }
 
         pub transaction await_split() -> u32 {
-            local { todo: Queue<u32, 1>, seen: BitSet<1> }
+            local { todo: Queue<u64, 1>, seen: BitSet<1>, ticket:u64=16u64 }
             if !seen.insert(0) { abort(4); }
-            todo.push_back(17);
+            ticket = ticket + 1u64;
+            todo.push_back(ticket);
             check(read(splits) > 0);
-            todo.pop_front()
+            cast::<u32>(todo.pop_front())
         }
 
         pub transaction view(i: u32) -> u32 { read(edges[i]) }
@@ -369,11 +370,12 @@ effect_stm::stm_module! {
     pub mod archive {
         pub shared { count: u32 = 0, #[growable] events: List<u32, 65> }
         pub transaction record(id: u32) -> u32 {
-            local { pending: Queue<u32, 1>, seen: BitSet<65> }
+            local { pending: Queue<u64, 1>, seen: BitSet<65>, next:u64=0u64 }
             if !seen.insert(id) { abort(11); }
-            pending.push_back(id);
+            next = next + cast::<u64>(id);
+            pending.push_back(next);
             write(count, read(count) + 1);
-            events.push_back(pending.pop_front());
+            events.push_back(cast::<u32>(pending.pop_front()));
             read(count)
         }
     }
