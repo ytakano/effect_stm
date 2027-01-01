@@ -36,8 +36,9 @@ Genome，Intruder，Yada では共有できる組がなく，両方式で統合�
 
 \subsubsection{K-means における版共有の粒度と競合}
 \label{sec:rlar}
-K-means では，1点をクラスタに加える \code{contribute} が，7並列の1周5,445,506要求のうち
-4,063,232件（74.62\%）を占める．\ref{sec:compile}節で示したように，RLAR は座標和を8語ずつ60群に，
+K-means で版を共有するセルは Labyrinth より少ないが（表\ref{tab:versions}），これらを更新する要求の割合は高い．
+1点をクラスタに加える \code{contribute} だけで，7並列の1周5,445,506要求のうち4,063,232件（74.62\%）を占める．
+\ref{sec:compile}節で示したように，RLAR は座標和を8語ずつ60群に，
 VG は点数と座標和を33語ずつ15群にまとめる．これにより，この取引が確定時に取得するロックは
 セル別で34個，RLAR で6個，VG で2個になる．
 
