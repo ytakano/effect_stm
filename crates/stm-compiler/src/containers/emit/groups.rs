@@ -319,6 +319,7 @@ impl Analysis {
                 | Step::Index { .. }
                 | Step::Return(_)
                 | Step::LocalDecl(_)
+                | Step::LegacyInit { .. }
                 | Step::LocalInit { .. }
                 | Step::LocalRead { .. }
                 | Step::LocalWrite { .. }

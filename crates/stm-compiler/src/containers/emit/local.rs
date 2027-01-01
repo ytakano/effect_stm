@@ -29,7 +29,8 @@ pub(super) fn target(
     defs: &Definitions,
 ) -> (TokenStream, TokenStream) {
     let name = variable(index);
-    let item = types[index];
+    // Only u32 loop carries may be declared outside the function prefix.
+    let item = types.get(index).copied().unwrap_or(Ty::Value(Type::U32));
     let place = if let Some(field) = field {
         let Ty::Value(Type::Struct(id)) = item else {
             unreachable!("verified local projection")
@@ -59,9 +60,13 @@ pub(super) fn snapshot(
     let mut restore = TokenStream::new();
     let mut words = 0;
     for index in changed {
+        // A branch's own loop carries do not exist on entry.
+        let Some(item) = types.get(index) else {
+            continue;
+        };
         let name = variable(index);
         let saved = format_ident!("__saved_value{index}");
-        words += types[index].words(defs).expect("verified local width");
+        words += item.words(defs).expect("verified local width");
         save.extend(quote!(let #saved = #name;));
         restore.extend(quote!(#name = #saved;));
     }

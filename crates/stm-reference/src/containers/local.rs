@@ -22,7 +22,10 @@ impl Model<'_> {
         changed.extend(written_locals(right));
         let mut saved = Vec::with_capacity(changed.len());
         for index in changed {
-            let (ty, value) = self.variables.get(index).ok_or(Failure::Invalid)?;
+            let Some((ty, value)) = self.variables.get(index) else {
+                // This variable is created by a branch-local loop.
+                continue;
+            };
             let words = ty
                 .words(self.schema.definitions())
                 .ok_or(Failure::Invalid)?;

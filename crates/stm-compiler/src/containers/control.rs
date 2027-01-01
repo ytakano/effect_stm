@@ -127,6 +127,19 @@ impl<'a> Builder<'a> {
         input: ParseStream,
         depth: usize,
         block: Block,
+        carry: Option<&Ident>,
+    ) -> Result<Flow> {
+        let prior = self.legacy_count;
+        let result = self.block_with_carry(input, depth, block, carry);
+        self.legacy_count = prior;
+        result
+    }
+
+    fn block_with_carry(
+        &mut self,
+        input: ParseStream,
+        depth: usize,
+        block: Block,
         mut carry: Option<&Ident>,
     ) -> Result<Flow> {
         if depth >= MAX_EXPRESSION_DEPTH {
@@ -353,7 +366,7 @@ impl<'a> Builder<'a> {
             self.bind(index.clone(), r)?;
             let pass = body.fork();
             if matches!(
-                self.shared_block(&pass, depth + 1, Block::Statements, carry)?,
+                self.block_with_carry(&pass, depth + 1, Block::Statements, carry)?,
                 Flow::Exit
             ) {
                 return Err(body.error("unconditional exit from loop body"));
@@ -393,35 +406,50 @@ impl<'a> Builder<'a> {
 
         let body;
         braced!(body in input);
+        let legacy = if let Some(id) = carry {
+            let value = self.locals[id];
+            if self.types[value] != WORD {
+                return Err(Error::new(id.span(), "bounded loop carry must be u32"));
+            }
+            let local = self.mutable.len() + self.legacy_count;
+            self.legacy_count += 1;
+            self.push(Step::LegacyInit { local, value }, Ty::Unit, id.span())?;
+            Some((id, local))
+        } else {
+            None
+        };
         let scope = self.bindings.len();
         let base = self.types.len();
         let outer = std::mem::take(&mut self.code);
         self.loop_depth += 1;
         let can_break = std::mem::replace(&mut self.can_break, true);
-        // The mutable binding gets a private register. Other names that
-        // alias its initial value must keep referring to the original.
-        let initial = if let Some(id) = carry {
-            let initial = self.locals[id];
-            if self.types[initial] != WORD {
-                return Err(Error::new(id.span(), "bounded loop carry must be u32"));
-            }
-            self.locals.insert(id.clone(), base);
-            self.types.push(WORD);
-            Some(initial)
-        } else {
-            None
-        };
         let index_reg = self.types.len();
         self.types.push(WORD);
         self.constants
             .resize(self.types.len(), ConstantValue::Unknown);
         self.components += 1;
         self.bind(index, index_reg)?;
+        if let Some((id, local)) = legacy {
+            let r = self.push(Step::LocalRead { local, field: None }, WORD, id.span())?;
+            self.locals.insert(id.clone(), r);
+        }
         if matches!(
             self.shared_block(&body, depth + 1, Block::Statements, carry)?,
             Flow::Exit
         ) {
             return Err(body.error("unconditional exit from loop body"));
+        }
+        if let Some((id, local)) = legacy {
+            let value = self.locals[id];
+            self.push(
+                Step::LocalWrite {
+                    local,
+                    field: None,
+                    value,
+                },
+                Ty::Unit,
+                id.span(),
+            )?;
         }
         self.can_break = can_break;
         self.loop_depth -= 1;
@@ -429,22 +457,10 @@ impl<'a> Builder<'a> {
         self.types.truncate(base);
         self.constants.truncate(base);
         let body = std::mem::replace(&mut self.code, outer);
-        if let Some((id, initial)) = carry.zip(initial) {
-            let next = self.locals[id];
-            let result = self.push(
-                Step::RepeatCarry {
-                    count,
-                    limit,
-                    initial,
-                    next,
-                    body,
-                },
-                WORD,
-                marker.span(),
-            )?;
+        self.push(Step::Repeat { count, limit, body }, Ty::Unit, marker.span())?;
+        if let Some((id, local)) = legacy {
+            let result = self.push(Step::LocalRead { local, field: None }, WORD, id.span())?;
             self.locals.insert(id.clone(), result);
-        } else {
-            self.push(Step::Repeat { count, limit, body }, Ty::Unit, marker.span())?;
         }
         Ok(())
     }
@@ -477,6 +493,7 @@ impl<'a> Builder<'a> {
         let outer = std::mem::take(&mut self.code);
         let params = std::mem::take(&mut self.locals);
         let mutable = std::mem::take(&mut self.mutable);
+        let legacy = std::mem::take(&mut self.legacy_count);
         let scope = self.bindings.len();
         let base = self.types.len();
         let output = std::mem::replace(&mut self.output, f.result);
@@ -502,6 +519,7 @@ impl<'a> Builder<'a> {
         self.bindings.truncate(scope);
         self.locals = params;
         self.mutable = mutable;
+        self.legacy_count = legacy;
         self.active.pop();
         let register = self.push(
             Step::Inline {

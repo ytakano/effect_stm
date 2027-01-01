@@ -922,6 +922,21 @@ impl<'a> Model<'a> {
         regs: &mut Vec<(Ty, Value)>,
         scope: Scope,
     ) -> std::result::Result<Exit, BodyExit<Failure>> {
+        let outer = self.variables.len();
+        let result = self.execute_block(signature, code, inputs, observer, regs, scope);
+        self.variables.truncate(outer);
+        result
+    }
+
+    fn execute_block(
+        &mut self,
+        signature: &[Ty],
+        code: &[Step],
+        inputs: &[Value],
+        observer: &mut impl Observer,
+        regs: &mut Vec<(Ty, Value)>,
+        scope: Scope,
+    ) -> std::result::Result<Exit, BodyExit<Failure>> {
         if scope.depth >= MAX_EXPRESSION_DEPTH {
             return Err(Failure::Invalid.into());
         }
@@ -936,6 +951,7 @@ impl<'a> Model<'a> {
                 step,
                 Step::Param(_)
                     | Step::LocalDecl(_)
+                    | Step::LegacyInit { .. }
                     | Step::LocalInit { .. }
                     | Step::LocalRead { .. }
                     | Step::LocalWrite { .. }
@@ -966,6 +982,17 @@ impl<'a> Model<'a> {
                         observer.tick()?;
                     }
                     self.scratch = locals.iter().map(Scratch::new).collect();
+                    unit
+                }
+                Step::LegacyInit { local, value } => {
+                    let initial = reg(*value)?;
+                    if self.schema.shared_layout().is_none()
+                        || *local != self.variables.len()
+                        || initial.0 != WORD
+                    {
+                        return Err(Failure::Invalid.into());
+                    }
+                    self.variables.push(initial.clone());
                     unit
                 }
                 Step::LocalInit { local, ty, value } => {

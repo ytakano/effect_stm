@@ -507,6 +507,11 @@ pub enum Step {
         ty: Ty,
         value: usize,
     },
+    /// Compatibility binding for a u32 carry evaluated at loop entry.
+    LegacyInit {
+        local: usize,
+        value: usize,
+    },
     /// Snapshot a value into an immutable SSA result.
     LocalRead {
         local: usize,

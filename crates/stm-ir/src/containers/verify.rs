@@ -344,6 +344,7 @@ impl Verifier<'_> {
         // The source and every later immutable snapshot are charged separately.
         let storage = match *step {
             Step::LocalInit { ty, .. } => ty,
+            Step::LegacyInit { .. } => WORD,
             _ => ty,
         };
         let words = storage.words(&self.store.definitions)?;
@@ -530,6 +531,7 @@ impl Verifier<'_> {
         }
         self.instructions += code.len();
         let base = self.types.len();
+        let local_base = self.value_locals.len();
         let mut indices = vec![];
         let mut flow = None;
         let mut prefix = matches!(scope, Scope::Function);
@@ -552,6 +554,7 @@ impl Verifier<'_> {
                 step,
                 Step::Call(..)
                     | Step::LocalInit { .. }
+                    | Step::LegacyInit { .. }
                     | Step::LocalRead { .. }
                     | Step::LocalWrite { .. }
             ) {
@@ -563,6 +566,15 @@ impl Verifier<'_> {
             let mut inline = None;
             let ty = match *step {
                 Step::Param(_) | Step::LocalDecl(_) => return None,
+                Step::LegacyInit { local, value } => {
+                    self.store.shared_layout()?;
+                    if local != self.value_locals.len() {
+                        return None;
+                    }
+                    self.expect(value, WORD)?;
+                    self.value_locals.push(WORD);
+                    Ty::Unit
+                }
                 Step::LocalInit { local, ty, value } => {
                     self.store.shared_layout()?;
                     if !prefix || local != self.value_locals.len() {
@@ -808,6 +820,7 @@ impl Verifier<'_> {
         }
         self.types.truncate(base);
         self.constants.truncate(base);
+        self.value_locals.truncate(local_base);
         match (flow, scope) {
             (Some(flow), _) => Some(flow),
             (None, Scope::Branch | Scope::Iteration(_)) => Some(Flow::Continue(path)),

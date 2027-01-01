@@ -514,6 +514,14 @@ fn step(
             return quote!(let #dst=self.#a;);
         }
         Step::LocalDecl(ref locals) => return local::declare(locals),
+        Step::LegacyInit { local, value } => {
+            let name = local::variable(local);
+            let value = reg(value);
+            return quote! {
+                #[allow(unused_mut, reason="a loop may exit without updating its carry")]
+                let mut #name: __p::u32 = #value;
+            };
+        }
         Step::LocalInit {
             local,
             ty: item,
