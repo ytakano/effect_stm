@@ -1,15 +1,38 @@
 //! Worker-owned storage for a single attempt's local containers.
 //! Generated code initializes each view again on every attempt.
 
-use super::{Failure, Fault, Result};
+use super::{Codec, Failure, Fault, Result};
+use core::{marker::PhantomData, ops::Range};
 
-fn capacity(words: &[u32], header: usize) -> Result<u32> {
+// Keep inference for the original one-word constructors and finish checks.
+pub type LocalQueue<'a> = TypedLocalQueue<'a, u32>;
+pub type LocalVec<'a> = TypedLocalVec<'a, u32>;
+pub type LocalArray<'a> = TypedLocalArray<'a, u32>;
+
+fn capacity<T: Codec>(words: &[u32], header: usize) -> Result<u32> {
     words
         .len()
         .checked_sub(header)
-        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| T::WORDS != 0 && n.is_multiple_of(T::WORDS))
+        .and_then(|n| u32::try_from(n / T::WORDS).ok())
         .filter(|&n| n > 0)
         .ok_or(Failure::Invalid)
+}
+
+// Indices and header counts are in elements. Convert only at the codec boundary.
+fn slot<T: Codec>(index: usize) -> Result<Range<usize>> {
+    let start = index.checked_mul(T::WORDS).ok_or(Failure::Invalid)?;
+    let end = start.checked_add(T::WORDS).ok_or(Failure::Invalid)?;
+    Ok(start..end)
+}
+
+fn read<T: Codec>(data: &[u32], index: usize) -> Result<T> {
+    T::decode(data.get(slot::<T>(index)?).ok_or(Failure::Invalid)?)
+}
+
+fn write<T: Codec>(data: &mut [u32], index: usize, value: T) -> Result<()> {
+    value.encode(data.get_mut(slot::<T>(index)?).ok_or(Failure::Invalid)?);
+    Ok(())
 }
 
 fn checked_index(index: u32, len: u32) -> Result<usize> {
@@ -22,14 +45,18 @@ fn checked_index(index: u32, len: u32) -> Result<usize> {
 /// A FIFO whose length and head precede its ring of values. Only a push
 /// can make a slot readable after initialization or a clear.
 #[doc(hidden)]
-pub struct LocalQueue<'a> {
+pub struct TypedLocalQueue<'a, T> {
+    element: PhantomData<T>,
     words: &'a mut [u32],
 }
 
-impl<'a> LocalQueue<'a> {
+impl<'a, T: Codec> TypedLocalQueue<'a, T> {
     pub fn new(words: &'a mut [u32]) -> Result<Self> {
-        capacity(words, 2)?;
-        let mut queue = Self { words };
+        capacity::<T>(words, 2)?;
+        let mut queue = Self {
+            words,
+            element: PhantomData,
+        };
         queue.clear()?;
         Ok(queue)
     }
@@ -48,10 +75,10 @@ impl<'a> LocalQueue<'a> {
     }
 
     // The head is below capacity and the distance is at most capacity.
-    // Subtract before adding to wrap without overflow or division.
+    // Subtract before adding to wrap without overflow or modulo.
     fn offset(&self, distance: usize) -> usize {
         let head = self.words[1] as usize;
-        let until_wrap = self.words.len() - 2 - head;
+        let until_wrap = (self.words.len() - 2) / T::WORDS - head;
         if distance >= until_wrap {
             distance - until_wrap
         } else {
@@ -59,23 +86,23 @@ impl<'a> LocalQueue<'a> {
         }
     }
 
-    pub fn push_back(&mut self, value: u32) -> Result<()> {
+    pub fn push_back(&mut self, value: T) -> Result<()> {
         let len = self.len()? as usize;
-        if len == self.words.len() - 2 {
+        if len == (self.words.len() - 2) / T::WORDS {
             return Err(Failure::Full);
         }
         let tail = self.offset(len);
-        self.words[2 + tail] = value;
+        write(&mut self.words[2..], tail, value)?;
         self.words[0] += 1;
         Ok(())
     }
 
-    pub fn pop_front(&mut self) -> Result<u32> {
+    pub fn pop_front(&mut self) -> Result<T> {
         if self.is_empty()? {
             return Err(Failure::Empty);
         }
         let head = self.words[1] as usize;
-        let value = self.words[2 + head];
+        let value = read(&self.words[2..], head)?;
         self.words[1] = self.offset(1) as u32;
         self.words[0] -= 1;
         Ok(value)
@@ -83,7 +110,7 @@ impl<'a> LocalQueue<'a> {
 
     /// Check the queue after the body returns, including early returns.
     pub fn finish(words: &[u32]) -> Result<()> {
-        let capacity = capacity(words, 2)?;
+        let capacity = capacity::<T>(words, 2)?;
         if words[0] > capacity || words[1] >= capacity {
             return Err(Failure::Invalid);
         }
@@ -97,15 +124,19 @@ impl<'a> LocalQueue<'a> {
 /// Vectors and stacks share a length word followed by their elements.
 /// Only the initialized prefix is accessible, even through indexed writes.
 #[doc(hidden)]
-pub struct LocalVec<'a> {
+pub struct TypedLocalVec<'a, T> {
+    element: PhantomData<T>,
     words: &'a mut [u32],
 }
 
-impl<'a> LocalVec<'a> {
+impl<'a, T: Codec> TypedLocalVec<'a, T> {
     pub fn new(words: &'a mut [u32]) -> Result<Self> {
-        capacity(words, 1)?;
+        capacity::<T>(words, 1)?;
         words[0] = 0;
-        Ok(Self { words })
+        Ok(Self {
+            words,
+            element: PhantomData,
+        })
     }
 
     pub fn len(&self) -> Result<u32> {
@@ -121,35 +152,35 @@ impl<'a> LocalVec<'a> {
         Ok(())
     }
 
-    pub fn push(&mut self, value: u32) -> Result<()> {
+    pub fn push(&mut self, value: T) -> Result<()> {
         let len = self.len()? as usize;
-        if len == self.words.len() - 1 {
+        if len == (self.words.len() - 1) / T::WORDS {
             return Err(Failure::Full);
         }
-        self.words[1 + len] = value;
+        write(&mut self.words[1..], len, value)?;
         self.words[0] += 1;
         Ok(())
     }
 
-    pub fn pop(&mut self) -> Result<u32> {
-        let len = self.len()?;
-        self.words[0] = len.checked_sub(1).ok_or(Failure::Empty)?;
-        Ok(self.words[len as usize])
+    pub fn pop(&mut self) -> Result<T> {
+        let index = self.len()?.checked_sub(1).ok_or(Failure::Empty)?;
+        let value = read(&self.words[1..], index as usize)?;
+        self.words[0] = index;
+        Ok(value)
     }
 
-    pub fn get(&self, index: u32) -> Result<u32> {
-        Ok(self.words[1 + checked_index(index, self.len()?)?])
+    pub fn get(&self, index: u32) -> Result<T> {
+        read(&self.words[1..], checked_index(index, self.len()?)?)
     }
 
-    pub fn set(&mut self, index: u32, value: u32) -> Result<()> {
-        let slot = 1 + checked_index(index, self.len()?)?;
-        self.words[slot] = value;
-        Ok(())
+    pub fn set(&mut self, index: u32, value: T) -> Result<()> {
+        let slot = checked_index(index, self.len()?)?;
+        write(&mut self.words[1..], slot, value)
     }
 
     /// Only stacks represent pending work that must be drained or cleared.
     pub fn finish(words: &[u32]) -> Result<()> {
-        let capacity = capacity(words, 1)?;
+        let capacity = capacity::<T>(words, 1)?;
         if words[0] > capacity {
             return Err(Failure::Invalid);
         }
@@ -160,35 +191,48 @@ impl<'a> LocalVec<'a> {
     }
 }
 
-/// All positions are immediately readable in a freshly zeroed array.
+/// All positions are immediately readable in a freshly initialized array.
 #[doc(hidden)]
-pub struct LocalArray<'a> {
+pub struct TypedLocalArray<'a, T> {
+    element: PhantomData<T>,
     words: &'a mut [u32],
 }
 
 impl<'a> LocalArray<'a> {
     pub fn new(words: &'a mut [u32]) -> Result<Self> {
-        capacity(words, 0)?;
-        words.fill(0);
-        Ok(Self { words })
+        Self::filled(words, 0)
+    }
+}
+
+impl<'a, T: Codec> TypedLocalArray<'a, T> {
+    pub fn filled(words: &'a mut [u32], value: T) -> Result<Self> {
+        capacity::<T>(words, 0)?;
+        let (first, rest) = words.split_at_mut(T::WORDS);
+        value.encode(first);
+        for element in rest.chunks_exact_mut(T::WORDS) {
+            element.copy_from_slice(first);
+        }
+        Ok(Self {
+            words,
+            element: PhantomData,
+        })
     }
 
     pub fn len(&self) -> Result<u32> {
-        Ok(self.words.len() as u32)
+        Ok((self.words.len() / T::WORDS) as u32)
     }
 
     pub fn is_empty(&self) -> Result<bool> {
         Ok(self.words.is_empty())
     }
 
-    pub fn get(&self, index: u32) -> Result<u32> {
-        Ok(self.words[checked_index(index, self.len()?)?])
+    pub fn get(&self, index: u32) -> Result<T> {
+        read(self.words, checked_index(index, self.len()?)?)
     }
 
-    pub fn set(&mut self, index: u32, value: u32) -> Result<()> {
+    pub fn set(&mut self, index: u32, value: T) -> Result<()> {
         let slot = checked_index(index, self.len()?)?;
-        self.words[slot] = value;
-        Ok(())
+        write(self.words, slot, value)
     }
 }
 
@@ -275,6 +319,85 @@ mod tests {
         assert_eq!(words, [7, 8]);
         assert_eq!(LocalQueue::finish(&[0, 1, 0]), Err(Failure::Invalid));
         assert_eq!(LocalQueue::finish(&[2, 0, 0]), Err(Failure::Invalid));
+    }
+
+    #[test]
+    fn typed_buffers_require_a_positive_number_of_complete_elements() {
+        let mut words = [9; 5];
+        assert!(matches!(
+            TypedLocalArray::filled(&mut words, ()),
+            Err(Failure::Invalid)
+        ));
+        assert!(matches!(
+            TypedLocalArray::filled(&mut words, 0u64),
+            Err(Failure::Invalid)
+        ));
+        assert!(matches!(
+            TypedLocalQueue::<u64>::new(&mut words),
+            Err(Failure::Invalid)
+        ));
+        assert!(matches!(
+            TypedLocalVec::<u64>::new(&mut words[..4]),
+            Err(Failure::Invalid)
+        ));
+        assert_eq!(words, [9; 5]);
+        assert_eq!(
+            TypedLocalQueue::<u64>::finish(&[0, 1, 1, 1]),
+            Err(Failure::Invalid)
+        );
+        assert_eq!(
+            TypedLocalVec::<u64>::finish(&[2, 1, 1]),
+            Err(Failure::Invalid)
+        );
+        assert_eq!(slot::<u64>(usize::MAX), Err(Failure::Invalid));
+        assert_eq!(slot::<u64>(usize::MAX / 2), Err(Failure::Invalid));
+    }
+
+    #[test]
+    fn multiword_queue_wraps_without_reading_old_payloads() -> Result<()> {
+        let mut words = [u32::MAX; 6];
+        let mut queue = TypedLocalQueue::<u64>::new(&mut words)?;
+        assert_eq!(queue.pop_front(), Err(Failure::Empty));
+        queue.push_back(0x1_0000_0002)?;
+        queue.push_back(0x3_0000_0004)?;
+        assert_eq!(queue.push_back(0), Err(Failure::Full));
+        assert_eq!(queue.pop_front()?, 0x1_0000_0002);
+        queue.push_back(0x5_0000_0006)?;
+        assert_eq!(queue.pop_front()?, 0x3_0000_0004);
+        assert_eq!(queue.pop_front()?, 0x5_0000_0006);
+        queue.push_back(0)?;
+        assert_eq!(TypedLocalQueue::<u64>::finish(&words), Err(Failure::Limit));
+
+        let mut queue = TypedLocalQueue::<u64>::new(&mut words)?;
+        assert_eq!(queue.pop_front(), Err(Failure::Empty));
+        assert_eq!(words, [0, 0, 6, 5, 0, 0]);
+        TypedLocalQueue::<u64>::finish(&words)
+    }
+
+    #[test]
+    fn multiword_array_and_vector_preserve_bits_and_element_bounds() -> Result<()> {
+        let mut words = [0; 7];
+        let bits = 0x7ff8_0000_0000_0042;
+        let mut array = TypedLocalArray::filled(&mut words[1..], f64::from_bits(bits))?;
+        assert_eq!(array.len()?, 3);
+        array.set(1, -0.0)?;
+        assert_eq!(array.set(3, 1.0), Err(Failure::Stm(Fault::OutOfBounds)));
+        assert_eq!(array.get(0)?.to_bits(), bits);
+        assert_eq!(array.get(1)?.to_bits(), (-0.0f64).to_bits());
+        assert_eq!(array.get(2)?.to_bits(), bits);
+
+        let mut vector = TypedLocalVec::<i64>::new(&mut words)?;
+        assert_eq!(vector.get(0), Err(Failure::Stm(Fault::OutOfBounds)));
+        for value in [i64::MIN, -1, i64::MAX] {
+            vector.push(value)?;
+        }
+        assert_eq!(vector.push(0), Err(Failure::Full));
+        vector.set(1, -123)?;
+        assert_eq!(vector.pop()?, i64::MAX);
+        assert_eq!(vector.pop()?, -123);
+        assert_eq!(vector.pop()?, i64::MIN);
+        assert_eq!(vector.pop(), Err(Failure::Empty));
+        TypedLocalVec::<i64>::finish(&words)
     }
 
     #[test]

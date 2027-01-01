@@ -13,7 +13,9 @@ mod recovery;
 mod tree;
 pub use linear::{Deque, List, Ring};
 #[doc(hidden)]
-pub use local::{LocalArray, LocalBitSet, LocalQueue, LocalVec};
+pub use local::{
+    LocalArray, LocalBitSet, LocalQueue, LocalVec, TypedLocalArray, TypedLocalQueue, TypedLocalVec,
+};
 pub use recovery::{Image, Sequence, entries, sequence};
 pub use tree::Tree;
 
