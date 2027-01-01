@@ -35,7 +35,10 @@
   ],
   "figures": {
     "1": {
-      "focus": true
+      "focus": true,
+      "focus_limits_ns": {
+        "yada": 500
+      }
     },
     "2": {
       "match_figure1": true

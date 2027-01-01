@@ -165,7 +165,7 @@ class Axes(unittest.TestCase):
         layout = {"tx": rows, "figures": {"1": {"focus": True}}}
         with patch.object(plot, "draw_focus") as render:
             draw(1, {}, decision, layout, "output")
-            render.assert_called_once_with(1, {}, rows, decision, "output")
+            render.assert_called_once_with(1, {}, rows, decision, {"focus": True}, "output")
         axes = focus_axes(rows, decision)
         self.assertEqual([a["apps"] for a in axes], [[app] for app in apps])
         self.assertTrue(all(a["unit"] == "ns" for a in axes))
@@ -180,6 +180,17 @@ class Axes(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "axis target"):
                 focus_axes(rows, decision)
 
+    def test_focus_limits_override_only_the_named_app(self):
+        decision = {"panels": {"tx": {"medians": dict.fromkeys(APPS, 100)}}}
+        for apps in (APPS, APPS[::-1]):
+            rows = [apps[:4], apps[4:]]
+            expected = focus_axes(rows, decision)
+            expected[apps.index("yada")]["ticks"] = [0, 100, 200, 300, 400, 500]
+            self.assertEqual(focus_axes(rows, decision, {"yada": 500}), expected)
+        for limits in ({"ydaa": 500}, {"yada": True}, {"yada": "500"}, {"yada": 0}):
+            with self.subTest(limits=limits), self.assertRaises(ValueError):
+                focus_axes(rows, decision, limits)
+
     def test_completion_uses_figure_one_order_with_or_without_layout_override(self):
         pilot = [APPS[:4], APPS[4:]]
         override = [APPS[3:], APPS[:3]]
@@ -189,7 +200,7 @@ class Axes(unittest.TestCase):
             for f in (1, 2):
                 with patch.object(plot, "draw_focus") as render:
                     draw(f, {}, decision, layout | {"figures": figures}, "output")
-                    render.assert_called_once_with(f, {}, rows, decision, "output")
+                    render.assert_called_once_with(f, {}, rows, decision, figures[str(f)], "output")
 
     @unittest.skipUnless(find_spec("matplotlib"), "requires Matplotlib")
     def test_completion_panels_cover_each_apps_largest_q3_in_ms(self):

@@ -197,13 +197,18 @@ def lines(ax, entries):
     ax.set_xlabel("Workers", labelpad=1)
 
 
-def focus_axes(rows, decision):
+def focus_axes(rows, decision, limits=None):
     """Figure 1 uses a separate ns axis for each app in reading order."""
+    if limits is None:
+        limits = {}
+    require(isinstance(limits, dict)
+            and all(app in APPS and type(value) in (int, float) for app, value in limits.items()),
+            "focus_limits_ns must map known apps to numeric axis limits")
     medians = decision["panels"]["tx"]["medians"]
     axes = []
     for row in rows:
         for app in row:
-            n, step = intervals(2*medians[app])
+            n, step = intervals(limits.get(app, 2*medians[app]))
             axes.append(dict(apps=[app], unit="ns", ticks=[i*step for i in range(n+1)]))
     return axes
 
@@ -267,12 +272,13 @@ def focus_footer(runs):
     return prefix + f"{sum(done for done, _ in runs.values())}/{total} planned runs completed."
 
 
-def draw_focus(f, data, rows, decision, output):
+def draw_focus(f, data, rows, decision, opts, output):
     import matplotlib.pyplot as plt
     from matplotlib.lines import Line2D
     from matplotlib.ticker import FuncFormatter
 
-    axes = focus_axes(rows, decision) if f == 1 else completion_axes(rows, data)
+    axes = (focus_axes(rows, decision, opts.get("focus_limits_ns")) if f == 1
+            else completion_axes(rows, data))
     width, height = WIDTH_MM*72/25.4, 531 if f == 1 else 512
     left, right, gap, h = 30, 5, 32, 77
     w = (width-left-right-gap)/2
@@ -332,7 +338,7 @@ def draw_focus(f, data, rows, decision, output):
 def draw(f, data, decision, layout, output):
     opts = layout.get("figures", {}).get(str(f), {})
     if (f == 1 and opts.get("focus") is True) or (f == 2 and opts.get("match_figure1") is True):
-        return draw_focus(f, data, panels(decision, layout, 1), decision, output)
+        return draw_focus(f, data, panels(decision, layout, 1), decision, opts, output)
     rows = panels(decision, layout, f)
     if f == 3 and opts.get("version_grouping") is True:
         from .plot_grouping import draw_grouping
