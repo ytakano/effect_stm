@@ -44,10 +44,10 @@ stm::stm_module! {
                 pending: Stack<u32, 8>,
                 seen: BitSet<8>,
                 members: Vec<u32, 8>,
+                root: u32 = start,
             }
             pending.push(start);
             seen.insert(start);
-            let mut root = start;
             for i in 0..bounded(limit, 8) {
                 if pending.is_empty() { break; }
                 let v = pending.pop();

@@ -30,7 +30,7 @@ stm::stm_module! {
         pub shared { values: [u32; 1024] }
 
         pub transaction sum8(base: u32) -> u32 {
-            let mut total = 0;
+            local { total: u32 = 0 }
             for i in 0..8 {
                 total = total + read(values[base + i]);
             }
@@ -107,7 +107,8 @@ macro_rules! list_workload {
                 }
 
                 pub transaction contains8(key: u32) -> u32 {
-                    let mut p = read(root);
+                    local { p: u32 = key }
+                    p = read(root);
                     for i in 0..8 {
                         if p == 0 { return 0; }
                         let index = p - 1;

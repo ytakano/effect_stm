@@ -312,7 +312,7 @@ fn partial_iterations_do_not_license_an_entire_span() {
                 write(a[2 * i + k], 1);
             }
         }),
-        quote!(let mut j = n; for k in 0..bounded(2, 2) {
+        quote!(j = n; for k in 0..bounded(2, 2) {
             write(a[2*i + j], 1); j = j + 1;
         }),
     ] {
@@ -321,6 +321,7 @@ fn partial_iterations_do_not_license_an_entire_span() {
                 pub mod m {
                     pub shared { h: [u32; 2], a: [u32; 4] }
                     pub transaction set(i: u32, n: u32) -> u32 {
+                        local { j: u32 = n }
                         write(h[i], 1);
                         #body
                         0
@@ -785,13 +786,13 @@ fn retained_iterations_group_same_index_writes_only_inside_their_region() {
 }
 
 #[test]
-fn carried_indices_are_dynamic_and_break_can_publish_a_prefix() {
+fn mutable_indices_are_dynamic_and_break_can_publish_a_prefix() {
     check(
         quote! {
             pub mod m {
                 pub shared { a: [u32; 2], b: [u32; 2], c: [u32; 2], d: [u32; 2], e: [u32; 2] }
                 pub transaction put(n: u32) -> u32 {
-                    let mut row = 0;
+                    local { row: u32 = 0 }
                     for i in 0..bounded(n, 2) {
                         write(a[row], 1);
                         write(b[row], 2);

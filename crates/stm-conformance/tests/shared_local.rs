@@ -56,10 +56,9 @@ fixture! {
         pub transaction inspect() -> u32 { read(last) }
         pub transaction choice() -> u32 { or_else({ retry(); }, { read(last) }) }
         pub transaction drain(n: u32) -> u32 {
-            local { q: Queue<u32, 2> }
+            local { q: Queue<u32, 2>, sum: u32 = 0 }
             q.push_back(4);
             q.push_back(5);
-            let mut sum = 0;
             for j in 0..bounded(n, 3) {
                 if q.is_empty() { break; }
                 sum = sum + q.pop_front();

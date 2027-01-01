@@ -171,8 +171,8 @@ fn helpers_and_branches_contribute_only_their_reachable_path_costs() {
         pub shared { a:[u64;4], b:[u32;6] }
         fn look(j:u32)->u32 { if j<3 {return cast::<u32>(read(a[j]));} read(b[j]) }
         pub transaction choose(p:bool,j:u32)->u32 {
+            local { n:u32=0 }
             if p { write(a[j],1u64); return look(j); }
-            let mut n=0;
             for k in 0..3 { n=n+read(b[k]); }
             n
         }
@@ -361,10 +361,10 @@ fn bounded_carries_are_lexical_and_require_one_final_assignment() {
 }
 
 #[test]
-fn retained_carry_storage_and_generated_body_do_not_scale_with_the_limit() {
+fn local_storage_and_generated_body_do_not_scale_with_the_limit() {
     let source = module(
         "a:[u32;4]",
-        "let mut x=i; for j in 0..bounded(i,1) {
+        "local { x:u32=i } for j in 0..bounded(i,1) {
         if x==0 {break;} x=read(a[x]); } x",
     );
     let build = |source: &str| {
