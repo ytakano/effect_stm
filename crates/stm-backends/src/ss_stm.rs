@@ -196,6 +196,20 @@ impl<H: Observer, P: Backoff, D: Diagnostics> Backend for Bounded<H, P, D> {
         scratch.counts.snapshot()
     }
 
+    #[cfg(feature = "conflict-diagnostic")]
+    fn record_conflicts<const R: usize, const W: usize>(
+        scratch: &mut Self::Scratch<R, W>,
+        reasons: [u32; 5],
+    ) {
+        scratch.counts.record_conflicts(reasons);
+    }
+
+    fn specialization_details<const R: usize, const W: usize>(
+        scratch: &Self::Scratch<R, W>,
+    ) -> Option<stm_spi::SpecializationDetails> {
+        scratch.counts.specialization()
+    }
+
     fn take_counters<const R: usize, const W: usize>(
         scratch: &mut Scratch<R, W, P, D>,
     ) -> Option<Counters> {
@@ -273,6 +287,7 @@ impl<
 > Tx<'a, N, R, W, H, P, D, L>
 {
     fn begin(store: &'a Store<N>, scratch: &'a mut Scratch<R, W, P, D>, layout: L) -> Self {
+        scratch.counts.count(|d| &mut d.attempts);
         scratch.conflict = usize::MAX;
         Self {
             layout,
@@ -454,9 +469,11 @@ impl<
             scratch.counts.entry(validation(reason));
             // Only prepare sets locked, after a successful CAS. Read-time
             // validation can check every observation, even a pending write.
-            if ((READING && cfg!(feature = "ss-pair-ro")) || !read.locked)
-                && version::load::<H>(&layout.get(&store.cells, read.slot)?.version) != read.version
-            {
+            if !(READING && cfg!(feature = "ss-pair-ro")) && read.locked {
+                continue;
+            }
+            scratch.counts.count(|d| &mut d.rechecked_versions);
+            if version::load::<H>(&layout.get(&store.cells, read.slot)?.version) != read.version {
                 scratch.conflict = read.slot;
                 return Err(Fault::Conflict(reason));
             }
@@ -627,6 +644,8 @@ impl<
             version,
             locked: false,
         };
+        self.scratch.counts.count(|d| &mut d.single_reads);
+        self.scratch.counts.count(|d| &mut d.read_registrations);
         self.read_len = PRIOR + 1;
         let bit = 1u64.wrapping_shl(slot as u32);
         self.seen = if PRIOR == 0 { bit } else { self.seen | bit };
@@ -725,6 +744,7 @@ impl<
                     locked: false,
                 };
             }
+            self.scratch.counts.count(|d| &mut d.read_registrations);
             self.read_len += 1;
             self.seen |= bit;
         }
@@ -771,6 +791,10 @@ impl<
                     version: version::load::<H>(&cell.version),
                     locked: false,
                 };
+                if self.end == 0 {
+                    self.scratch.counts.count(|d| &mut d.prefetches);
+                }
+                self.scratch.counts.count(|d| &mut d.prefetched_words);
                 self.end += 1;
             }
         }
@@ -784,6 +808,7 @@ impl<
     #[cfg(feature = "ss-pair-ro")]
     #[inline(always)]
     fn read_single(&mut self, slot: usize) -> Result<u32, Fault> {
+        self.scratch.counts.count(|d| &mut d.single_read_hints);
         if self.write_len == 0 && self.next >= self.end {
             if self.read_len == 0 {
                 return self.read_first::<0>(slot);
@@ -836,6 +861,7 @@ impl<
     #[cfg(feature = "ss-pair-ro")]
     #[inline(always)]
     fn write_after_single(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
+        self.scratch.counts.count(|d| &mut d.single_write_hints);
         if self.write_len != 0 || (!L::SEGMENTED && slot >= N) || W == 0 {
             return self.write_after_hint_miss(slot, value);
         }
@@ -862,6 +888,7 @@ impl<
         if Self::TRACK_MAX {
             self.max_write_slot = slot;
         }
+        self.scratch.counts.count(|d| &mut d.single_writes);
         self.write_len = 1;
         #[cfg(test)]
         {
@@ -902,6 +929,7 @@ impl<
     #[inline(always)]
     fn commit_read_only(self) -> Result<(), Fault> {
         if self.write_len == 0 {
+            self.scratch.counts.count(|d| &mut d.read_only);
             return Ok(());
         }
         self.commit()

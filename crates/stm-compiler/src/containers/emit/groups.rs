@@ -2,15 +2,24 @@
 //!
 //! For the fixed value fields, each publishing path writes a union of
 //! pieces. Each straight-line region contributes one piece of statically
-//! addressed writes and one per distinct index value number and array length,
-//! instantiated at the selected row.
+//! addressed writes and one per distinct row expression and row count,
+//! instantiated at the selected row. See `rows` for the common partition
+//! of each physical word position and the proof for affine indices.
 //! Splitting even when two indices could alias is conservative. A failed
 //! operation cannot publish a prefix, and restoring an alternative removes
 //! whole pieces. Therefore identical nonempty sets of writing pieces imply
 //! that a writer of any group member writes the entire group.
 //!
-//! For S checked steps and E written words (at most 64 per write step),
-//! the compiler keeps O(S + E) entries. It never enumerates array rows.
+//! The comparison-only RLAR map applies the same incidence test to the
+//! union of reads and writes, including read-only paths. A discarded
+//! alternative retains its observations but loses its writes, so its
+//! accesses are conservatively isolated. Dynamic nodes stay ungrouped
+//! because their separate analysis proves only a write invariant.
+//!
+//! For S checked steps and E words written (or read or written for RLAR),
+//! the compiler keeps O(S + E) entries. Per analysis, each step has at
+//! most 64 block evaluations, plus purity checks bounded by the verified
+//! nesting depth. No pass enumerates the array domain.
 //! Each signature participates once as an ordered-map insertion key.
 //! The fixed slices store only assignments and column descriptors.
 //! A growable pool adds one relative map for all nodes (see `nodes`).
@@ -24,11 +33,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use stm_ir::containers::ConstantValue;
 
 mod nodes;
+mod rows;
 #[cfg(test)]
 mod tests;
 
-// One word at a fixed offset in every record of a declaration. A scalar
-// declaration has one row. Disjoint columns follow from the checked layout.
+use rows::{Access, Affine, Index, Row};
+
+// One word at a fixed offset in every logical row. A scalar declaration
+// has one row. Disjoint columns follow from the checked layout.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct Column {
     base: usize,
@@ -43,9 +55,9 @@ impl Column {
 }
 
 #[derive(Default)]
-struct Writes {
-    // (straight-line region, value number of the index).
-    indexed: BTreeSet<(usize, usize)>,
+struct Incidence {
+    // (straight-line region, row expression).
+    indexed: BTreeSet<(usize, Row)>,
     // Row -> set of straight-line regions.
     fixed: BTreeMap<usize, BTreeSet<usize>>,
 }
@@ -59,14 +71,26 @@ enum Expression {
     Binary(usize, usize, usize),
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Mode {
+    // Original VG: no affine normalization or analysis of fixed trip counts.
+    Legacy,
+    #[default]
+    Writers,
+    Rlar,
+}
+
 #[derive(Default)]
 struct Analysis {
+    mode: Mode,
     unknown_value_method: bool,
     writes_nodes: bool,
+    alternative: bool,
     region: usize,
-    writes: BTreeMap<Column, Writes>,
+    accesses: Vec<Access>,
     next: usize,
     expressions: BTreeMap<Expression, usize>,
+    affine: BTreeMap<usize, Affine>,
     numbers: Vec<usize>,
     // Track only the types needed by the IR's integer constant folder.
     // Unknown values stay dynamic. Registers follow the emitter's scopes.
@@ -89,41 +113,36 @@ impl Analysis {
             }
             _ => return fresh,
         };
-        *self.expressions.entry(key).or_insert(fresh)
+        let number = *self.expressions.entry(key).or_insert(fresh);
+        if self.mode != Mode::Legacy
+            && number == fresh
+            && let Step::Binary(op, a, b) = *step
+            && let Some(index) = self.binary_index(number, op, a, b)
+        {
+            self.affine.insert(number, index);
+        }
+        number
     }
 
-    fn write(&mut self, store: &Store, op: Operation, index: Option<usize>) {
-        let Kind::Value(item, count) = store.fields()[op.field].kind else {
-            unreachable!("verified shared write")
+    fn record(&mut self, store: &Store, op: Operation, index: Option<usize>) {
+        let Kind::Value(_, count) = store.fields()[op.field].kind else {
+            unreachable!("verified shared access")
         };
-        let (base, target) = value_location(store, op);
-        let stride = item.words(store.definitions()).unwrap() as usize;
         let rows = count.unwrap_or(1) as usize;
-        // Tx::store writes every encoded word, including enum padding.
         // An index into a one-element array must be zero on success.
-        for offset in 0..target.words(store.definitions()).unwrap() as usize {
-            let column = Column {
-                base: base + offset,
-                stride,
-                rows,
-            };
-            let writes = self.writes.entry(column).or_default();
-            let row = match index {
-                Some(r) if rows > 1 => {
-                    let Some(i) = self.constants[r]
-                        .integer()
-                        .and_then(|i| usize::try_from(i).ok())
-                        .filter(|&i| i < rows)
-                    else {
-                        writes.indexed.insert((self.region, self.numbers[r]));
-                        continue;
-                    };
-                    i
-                }
-                _ => 0,
-            };
-            writes.fixed.entry(row).or_default().insert(self.region);
-        }
+        let index = match index {
+            Some(r) if rows > 1 => self.constants[r]
+                .integer()
+                .and_then(|i| usize::try_from(i).ok())
+                .filter(|&i| i < rows)
+                .map_or_else(|| Index::Dynamic(self.index(r)), Index::Fixed),
+            _ => Index::Fixed(0),
+        };
+        self.accesses.push(Access {
+            op,
+            index,
+            region: self.region,
+        });
     }
 
     fn isolated(&mut self, store: &Store, code: &[Step]) {
@@ -133,7 +152,6 @@ impl Analysis {
     }
 
     // Only a straight-line helper has an unambiguous return value here.
-    // Retained loops and their continuations have separate regions.
     fn block(&mut self, store: &Store, code: &[Step]) -> Option<(ConstantValue, usize)> {
         let defs = store.definitions();
         let base = self.types.len();
@@ -143,7 +161,10 @@ impl Analysis {
             let mut value = ConstantValue::infer(step, defs, &self.types, &self.constants);
             let ty = match *step {
                 Step::Call(op, ref args) => {
-                    if matches!(op.method, Method::Write | Method::WriteField(_)) {
+                    let read = matches!(op.method, Method::Read | Method::ReadField(_));
+                    if matches!(op.method, Method::Write | Method::WriteField(_))
+                        || (self.mode == Mode::Rlar && read)
+                    {
                         let index = match store.fields()[op.field].kind {
                             Kind::Value(_, Some(_)) => {
                                 // The verifier pairs each array call with an
@@ -156,10 +177,13 @@ impl Analysis {
                             }
                             _ => None,
                         };
-                        self.write(store, op, index);
-                    } else if matches!(store.fields()[op.field].kind, Kind::Value(..))
-                        && !matches!(op.method, Method::Read | Method::ReadField(_))
-                    {
+                        if self.mode == Mode::Rlar && self.alternative {
+                            // Restoring pending writes keeps observations from
+                            // this branch, including those in nested helpers.
+                            self.region += 1;
+                        }
+                        self.record(store, op, index);
+                    } else if matches!(store.fields()[op.field].kind, Kind::Value(..)) && !read {
                         // Future value operations may write only part of a group.
                         self.unknown_value_method = true;
                     } else {
@@ -169,6 +193,31 @@ impl Analysis {
                 }
                 Step::If { ref body, .. } => {
                     self.isolated(store, body);
+                    Ty::Unit
+                }
+                Step::Repeat {
+                    count,
+                    limit,
+                    ref body,
+                } if self.mode != Mode::Legacy
+                    && let Some(n) = self.constants[count]
+                        .integer()
+                        .and_then(|i| u32::try_from(i).ok())
+                    && n <= limit.min(64)
+                    && body.iter().all(unconditional) =>
+                {
+                    // Only analysis visits these iterations. The checked loop,
+                    // budget and error order in the emitted code are unchanged.
+                    for i in 0..n {
+                        let literal = self.number(&Step::Literal(stm_ir::Value::Constant(i)));
+                        self.numbers.push(literal);
+                        self.types.push(Ty::Value(Type::U32));
+                        self.constants.push(ConstantValue::Integer(i.into()));
+                        self.block(store, body);
+                        self.numbers.pop();
+                        self.types.pop();
+                        self.constants.pop();
+                    }
                     Ty::Unit
                 }
                 Step::Repeat { ref body, .. } | Step::RepeatCarry { ref body, .. } => {
@@ -195,8 +244,14 @@ impl Analysis {
                 Step::Inline { ref body, output } => {
                     // The helper's prefix always runs. Its suffix need
                     // not run if an earlier return reaches this caller.
+                    let caller = self.region;
                     if let Some(result) = self.block(store, body) {
                         (value, number) = result;
+                    } else if self.mode != Mode::Legacy && pure_helper(body) {
+                        // Local returns cannot bypass the caller's next step.
+                        // No shared access used a region we are reclaiming.
+                        // The result keeps the fresh number of this call.
+                        self.region = caller;
                     } else {
                         self.region += 1;
                     }
@@ -207,8 +262,11 @@ impl Analysis {
                     ref right,
                     ..
                 } => {
+                    let outer = self.alternative;
+                    self.alternative = true;
                     self.isolated(store, left);
                     self.isolated(store, right);
+                    self.alternative = outer;
                     Ty::Unit
                 }
                 Step::Match { id, ref arms, .. } => {
@@ -278,6 +336,41 @@ impl Analysis {
     }
 }
 
+// A branch can return from this helper but cannot publish, retry, break
+// the enclosing loop or access shared state. Do not assume which value
+// returns or reuse it across calls.
+fn pure_helper(code: &[Step]) -> bool {
+    code.iter().all(|step| match step {
+        Step::If { body, .. } | Step::Inline { body, .. } => pure_helper(body),
+        Step::Literal(_)
+        | Step::Binary(..)
+        | Step::Not(_)
+        | Step::Neg(_)
+        | Step::Cast(..)
+        | Step::Construct { .. }
+        | Step::Project(..)
+        | Step::Return(_) => true,
+        _ => false,
+    })
+}
+
+// Exclude nested loops to bound expansion independently of nesting depth.
+fn unconditional(step: &Step) -> bool {
+    match step {
+        Step::Inline { body, .. } => pure_helper(body),
+        Step::Call(..)
+        | Step::Index { .. }
+        | Step::Literal(_)
+        | Step::Binary(..)
+        | Step::Not(_)
+        | Step::Neg(_)
+        | Step::Cast(..)
+        | Step::Construct { .. }
+        | Step::Project(..) => true,
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 struct Family {
     columns: Vec<Column>,
@@ -302,10 +395,17 @@ struct Plan {
 }
 
 fn infer(m: &Module) -> Plan {
+    infer_with(m, Mode::Writers)
+}
+
+fn infer_with(m: &Module, mode: Mode) -> Plan {
     if m.store.shared_layout().is_none() {
         return Plan::default();
     }
-    let mut analysis = Analysis::default();
+    let mut analysis = Analysis {
+        mode,
+        ..Default::default()
+    };
     for tx in &m.transactions {
         analysis.isolated(&m.store, &tx.code);
         if analysis.unknown_value_method {
@@ -319,15 +419,17 @@ fn infer(m: &Module) -> Plan {
     // base uniquely identifies the family, even when its own slot is excluded.
     let mut families = BTreeMap::<_, Family>::new();
     let mut fixed = BTreeMap::<_, Vec<usize>>::new();
-    for (column, writes) in analysis.writes {
-        let mut family = if writes.indexed.is_empty() {
+    for (column, incidence) in rows::columns(&m.store, analysis.accesses) {
+        let mut family = if incidence.indexed.is_empty() {
             None
         } else {
-            let family = families.entry((column.rows, writes.indexed)).or_default();
+            let family = families
+                .entry((column.rows, incidence.indexed))
+                .or_default();
             family.columns.push(column);
             Some(family)
         };
-        for (row, signature) in writes.fixed {
+        for (row, signature) in incidence.fixed {
             let indexed = family.as_mut().map(|f| {
                 *f.exceptions.entry(row).or_default() += 1;
                 (f.columns[0].base, row)
@@ -340,7 +442,7 @@ fn infer(m: &Module) -> Plan {
     }
 
     let mut plan = Plan::default();
-    if analysis.writes_nodes {
+    if mode != Mode::Rlar && analysis.writes_nodes {
         plan.node_heads = nodes::infer(&m.store).unwrap_or_default();
     }
     let mut retained = BTreeSet::new();
@@ -396,13 +498,22 @@ impl Plan {
 
 pub(super) fn emit(m: &Module, rt: &TokenStream) -> (TokenStream, bool) {
     let plan = infer(m);
-    let descriptors = plan.descriptors(rt);
-    let marker = quote! {
-        #[doc(hidden)]
-        pub struct __VersionGroups;
-        impl #rt::spi::VersionGroups for __VersionGroups {
-            #descriptors
+    let marker = |name: TokenStream, plan: &Plan| {
+        let descriptors = plan.descriptors(rt);
+        quote! {
+            #[doc(hidden)]
+            pub struct #name;
+            impl #rt::spi::VersionGroups for #name {
+                #descriptors
+            }
         }
     };
-    (marker, plan.has_pairs())
+    let maps = marker(quote!(__VersionGroups), &plan);
+    #[cfg(feature = "vg-comparison")]
+    let maps = {
+        let legacy = marker(quote!(__LegacyVersionGroups), &infer_with(m, Mode::Legacy));
+        let rlar = marker(quote!(__RlarVersionGroups), &infer_with(m, Mode::Rlar));
+        quote!(#maps #legacy #rlar)
+    };
+    (maps, plan.has_pairs())
 }

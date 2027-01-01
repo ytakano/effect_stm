@@ -1,0 +1,376 @@
+{
+  "1": [
+    {
+      "apps": [
+        "bayes"
+      ],
+      "unit": "ns",
+      "ticks": [
+        0,
+        50,
+        100,
+        150
+      ]
+    },
+    {
+      "apps": [
+        "labyrinth"
+      ],
+      "unit": "ns",
+      "ticks": [
+        0,
+        50,
+        100,
+        150,
+        200
+      ]
+    },
+    {
+      "apps": [
+        "yada"
+      ],
+      "unit": "ns",
+      "ticks": [
+        0,
+        100,
+        200,
+        300,
+        400,
+        500
+      ]
+    },
+    {
+      "apps": [
+        "genome"
+      ],
+      "unit": "ns",
+      "ticks": [
+        0,
+        50,
+        100,
+        150,
+        200,
+        250
+      ]
+    },
+    {
+      "apps": [
+        "ssca2"
+      ],
+      "unit": "ns",
+      "ticks": [
+        0,
+        100,
+        200,
+        300,
+        400
+      ]
+    },
+    {
+      "apps": [
+        "vacation"
+      ],
+      "unit": "ns",
+      "ticks": [
+        0.0,
+        250.0,
+        500.0,
+        750.0
+      ]
+    },
+    {
+      "apps": [
+        "kmeans"
+      ],
+      "unit": "ns",
+      "ticks": [
+        0,
+        1000,
+        2000,
+        3000
+      ]
+    },
+    {
+      "apps": [
+        "intruder"
+      ],
+      "unit": "ns",
+      "ticks": [
+        0,
+        200,
+        400,
+        600
+      ]
+    }
+  ],
+  "2": [
+    {
+      "apps": [
+        "bayes"
+      ],
+      "unit": "ms",
+      "ticks": [
+        0,
+        10,
+        20,
+        30,
+        40
+      ]
+    },
+    {
+      "apps": [
+        "labyrinth"
+      ],
+      "unit": "ms",
+      "ticks": [
+        0,
+        1000,
+        2000,
+        3000,
+        4000,
+        5000
+      ]
+    },
+    {
+      "apps": [
+        "yada"
+      ],
+      "unit": "ms",
+      "ticks": [
+        0.0,
+        250.0,
+        500.0,
+        750.0,
+        1000.0,
+        1250.0
+      ]
+    },
+    {
+      "apps": [
+        "genome"
+      ],
+      "unit": "ms",
+      "ticks": [
+        0,
+        50,
+        100,
+        150,
+        200,
+        250
+      ]
+    },
+    {
+      "apps": [
+        "ssca2"
+      ],
+      "unit": "ms",
+      "ticks": [
+        0.0,
+        2500.0,
+        5000.0,
+        7500.0,
+        10000.0
+      ]
+    },
+    {
+      "apps": [
+        "vacation"
+      ],
+      "unit": "ms",
+      "ticks": [
+        0,
+        500,
+        1000,
+        1500,
+        2000
+      ]
+    },
+    {
+      "apps": [
+        "kmeans"
+      ],
+      "unit": "ms",
+      "ticks": [
+        0,
+        1000,
+        2000,
+        3000
+      ]
+    },
+    {
+      "apps": [
+        "intruder"
+      ],
+      "unit": "ms",
+      "ticks": [
+        0,
+        500,
+        1000,
+        1500,
+        2000
+      ]
+    }
+  ],
+  "3": [
+    {
+      "metric": "active_version_words_reduction",
+      "apps": [
+        "ssca2",
+        "vacation",
+        "bayes",
+        "labyrinth",
+        "kmeans"
+      ],
+      "no_groups": [
+        "genome",
+        "intruder",
+        "yada"
+      ],
+      "unit": "%",
+      "ticks": [
+        0,
+        25,
+        50
+      ]
+    },
+    {
+      "metric": "median_latency_reduction",
+      "apps": [
+        "ssca2",
+        "vacation",
+        "bayes",
+        "labyrinth",
+        "kmeans"
+      ],
+      "no_groups": [
+        "genome",
+        "intruder",
+        "yada"
+      ],
+      "unit": "%",
+      "ticks": [
+        -20,
+        0,
+        20,
+        40,
+        60
+      ]
+    }
+  ],
+  "4": [
+    {
+      "metric": "conflict_rate",
+      "apps": [
+        "kmeans"
+      ],
+      "unit": "%",
+      "ticks": [
+        0,
+        20,
+        40,
+        60,
+        80
+      ]
+    },
+    {
+      "metric": "pooled_transaction_latency",
+      "apps": [
+        "kmeans"
+      ],
+      "unit": "µs",
+      "ticks": [
+        0,
+        2,
+        4,
+        6
+      ]
+    }
+  ],
+  "5": [
+    {
+      "metric": "conflict_rate",
+      "apps": [
+        "kmeans",
+        "intruder"
+      ],
+      "unit": "%",
+      "ticks": [
+        0,
+        20,
+        40,
+        60,
+        80
+      ]
+    },
+    {
+      "metric": "paired_task_change",
+      "apps": [
+        "kmeans",
+        "intruder"
+      ],
+      "unit": "%",
+      "ticks": [
+        0,
+        2,
+        4,
+        6,
+        8,
+        10,
+        12
+      ]
+    }
+  ],
+  "6": [
+    {
+      "metric": "pooled_median_saved",
+      "apps": [
+        "bayes",
+        "genome",
+        "intruder",
+        "kmeans",
+        "labyrinth",
+        "ssca2",
+        "vacation",
+        "yada"
+      ],
+      "unit": "ns",
+      "ticks": [
+        -20,
+        -10,
+        0,
+        10,
+        20
+      ],
+      "workers": [
+        7
+      ]
+    }
+  ],
+  "7": [
+    {
+      "metric": "pooled_median_saved",
+      "apps": [
+        "bayes",
+        "genome",
+        "intruder",
+        "kmeans",
+        "labyrinth",
+        "ssca2",
+        "vacation",
+        "yada"
+      ],
+      "unit": "ns",
+      "ticks": [
+        -20,
+        -10,
+        0,
+        10,
+        20
+      ],
+      "workers": [
+        1,
+        7
+      ]
+    }
+  ]
+}

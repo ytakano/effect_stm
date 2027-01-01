@@ -8,14 +8,197 @@ use super::version::{self, AtomicVersion, Version};
 use crate::layout::{Destinations, Layout, Segments};
 use crate::{
     atomic::{self, Native, Observer},
-    diagnostics::{Counts, Diagnostics},
+    diagnostics::{AccessCounts as Counts, Diagnostics},
 };
 use core::{marker::PhantomData, sync::atomic::AtomicU32};
 use stm_spi::{Attempt, Backend, ConflictReason, Counters, Fault, Log, Read, Rebase, RebaseError};
 use stm_spi::{SegmentGuard, SegmentedBackend, SegmentedRebase};
 
 const LOCKED: Version = 1;
-const MAX_VERSION: Version = Version::MAX >> 1;
+pub(super) const MAX_VERSION: Version = Version::MAX >> 1;
+
+#[inline]
+pub(super) fn sample<H: Observer>(
+    slot: usize,
+    value: &AtomicU32,
+    lock: &AtomicVersion,
+    rv: Version,
+) -> Result<(u32, Version), Fault> {
+    let before = version::load::<H>(lock);
+    let value = atomic::candidate::<H>(slot, value);
+    let after = version::load::<H>(lock);
+    if before != after || before & LOCKED != 0 || (before >> 1) > rv {
+        return Err(Fault::Conflict(ConflictReason::Read));
+    }
+    Ok((value, before))
+}
+
+#[inline]
+pub(super) fn acquire<H: Observer>(
+    lock: &AtomicVersion,
+    counts: &mut impl Diagnostics,
+) -> Result<Version, Fault> {
+    let old = version::load::<H>(lock);
+    if old & LOCKED != 0 {
+        return Err(Fault::Conflict(ConflictReason::WriteLock));
+    }
+    counts.cas();
+    version::cas::<H>(lock, old, old | LOCKED)
+        .map_err(|_| Fault::Conflict(ConflictReason::WriteLock))
+}
+
+// The clock is unencoded. Even a later validation failure consumes
+// this reservation, preventing reuse of a snapshot timestamp.
+#[inline]
+pub(super) fn reserve<H: Observer>(
+    clock: &AtomicVersion,
+    limit: Version,
+    counts: &mut impl Diagnostics,
+) -> Result<Version, Fault> {
+    let current = version::load::<H>(clock);
+    if current >= limit {
+        return Err(Fault::VersionExhausted);
+    }
+    let wv = current + 1;
+    counts.cas();
+    #[cfg(feature = "clock-cas")]
+    counts.count(|d| &mut d.clock_cas_attempts);
+    version::cas::<H>(clock, current, wv)
+        .map_err(|_| Fault::Conflict(ConflictReason::ClockReservation))?;
+    Ok(wv)
+}
+
+/// Only generated read-only bodies opt into a restricted attempt. Pair is
+/// a hint: recheck both active logs after any branch restoration.
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub(super) enum Access {
+    #[default]
+    Ordinary,
+    Pair,
+    LoggedReadOnly,
+    Snapshot(usize),
+}
+
+impl Access {
+    #[inline]
+    pub(super) fn select<const R: usize, const W: usize, T: Copy + Default>(
+        &mut self,
+        log: &Log<R, W, Version, T>,
+        counts: &mut impl Diagnostics,
+        elide: bool,
+    ) {
+        if *self == Self::Ordinary && log.reads().is_empty() && log.writes().is_empty() {
+            *self = if elide && R != 0 {
+                Self::Snapshot(R)
+            } else {
+                Self::LoggedReadOnly
+            };
+            counts.count(|d| &mut d.read_only);
+        }
+    }
+
+    #[inline]
+    pub(super) fn read<
+        const SINGLE: bool,
+        const N: usize,
+        const R: usize,
+        const W: usize,
+        T: Copy + Default,
+    >(
+        &mut self,
+        log: &mut Log<R, W, Version, T>,
+        counts: &mut impl Diagnostics,
+        slot: usize,
+        sample: impl FnOnce() -> Result<(u32, Version), Fault>,
+    ) -> Result<u32, Fault> {
+        if let Self::Snapshot(remaining) = self {
+            // The verifier bounds operations before capping at N. Even
+            // an invalid SPI request cannot bypass R distinct reads.
+            if R < N {
+                *remaining = remaining.checked_sub(1).ok_or(Fault::ReadFull)?;
+            }
+            let (value, _) = sample()?;
+            counts.count(|d| &mut d.unlogged_reads);
+            return Ok(value);
+        }
+        let len = log.reads().len();
+        if SINGLE && len == 0 && log.writes().is_empty() {
+            if R == 0 {
+                return Err(Fault::ReadFull);
+            }
+            let (value, before) = sample()?;
+            log.record_first(slot, value, before)?;
+            counts.count(|d| &mut d.single_reads);
+            counts.count(|d| &mut d.read_registrations);
+            return Ok(value);
+        }
+        let observation = if *self == Self::LoggedReadOnly {
+            log.shared_with_scan(slot, || counts.scan())?
+        } else {
+            match log.read_with_scan(slot, || counts.scan())? {
+                Read::Pending(value) => return Ok(value),
+                Read::Shared(obs) => obs,
+            }
+        };
+        let (value, before) = sample()?;
+        observation.record(value, before)?;
+        if log.reads().len() != len {
+            counts.count(|d| &mut d.read_registrations);
+        }
+        Ok(value)
+    }
+
+    #[inline]
+    pub(super) fn write<const SINGLE: bool, const R: usize, const W: usize, T: Copy + Default>(
+        &mut self,
+        log: &mut Log<R, W, Version, T>,
+        counts: &mut impl Diagnostics,
+        slot: usize,
+        value: u32,
+    ) -> Result<(), Fault> {
+        if matches!(self, Self::Snapshot(_) | Self::LoggedReadOnly) {
+            return Err(Fault::WriteFull);
+        }
+        if SINGLE && log.write_pair_with_scan(slot, value, T::default(), || counts.scan()) {
+            *self = Self::Pair;
+            counts.count(|d| &mut d.single_writes);
+            return Ok(());
+        }
+        *self = Self::Ordinary;
+        log.write_with_scan(slot, value, T::default(), || counts.scan())
+    }
+
+    #[inline]
+    pub(super) fn validate_pair<
+        const R: usize,
+        const W: usize,
+        T: Copy + Default,
+        D: Diagnostics,
+    >(
+        self,
+        log: &Log<R, W, Version, T>,
+        counts: &mut D,
+        saved: impl FnOnce(T, &mut D) -> Version,
+    ) -> Result<bool, Fault> {
+        if self == Self::Pair
+            && let ([read], [write]) = (log.reads(), log.writes())
+        {
+            // The direct comparison inspects one entry in each log.
+            counts.scan();
+            counts.scan();
+            if read.slot != write.slot {
+                return Ok(false);
+            }
+            counts.count(|d| &mut d.self_validations);
+            counts.count(|d| &mut d.rechecked_versions);
+            if saved(write.metadata, counts) != read.metadata {
+                return Err(Fault::Conflict(ConflictReason::Validation));
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
 
 /// One strong CAS per available write lock and one per clock reservation.
 /// A busy lock, a lost CAS or a failed check ends the attempt immediately.
@@ -23,8 +206,9 @@ pub type Tl2 = Bounded<Native, ()>;
 
 /// Diagnostic variant. Counts all CAS attempts, post-reservation validation
 /// passes, and entries examined in log lookups and read-set validation
-/// (including ownership searches). Sorting and fixed store/release passes
-/// are excluded. Counts saturate at u64::MAX and reset on take_counters.
+/// (including checked hints and ownership searches). Sorting and fixed
+/// store/release passes are excluded. Counts saturate at u64::MAX and
+/// reset on take_counters.
 pub type Tl2WithCounters = Bounded<Native, Counts>;
 
 pub struct Bounded<H, D>(PhantomData<(H, D)>);
@@ -73,11 +257,14 @@ pub struct Tx<
     scratch: &'a mut Scratch<R, W, D>,
     rv: Version,
     acquired: usize,
+    access: Access,
     hook: PhantomData<H>,
 }
 
 impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
     const ID: &'static str = backend_id!("tl2-bounded", Version, D::ENABLED);
+    const READ_ONLY_HINT: bool = false;
+    const SINGLE_WORD_HINT: bool = false;
     type Store<const N: usize> = Store<N>;
     type Scratch<const R: usize, const W: usize> = Scratch<R, W, D>;
     type Tx<'a, const N: usize, const R: usize, const W: usize> = Tx<'a, N, R, W, H, D>;
@@ -98,6 +285,20 @@ impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
             log: Log::new(),
             counts: D::default(),
         }
+    }
+
+    #[cfg(feature = "conflict-diagnostic")]
+    fn record_conflicts<const R: usize, const W: usize>(
+        scratch: &mut Self::Scratch<R, W>,
+        reasons: [u32; 5],
+    ) {
+        scratch.counts.record_conflicts(reasons);
+    }
+
+    fn specialization_details<const R: usize, const W: usize>(
+        scratch: &Self::Scratch<R, W>,
+    ) -> Option<stm_spi::SpecializationDetails> {
+        scratch.counts.specialization()
     }
 
     fn take_counters<const R: usize, const W: usize>(
@@ -239,8 +440,15 @@ impl<H: Observer, D: Diagnostics> SegmentedBackend for Bounded<H, D> {
     }
 }
 
-impl<'a, const N: usize, const R: usize, const W: usize, H: Observer, D, L: Layout<Cell>>
-    Tx<'a, N, R, W, H, D, L>
+impl<
+    'a,
+    const N: usize,
+    const R: usize,
+    const W: usize,
+    H: Observer,
+    D: Diagnostics,
+    L: Layout<Cell>,
+> Tx<'a, N, R, W, H, D, L>
 {
     fn begin(
         store: &'a Store<N>,
@@ -248,6 +456,7 @@ impl<'a, const N: usize, const R: usize, const W: usize, H: Observer, D, L: Layo
         layout: L,
     ) -> Result<Self, Fault> {
         // A forgotten SPI guard may have left entries for another store.
+        scratch.counts.count(|d| &mut d.attempts);
         scratch.log.reset();
         Ok(Tx {
             layout,
@@ -255,6 +464,7 @@ impl<'a, const N: usize, const R: usize, const W: usize, H: Observer, D, L: Layo
             scratch,
             rv: version::load::<H>(&store.clock),
             acquired: 0,
+            access: Access::Ordinary,
             hook: PhantomData,
         })
     }
@@ -294,32 +504,18 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
         let Scratch { log, counts } = &mut *self.scratch;
         for (slot, saved) in log.sorted_write_metadata() {
             let lock = &self.layout.get(&self.store.cells, slot)?.lock;
-            let old = version::load::<H>(lock);
-            if old & LOCKED != 0 {
-                return Err(Fault::Conflict(ConflictReason::WriteLock));
-            }
-            counts.cas();
-            version::cas::<H>(lock, old, old | LOCKED)
-                .map_err(|_| Fault::Conflict(ConflictReason::WriteLock))?;
-            *saved = old;
+            *saved = acquire::<H>(lock, counts)?;
             self.acquired += 1;
         }
 
-        // The clock is unencoded. Even a later validation failure consumes
-        // this reservation, preventing reuse of a snapshot timestamp.
-        let clock = &self.store.clock;
-        let current = version::load::<H>(clock);
-        if current >= limit {
-            return Err(Fault::VersionExhausted);
-        }
-        let wv = current + 1;
-        counts.cas();
-        version::cas::<H>(clock, current, wv)
-            .map_err(|_| Fault::Conflict(ConflictReason::ClockReservation))?;
-
+        let wv = reserve::<H>(&self.store.clock, limit, counts)?;
         counts.validation();
+        if self.access.validate_pair(log, counts, |old, _| old)? {
+            return Ok(wv << 1);
+        }
         for read in log.reads() {
             counts.scan();
+            counts.count(|d| &mut d.rechecked_versions);
             let word = version::load::<H>(&self.layout.get(&self.store.cells, read.slot)?.lock);
             let valid = if word & LOCKED == 0 {
                 word == read.metadata
@@ -381,29 +577,55 @@ impl_log_access!(
 );
 
 impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics, L: Layout<Cell>>
-    Attempt for Tx<'_, N, R, W, H, D, L>
+    Tx<'_, N, R, W, H, D, L>
 {
-    fn read(&mut self, slot: usize) -> Result<u32, Fault> {
+    #[inline]
+    fn read_cell<const SINGLE: bool>(&mut self, slot: usize) -> Result<u32, Fault> {
         let cell = self.layout.get(&self.store.cells, slot)?;
         let Scratch { log, counts } = &mut *self.scratch;
-        match log.read_with_scan(slot, || counts.scan())? {
-            Read::Pending(value) => Ok(value),
-            Read::Shared(observation) => {
-                let before = version::load::<H>(&cell.lock);
-                let value = atomic::candidate::<H>(slot, &cell.value);
-                let after = version::load::<H>(&cell.lock);
-                if before != after || before & LOCKED != 0 || (before >> 1) > self.rv {
-                    return Err(Fault::Conflict(ConflictReason::Read));
-                }
-                observation.record(value, before)
-            }
+        self.access
+            .read::<SINGLE, N, _, _, _>(log, counts, slot, || {
+                sample::<H>(slot, &cell.value, &cell.lock, self.rv)
+            })
+    }
+
+    #[inline]
+    fn write_cell<const SINGLE: bool>(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
+        self.layout.get(&self.store.cells, slot)?;
+        let Scratch { log, counts, .. } = &mut *self.scratch;
+        self.access
+            .write::<SINGLE, _, _, _>(log, counts, slot, value)
+    }
+}
+
+impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics, L: Layout<Cell>>
+    Attempt for Tx<'_, N, R, W, H, D, L>
+{
+    #[inline]
+    fn begin_read_only(&mut self, elide_log: bool) {
+        if !L::SEGMENTED {
+            self.access
+                .select(&self.scratch.log, &mut self.scratch.counts, elide_log);
         }
     }
 
+    #[inline]
+    fn read(&mut self, slot: usize) -> Result<u32, Fault> {
+        self.read_cell::<false>(slot)
+    }
+    #[inline]
+    fn read_single(&mut self, slot: usize) -> Result<u32, Fault> {
+        self.scratch.counts.count(|d| &mut d.single_read_hints);
+        self.read_cell::<true>(slot)
+    }
+    #[inline]
     fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
-        self.layout.get(&self.store.cells, slot)?;
-        let Scratch { log, counts } = &mut *self.scratch;
-        log.write_with_scan(slot, value, 0, || counts.scan())
+        self.write_cell::<false>(slot, value)
+    }
+    #[inline]
+    fn write_after_single(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
+        self.scratch.counts.count(|d| &mut d.single_write_hints);
+        self.write_cell::<true>(slot, value)
     }
 
     fn commit(self) -> Result<(), Fault> {

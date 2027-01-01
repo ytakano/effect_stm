@@ -87,6 +87,13 @@ fn main() {
         );
     }
     if value("CARGO_CFG_TARGET_OS") == "linux" && profile == "release" {
+        if env::var_os("CARGO_FEATURE_PAPER").is_some() {
+            let paper = out.ancestors().nth(3).unwrap().join("paper.map");
+            println!(
+                "cargo:rustc-link-arg-bin=paper=-Wl,-Map={}",
+                paper.display()
+            );
+        }
         let map = out.ancestors().nth(3).unwrap().join("stm-bench.map");
         println!(
             "cargo:rustc-link-arg-bin=stm-bench=-Wl,-Map={}",

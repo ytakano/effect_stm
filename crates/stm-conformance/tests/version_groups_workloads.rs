@@ -3,7 +3,10 @@
 #![forbid(unsafe_code)]
 
 use stm::{Backend, Fault, Policy, containers::Failure};
-use stm_backends::{GroupedSsStm, GroupedSsStmWithCounters, SsStmWithCounters};
+use stm_backends::{
+    GroupedSsStm, GroupedSsStmWithCounters, GroupedTl2, GroupedTl2WithCounters, SsStmWithCounters,
+    Tl2WithCounters,
+};
 use stm_spi::VersionGroups;
 use stm_workloads::{bank, bits, calibration, loops, nodes, ring, telemetry};
 
@@ -12,7 +15,12 @@ impl VersionGroups for Identity {}
 
 fn check_heads<M: VersionGroups, const N: usize>(expected: [usize; N]) {
     let db = GroupedSsStm::<M>::init([0; N]);
+    let tl2 = GroupedTl2::<M>::init([0; N]);
+    let mut inspected = [0; N];
+    assert!(stm_spi::version_heads::<M>(&mut inspected));
     for (slot, head) in expected.into_iter().enumerate() {
+        assert_eq!(inspected[slot] as usize, head);
+        assert_eq!(tl2.version_head(slot), Some(head), "slot {slot}");
         assert_eq!(db.version_head(slot), Some(head), "slot {slot}");
     }
 }
@@ -58,6 +66,10 @@ fn telemetry_rolls_back_the_battery_on_temperature_overflow() {
     run::<SsStmWithCounters>(2);
     run::<GroupedSsStmWithCounters<Identity>>(2);
     run::<GroupedSsStmWithCounters<telemetry::__VersionGroups>>(1);
+    // TL2 also reserves one timestamp per nonempty write set.
+    run::<Tl2WithCounters>(3);
+    run::<GroupedTl2WithCounters<Identity>>(3);
+    run::<GroupedTl2WithCounters<telemetry::__VersionGroups>>(2);
 }
 
 #[test]
@@ -101,6 +113,10 @@ fn calibration_preserves_the_exact_bits_of_both_records_and_previous() {
     run::<SsStmWithCounters>(5);
     run::<GroupedSsStmWithCounters<Identity>>(5);
     run::<GroupedSsStmWithCounters<calibration::__VersionGroups>>(2);
+    // TL2 also reserves one timestamp per nonempty write set.
+    run::<Tl2WithCounters>(6);
+    run::<GroupedTl2WithCounters<Identity>>(6);
+    run::<GroupedTl2WithCounters<calibration::__VersionGroups>>(3);
 }
 
 #[test]

@@ -3,14 +3,17 @@
 //! Logical logs retain distinct slots even when their observations share a
 //! version. Only the group directory participates in revalidation.
 
+#[cfg(test)]
+use super::version::AtomicVersion;
 use super::{
     ss_stm::{Backoff, History},
-    version::{self, AtomicVersion},
+    version,
+    version_groups::{Cell, Store},
 };
 use crate::atomic::{self, Native, Observer};
-use crate::diagnostics::{Counts, Diagnostics};
+use crate::diagnostics::{AccessCounts as Counts, Diagnostics};
 use crate::layout::{Destinations, Layout, Segments, Slot};
-use core::{marker::PhantomData, sync::atomic::AtomicU32};
+use core::marker::PhantomData;
 use stm_spi::{
     Attempt, AttemptAccess, AttemptLog, AttemptOutcome, Backend, BranchWrites, ConflictReason,
     Counters, Fault, Rebase, RebaseError, SegmentGuard, SegmentedBackend, SegmentedRebase,
@@ -18,7 +21,6 @@ use stm_spi::{
 };
 
 const LOCKED: u64 = 1;
-const UNASSIGNED: u32 = u32::MAX;
 
 /// Fixed and segmented SS-STM using one 64-bit versioned lock per group in `M`.
 /// Values and logical log capacities remain per slot. Each group advances
@@ -33,84 +35,6 @@ pub type GroupedSsStmWithCounters<M> = Engine<Native, M, Counts>;
 
 #[doc(hidden)]
 pub struct Engine<H, M, D>(PhantomData<(H, M, D)>);
-
-#[repr(C)]
-pub struct Cell {
-    version: AtomicVersion,
-    value: AtomicU32,
-    // Initialized before sharing. Uses the padding after the 32-bit value.
-    head: u32,
-}
-
-pub struct Store<const N: usize, M> {
-    cells: [Cell; N],
-    // Distinguish simultaneously live zero-cell stores.
-    _identity: u8,
-    // Keep the map invariant even for marker types with subtyping.
-    map: PhantomData<fn(M) -> M>,
-}
-
-impl<const N: usize, M: VersionGroups> Store<N, M> {
-    fn assign_heads(&mut self) {
-        // Reserve the sentinel even for explicit self assignments. If the
-        // indices cannot fit, the fixed prefix keeps the identity mapping.
-        if N > u32::MAX as usize {
-            return;
-        }
-        for &(slot, head) in M::FIXED {
-            if head < N
-                && let Some(cell) = self.cells.get_mut(slot)
-                && cell.head == UNASSIGNED
-            {
-                cell.head = head as u32;
-            }
-        }
-        for family in M::FAMILIES {
-            for row in 0..family.rows.min(N) {
-                let mut head = UNASSIGNED;
-                for &(base, stride) in family.columns {
-                    let Some(slot) = row.checked_mul(stride).and_then(|i| base.checked_add(i))
-                    else {
-                        continue;
-                    };
-                    if let Some(cell) = self.cells.get_mut(slot)
-                        && cell.head == UNASSIGNED
-                    {
-                        if head == UNASSIGNED {
-                            head = slot as u32;
-                        }
-                        cell.head = head;
-                    }
-                }
-            }
-        }
-    }
-
-    // The caller has checked the logical slot. Read exactly one physical
-    // head, even for cyclic or overlapping descriptions.
-    #[inline]
-    fn head(&self, slot: usize) -> usize {
-        if slot >= N {
-            // Subtract only within this node. Even a malformed descriptor
-            // cannot move a head past the slot or into the fixed prefix.
-            if M::NODE_HEADS.is_empty() {
-                return slot;
-            }
-            let offset = (slot - N) % M::NODE_HEADS.len();
-            return slot - offset.saturating_sub(M::NODE_HEADS[offset]);
-        }
-        match self.cells[slot].head {
-            UNASSIGNED => slot,
-            index => index as usize,
-        }
-    }
-
-    /// Inspect the effective physical version slot for a logical value.
-    #[cfg(feature = "test-hooks")]
-    pub fn version_head(&self, slot: usize) -> Option<usize> {
-        (slot < N).then(|| self.head(slot))
-    }
-}
 
 #[derive(Clone, Copy, Default)]
 struct Observation {
@@ -201,13 +125,7 @@ impl<H: Observer, M: VersionGroups, D: Diagnostics> Backend for Engine<H, M, D> 
     type Tx<'a, const N: usize, const R: usize, const W: usize> = Tx<'a, N, R, W, H, M, D>;
 
     fn init<const N: usize>(initial: [u32; N]) -> Self::Store<N> {
-        let mut store = Store {
-            cells: initial.map(Self::init_cell),
-            _identity: 0,
-            map: PhantomData,
-        };
-        store.assign_heads();
-        store
+        Store::new(initial)
     }
 
     fn into_values<const N: usize>(store: Self::Store<N>) -> [u32; N] {
@@ -224,6 +142,20 @@ impl<H: Observer, M: VersionGroups, D: Diagnostics> Backend for Engine<H, M, D> 
             writes: [Write::default(); W],
             locks: [Lock::default(); W],
         }
+    }
+
+    #[cfg(feature = "conflict-diagnostic")]
+    fn record_conflicts<const R: usize, const W: usize>(
+        scratch: &mut Self::Scratch<R, W>,
+        reasons: [u32; 5],
+    ) {
+        scratch.counts.record_conflicts(reasons);
+    }
+
+    fn specialization_details<const R: usize, const W: usize>(
+        scratch: &Self::Scratch<R, W>,
+    ) -> Option<stm_spi::SpecializationDetails> {
+        scratch.counts.specialization()
     }
 
     fn take_counters<const R: usize, const W: usize>(
@@ -266,11 +198,7 @@ impl<H: Observer, M: VersionGroups, D: Diagnostics> Backend for Engine<H, M, D> 
 impl<H: Observer, M: VersionGroups, D: Diagnostics> SegmentedBackend for Engine<H, M, D> {
     type Cell = Cell;
     fn init_cell(value: u32) -> Cell {
-        Cell {
-            value: AtomicU32::new(value),
-            version: AtomicVersion::new(0),
-            head: UNASSIGNED,
-        }
+        Cell::new(value)
     }
 
     fn into_value(cell: Cell) -> u32 {
@@ -307,6 +235,7 @@ impl<
 > Tx<'a, N, R, W, H, M, D, L>
 {
     fn begin(store: &'a Store<N, M>, scratch: &'a mut Scratch<R, W, D>, layout: L) -> Self {
+        scratch.counts.count(|d| &mut d.attempts);
         scratch.conflict = usize::MAX;
         Self {
             layout,
@@ -417,9 +346,11 @@ impl<const R: usize, const W: usize, D: Diagnostics> Scratch<R, W, D> {
         self.counts.validation();
         for entry in &self.groups[..group_len] {
             self.counts.scan();
-            if entry.old != COVERED
-                && version::load::<H>(&layout.get(fixed, entry.head)?.version) != entry.old
-            {
+            if entry.old == COVERED {
+                continue;
+            }
+            self.counts.count(|d| &mut d.rechecked_versions);
+            if version::load::<H>(&layout.get(fixed, entry.head)?.version) != entry.old {
                 return Err(self.conflict(entry.head, reason));
             }
         }
@@ -742,6 +673,7 @@ impl<
         *last = duplicate.unwrap_or(self.read_len);
         if duplicate.is_none() {
             self.scratch.reads[self.read_len] = slot;
+            self.scratch.counts.count(|d| &mut d.read_registrations);
             self.read_len += 1;
             self.seen_slots |= bit(slot);
         }
@@ -826,6 +758,10 @@ impl<
                     head,
                     old: version::load::<H>(&cell.version),
                 };
+                if self.hint_end == 0 {
+                    self.scratch.counts.count(|d| &mut d.prefetches);
+                }
+                self.scratch.counts.count(|d| &mut d.prefetched_words);
                 self.hint_end += 1;
             }
         }
@@ -839,6 +775,7 @@ impl<
     #[cfg(feature = "ss-pair-ro")]
     #[inline]
     fn read_single(&mut self, slot: usize) -> Result<u32, Fault> {
+        self.scratch.counts.count(|d| &mut d.single_read_hints);
         // Even if the owner read the table generation, a new logical slot
         // can share its group. Keep the directory lookup and validation.
         if self.write_len == 0
@@ -850,7 +787,9 @@ impl<
             {
                 self.used_single = true;
             }
-            self.read_cell::<true>(slot, None, &mut 0)
+            let value = self.read_cell::<true>(slot, None, &mut 0)?;
+            self.scratch.counts.count(|d| &mut d.single_reads);
+            Ok(value)
         } else {
             self.read(slot)
         }
@@ -890,11 +829,14 @@ impl<
     #[cfg(feature = "ss-pair-ro")]
     #[inline]
     fn write_after_single(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
+        self.scratch.counts.count(|d| &mut d.single_write_hints);
         if self.write_len == 0
             && (self.read_len == 1 || (L::SEGMENTED && self.read_len == 2))
             && self.observed(slot, self.read_len - 1)
         {
-            return self.append_write(slot, value);
+            self.append_write(slot, value)?;
+            self.scratch.counts.count(|d| &mut d.single_writes);
+            return Ok(());
         }
         self.write(slot, value)
     }
@@ -913,6 +855,7 @@ impl<
     #[inline(always)]
     fn commit_read_only(self) -> Result<(), Fault> {
         if self.write_len == 0 {
+            self.scratch.counts.count(|d| &mut d.read_only);
             return Ok(());
         }
         self.commit()

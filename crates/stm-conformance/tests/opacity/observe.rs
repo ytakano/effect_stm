@@ -139,6 +139,8 @@ mod branches;
 impl<B: Backend> Backend for Observed<B> {
     const ID: &'static str = B::ID;
     const PREFETCH_READS: bool = B::PREFETCH_READS;
+    const READ_ONLY_HINT: bool = B::READ_ONLY_HINT;
+    const SINGLE_WORD_HINT: bool = B::SINGLE_WORD_HINT;
     const RETRY_BACKOFF: bool = B::RETRY_BACKOFF;
     fn record_attempt<const R: usize, const W: usize>(
         scratch: &mut Self::Scratch<R, W>,
@@ -187,6 +189,10 @@ impl<B: Backend> Backend for Observed<B> {
 }
 
 impl<T: Attempt> Attempt for Tx<T> {
+    fn begin_read_only(&mut self, elide_log: bool) {
+        self.0.begin_read_only(elide_log);
+    }
+
     fn prefetch_reads(&mut self, slots: &[usize]) {
         emit(Event::Prefetch);
         self.0.prefetch_reads(slots);

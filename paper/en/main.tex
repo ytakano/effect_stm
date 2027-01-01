@@ -1,0 +1,58 @@
+\documentclass[conference]{IEEEtran}
+\input{preamble}
+
+\newcommand{\paperTitle}[1]{EffectSTM: Co-Designing an#1Effect-Aware Transaction DSL and a#1Software Transactional Memory Algorithm}
+\newcommand{\paperSubtitle}{Version Prefetching and Automatic Version Grouping via Static Analysis}
+\newcommand{\paperAuthor}{Yuuki Takano}
+\hypersetup{pdftitle={\paperTitle{ } --- \paperSubtitle},pdfauthor={\paperAuthor}}
+\title{\paperTitle{\\}\\[3pt]{\large\paperSubtitle}}
+\author{\IEEEauthorblockN{\paperAuthor}
+\IEEEauthorblockA{ytakanoster@gmail.com}}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+When software transactional memory (STM) retries a transaction, it may repeat external effects such as sending an email.
+We present EffectSTM, a Rust library whose domain-specific language excludes external input and output from transactions.
+The compiler analyzes the checked transactions to optimize shared memory accesses ahead of time.
+Our Staged Snapshot Software Transactional Memory (SS-STM) algorithm needs no shared clock.
+SS-STM prefetches versions for the initial sequence of reads identified by the compiler.
+Checking each version immediately after reading its value avoids revalidating earlier reads in that sequence.
+EffectSTM assigns versions to individual 32-bit cells to allow independent field updates.
+To reduce lock acquisitions, automatic version grouping (VG) assigns one version to a group only if every committing path writes all its cells or none.
+This preserves the conflict relation between committing paths even when a transaction reads only part of a group.
+We ported eight applications from the STAMP benchmark suite and measured transaction latency and task completion time in separate runs.
+With seven workers, SS-STM had the shortest median completion time among four STMs on five applications.
+Including a single-mutex baseline reduced that count to four.
+On K-means with seven workers, VG reduced median latency relative to per-cell versioning by 52.9\% for SS-STM and 16.1\% for TL2.
+In task runs, we compared VG with RLAR, which groups cells by joint access.
+VG reduced conflict aborts per completed request by 7.1\% for SS-STM and 27.6\% for TL2.
+Median completion times fell by 4.9\% and 1.9\%, respectively.
+\end{abstract}
+\begin{IEEEkeywords}
+software transactional memory, domain-specific languages, static analysis, concurrency control, Rust
+\end{IEEEkeywords}
+
+\input{introduction}
+\input{design}
+\input{implementation}
+\input{evaluation}
+\input{performance}
+\input{optimizations}
+\input{discussion}
+\input{related}
+\input{conclusion}
+
+\section*{Acknowledgment}
+The author used OpenAI Codex to explore algorithm designs and to implement and verify the software
+(Sections~\ref{sec:design} and~\ref{sec:implementation}).
+The author also used Codex to conduct experiments, analyze measurements, and prepare figures and tables
+(Sections~\ref{sec:evaluation} and~\ref{sec:discussion}), to search the literature (Section~\ref{sec:related}),
+and to draft, translate, and proofread all sections of this paper.
+The evaluation is based on measurements on physical hardware.
+The author takes full responsibility for the contents of this paper.
+
+\IEEEtriggeratref{17}
+\input{references}
+\end{document}

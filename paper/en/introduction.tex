@@ -1,0 +1,47 @@
+\section{Introduction}
+\label{sec:introduction}
+
+Software transactional memory (STM) treats a sequence of reads and writes to shared data as one atomic operation, or \emph{transaction}.
+When transactions conflict, an STM may abort a transaction and retry it.
+Consider a hotel reservation system.
+The STM can discard a change to the number of vacant rooms, but it cannot recall a confirmation email.
+If the system sends the email before the transaction commits, a retry may send a second confirmation.
+
+Haskell's standard STM distinguishes transactions from input and output (I/O) through the \code{STM} and \code{IO} monads.
+This distinction lets the compiler reject I/O inside transactions~\cite{haskellstm}.
+In Rust, the type of an ordinary closure used as a transaction body does not reveal whether it performs I/O~\cite{rustfn}.
+The Rust \code{stm} crate, for example, asks users to avoid I/O in transactions~\cite{ruststm}.
+
+We define the effects that a transaction may have, such as reading and writing shared data, through the operations of a domain-specific language (DSL).
+The compiler checks that transactions use only permitted operations and analyzes shared accesses in the same description.
+This approach also applies to other host languages in which a compiler can inspect transaction descriptions, even if their type systems do not distinguish I/O.
+We make three contributions, which we implement and evaluate in Rust.
+
+\begin{enumerate}
+\item \emph{EffectSTM, an STM library for Rust.}
+EffectSTM checks both transaction bodies and their helper functions, rejecting I/O and calls to arbitrary Rust functions outside the DSL.
+During ahead-of-time (AOT) compilation, it analyzes an intermediate representation of the checked transactions.
+It computes upper bounds on the numbers of read and write log entries, identifies the initial sequence of reads, and determines the write targets of each path.
+The compiler uses these results to generate code for multiple STM algorithms.
+
+\item \emph{The Staged Snapshot Software Transactional Memory (\mbox{SS-STM}) algorithm.}
+SS-STM builds a snapshot in stages, checking that the shared values read so far coexisted.
+It tracks a counter, or \emph{version}, per shared value and needs no shared clock to order updates.
+SS-STM prefetches versions for the initial reads identified by the compiler and checks each version immediately after reading the value.
+Successful checks establish that the values coexisted at the end of prefetching, eliminating revalidation within this sequence.
+If neither a prefetched nor a recorded version is usable, SS-STM loads the target version and revalidates earlier reads.
+
+\item \emph{Automatic version grouping (VG) at compile time.}
+EffectSTM uses a 32-bit shared value, or \emph{cell}, as its basic unit of versioning so that transactions can update fields of the same structure independently.
+With a version per cell, the number of locks grows with the number of cells written.
+Redundant Lock Access Removal (RLAR)~\cite{rlar} uses one lock to protect data that transactions always access together.
+VG analyzes the writes of all transactions and assigns one version and lock to cells that are always written together, leaving the data layout unchanged.
+Even if a transaction reads only a subset of the group, the conflict relation between committing paths is the same as with per-cell versioning.
+\end{enumerate}
+
+We also adapt existing optimizations to generate specialized code for read-only transactions and single-word accesses.
+We port eight applications from the STAMP benchmark suite~\cite{stamp} and compare transaction latency across eight STMs and a handwritten implementation that protects the entire shared state with a single mutex (Mutex).
+For SS-STM, TL2~\cite{tl2}, DCTL, DCOTL~\cite{dctl}, and Mutex, we measure task completion time as we vary the number of workers.
+At seven workers, we examine how often the implementation with lower transaction latency also completes the task sooner.
+We measure how VG and specialization affect operation counts and transaction latency.
+For K-means, we also compare lock counts, conflict aborts, and task completion time under RLAR and VG.

@@ -1,0 +1,119 @@
+{
+  "build": "5756dd99fdcf75786889e6266a525ec445b30f0458a6f1a2b78bf7672c96e745",
+  "forecast": {
+    "retakes": 0,
+    "study_bytes": 96538572,
+    "study_seconds": 38682
+  },
+  "inputs": {
+    "bayes": "c6030a2f9ff207f073ff3a1abeb6ac13b47f442e4a29b639023280b1520ecf86",
+    "genome": "92f53e35216b1ce68700965c4ccd3923410ff78b864c40ec8c003650aa6dda45",
+    "intruder": "fb0d3f26a4b58da04caa7d511251f0fc0f9bdbadcdd3cab5297a748e74dd3ad2",
+    "kmeans": "c8853f47d9dac7187b9ada0213447813c15eec2ada2ef8cbfac845faf41a49d2",
+    "labyrinth": "95b975b90ff7790bcfa46c38c6cd0bf5380407451a385016837ffbf842f1c3e7",
+    "ssca2": "6be86e77b20097debd3dadccb64cc90e167ba1910c977e3fbba8889f94fbfe7e",
+    "vacation": "9e359ce1b8e328c6441f61a2d411c1e8aa59353cdcac1c4a8ed2ae55b484d58c",
+    "yada": "e496cf5eabe9ec0f8845b39fc1a56e6013961eec706bbb7056dcbf79468ad560"
+  },
+  "panels": {
+    "task": {
+      "completed": {
+        "bayes": 8,
+        "genome": 8,
+        "intruder": 8,
+        "kmeans": 8,
+        "labyrinth": 8,
+        "ssca2": 8,
+        "vacation": 8,
+        "yada": 8
+      },
+      "medians": {
+        "bayes": 31169894.0,
+        "genome": 74338345.0,
+        "intruder": 876941766.0,
+        "kmeans": 813972911.5,
+        "labyrinth": 1652162995.5,
+        "ssca2": 2125327762.5,
+        "vacation": 588409300.5,
+        "yada": 636344918.5
+      },
+      "rows": [
+        [
+          "bayes",
+          "genome",
+          "vacation",
+          "yada"
+        ],
+        [
+          "kmeans",
+          "intruder",
+          "labyrinth",
+          "ssca2"
+        ]
+      ]
+    },
+    "tx": {
+      "completed": {
+        "bayes": 9,
+        "genome": 9,
+        "intruder": 9,
+        "kmeans": 9,
+        "labyrinth": 9,
+        "ssca2": 9,
+        "vacation": 8,
+        "yada": 9
+      },
+      "medians": {
+        "bayes": 70.0,
+        "genome": 120.0,
+        "intruder": 281.0,
+        "kmeans": 1433.5,
+        "labyrinth": 90.0,
+        "ssca2": 190.0,
+        "vacation": 351.0,
+        "yada": 100.0
+      },
+      "rows": [
+        [
+          "bayes",
+          "labyrinth",
+          "yada",
+          "genome"
+        ],
+        [
+          "ssca2",
+          "intruder",
+          "vacation",
+          "kmeans"
+        ]
+      ]
+    }
+  },
+  "pilot": "881d7d372953eb359c15130a5eb7179759b55b83cbd7777bd0b5026efd563f28",
+  "pilot_incomplete": [
+    {
+      "elapsed_ns": 1387530957,
+      "id": "pilot-f1-vacation-mv-p7-r01",
+      "status": "exhausted"
+    }
+  ],
+  "schedule": "95987d01cb8ae194987396285dd88531b2ec6686cee69b540068eebc7bae9040",
+  "timeouts": {
+    "bayes-task": 300,
+    "bayes-tx": 300,
+    "genome-task": 300,
+    "genome-tx": 300,
+    "intruder-task": 300,
+    "intruder-tx": 952,
+    "kmeans-task": 300,
+    "kmeans-tx": 1189,
+    "labyrinth-task": 300,
+    "labyrinth-tx": 300,
+    "ssca2-task": 300,
+    "ssca2-tx": 300,
+    "vacation-task": 300,
+    "vacation-tx": 300,
+    "yada-task": 300,
+    "yada-tx": 300
+  }
+}

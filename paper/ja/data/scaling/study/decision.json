@@ -1,0 +1,69 @@
+{
+  "build": "62819b85e06a13a792308405fefb5c1afeedb49ebc647eb407eebc253a71e3f1",
+  "forecast": {
+    "retakes": 0,
+    "study_bytes": 13209612,
+    "study_seconds": 13894
+  },
+  "inputs": {
+    "bayes": "c6030a2f9ff207f073ff3a1abeb6ac13b47f442e4a29b639023280b1520ecf86",
+    "genome": "92f53e35216b1ce68700965c4ccd3923410ff78b864c40ec8c003650aa6dda45",
+    "intruder": "fb0d3f26a4b58da04caa7d511251f0fc0f9bdbadcdd3cab5297a748e74dd3ad2",
+    "kmeans": "c8853f47d9dac7187b9ada0213447813c15eec2ada2ef8cbfac845faf41a49d2",
+    "labyrinth": "95b975b90ff7790bcfa46c38c6cd0bf5380407451a385016837ffbf842f1c3e7",
+    "ssca2": "6be86e77b20097debd3dadccb64cc90e167ba1910c977e3fbba8889f94fbfe7e",
+    "vacation": "9e359ce1b8e328c6441f61a2d411c1e8aa59353cdcac1c4a8ed2ae55b484d58c",
+    "yada": "e496cf5eabe9ec0f8845b39fc1a56e6013961eec706bbb7056dcbf79468ad560"
+  },
+  "panels": {
+    "task": {
+      "completed": {
+        "bayes": 20,
+        "genome": 20,
+        "intruder": 20,
+        "kmeans": 20,
+        "labyrinth": 20,
+        "ssca2": 20,
+        "vacation": 20,
+        "yada": 20
+      },
+      "medians": {
+        "bayes": 30589754.5,
+        "genome": 81496085.5,
+        "intruder": 1497858332.5,
+        "kmeans": 1344438289.5,
+        "labyrinth": 1626884519.5,
+        "ssca2": 1850910462.5,
+        "vacation": 496902284.5,
+        "yada": 520612468.0
+      },
+      "rows": [
+        [
+          "bayes",
+          "genome",
+          "vacation",
+          "yada"
+        ],
+        [
+          "kmeans",
+          "intruder",
+          "labyrinth",
+          "ssca2"
+        ]
+      ]
+    }
+  },
+  "pilot": "e20f9333c18a03ab25dfdec9cd9b63d57c198f927ee3b2c96e62efbbe8955f16",
+  "pilot_incomplete": [],
+  "schedule": "576b3b2e5c162151516ed2e3fc4e55c8df1f0c1057fc34503fb5c306ba0e813f",
+  "timeouts": {
+    "bayes-task": 300,
+    "genome-task": 300,
+    "intruder-task": 300,
+    "kmeans-task": 300,
+    "labyrinth-task": 300,
+    "ssca2-task": 300,
+    "vacation-task": 300,
+    "yada-task": 300
+  }
+}

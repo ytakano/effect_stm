@@ -26,6 +26,12 @@ pub(super) fn context(rt: &TokenStream, words: usize) -> TokenStream {
             pub fn new() -> Self {
                 Self { __cx: __c::Context::new(), __words: [0; LOCAL_WORDS] }
             }
+            /// Snapshot specialization counters without observing the local storage.
+            pub fn specialization_details(&self)
+                -> #rt::__core::option::Option<#rt::spi::SpecializationDetails>
+            {
+                self.__cx.specialization_details()
+            }
             pub fn take_counters(&mut self) -> #rt::__core::option::Option<#rt::Counters> {
                 self.__cx.take_counters()
             }

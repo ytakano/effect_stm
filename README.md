@@ -6,6 +6,7 @@ EffectSTM: Software transactional memory for Rust with restricted transaction ef
 ## Quick Start
 
 まずは [`effect-stm`](crates/effect-stm/README.md) の既定設定で始めてください。
+既定のアルゴリズムは [Staged Snapshot Software Transactional Memory（SS-STM）](crates/stm-backends/README.md#固定長の-ss-stm) です。
 固定容量のストアは `no_std` でも使え、アロケータは不要です。
 
 リポジトリ直下に独立した利用クレートを置く場合の `Cargo.toml` の設定です。
@@ -141,7 +142,17 @@ Linux の短縮試験では、[既存3方式の120行](bench/smoke.toml)、[全7
 終了理由、最終状態を確認できます。[共有状態 DSL の検証記録](docs/shared_validation.md)には、新旧 API の
 資源差と短縮試験の結果を掲載しています。固定9負荷は回帰検査に使います。
 
-**[HX90 での STAMP 4アプリの評価結果](docs/stamp_version_groups.html)** を掲載しています。
+**[EffectSTM：効果を制御する取引 DSL と STM アルゴリズムの協調設計（日本語 PDF）](paper/ja/main.pdf)** では、
+取引の効果を制限する DSL、版の先読みを活用する SS-STM、全取引の書込みを解析する自動版共有を説明します。
+HX90 で STAMP 全8アプリの最大規模の入力を最後まで処理し、取引ごとの時間とタスク完了時間を
+別々に測定しました。7ワーカーでは SS-STM の
+完了時間の中央値が8本中6本で単一の Mutex を下回りました。
+[英語版 PDF](paper/en/main.pdf) と [IEEE カンファレンス形式の LaTeX 原稿・arXiv 用アーカイブの作成手順](paper/en/README.md) も収録しています。
+[集計データと図表の再生成](paper/ja/README.md)、[未完了と時計検査の内訳](paper/ja/data/study/README.md)、
+[移植内容と測定手順](bench/paper/README.md)を参照してください。
+別資料の[適応的な要求委譲の評価](bench/paper/delegation.md)では、7ワーカーで委譲先の選び方と競合率、完了時間の関係を調べました。
+
+従来の **[HX90 での STAMP 4アプリの評価結果](docs/stamp_version_groups.html)** も掲載しています。
 [版の自動共有](plan/ss_version_groups.md)を使った K-means と Labyrinth は、各2入力、1・3・5・7ワーカーの
 全16条件で過去の SS-STM の処理率を上回りました。Intruder と Vacation はセル別の版を使います。
 [過去の4,648件](plan/experiment_schedule.md)と [今回の456件](bench/stamp/README.md)から

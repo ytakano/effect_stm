@@ -1,0 +1,114 @@
+\section{Implementation}
+\label{sec:implementation}
+
+We use the hotel reservation in Listing~\ref{lst:hotel} to illustrate how
+EffectSTM generates Rust code for a fixed-capacity store and invokes the
+selected STM algorithm.
+
+\subsection{Translating the Transaction DSL into Rust}
+
+When expanding \code{stm_module!}, EffectSTM~\cite{effectstm} type-checks
+transactions and helper functions and translates reads, writes, arithmetic,
+branches, and other operations into a typed intermediate representation.
+For each transaction, the compiler uses the checked instruction sequence
+to derive upper bounds on the number of instructions executed and the
+number of entries in each log. It then generates the transaction body.
+The standard Rust compiler, \code{rustc}, compiles the generated functions
+and the application ahead of time.
+
+\subsubsection{Assigning cell numbers and version words}
+The EffectSTM compiler assigns \code{vacant} to cell~0 and \code{booked}
+to cell~1. It orders the cell numbers according to the initial reads in
+\code{reserve} and generates the prefetch argument \code{[0, 1]}. With VG,
+the compiler examines all transactions in the module and selects cell~0
+as the representative of the two cells, which are always updated together.
+Store initialization records the representative cell number for each cell.
+A read of the booking count takes the value from cell~1 and checks for
+updates using the version word of cell~0.
+
+For arrays, the compiler encodes regular portions of the version assignment
+using the row count and the starting position and stride of each column.
+This keeps the constant table of assignments from growing in proportion
+to the number of rows. Initialization applies assignments for fixed
+locations first, then determines the representatives of the remaining
+cells row by row.
+
+Listing~\ref{lst:generated} shows the generated body of \code{reserve} and
+the steps that execute it once under SS-STM.
+
+\begin{wideexample}[tbh]
+\examplecaption{Simplified pseudocode for the generated hotel reservation code with PF and VG enabled}\label{lst:generated}
+\begin{minipage}[t]{.49\linewidth}
+{\sffamily\bfseries\color{ink}(a) Transaction body}
+\begin{lstlisting}[style=tx]
+fn body(tx) {
+    let v = tx.read(0)?;
+    let b = tx.read(1)?;
+    if v == 0 { return Ok(false); }
+    tx.write(0, checked_sub(v, 1)?)?;
+    tx.write(1, checked_add(b, 1)?)?;
+    Ok(true)
+}
+\end{lstlisting}
+\end{minipage}\hfill
+\begin{minipage}[t]{.49\linewidth}
+{\sffamily\bfseries\color{ink}(b) One attempt}
+\begin{lstlisting}[style=tx]
+fn attempt(db, cx) {
+    let mut tx = db.begin(cx)?;
+    tx.prefetch_reads(&[0, 1]);
+    match body(&mut tx) {
+        Ok(r)  => tx.commit().map(|()| r),
+        Err(e) => { tx.abort(); Err(e) }
+    }
+}
+\end{lstlisting}
+\end{minipage}
+\par\vspace{4pt}\hrule\vspace{3pt}
+\raggedright
+Here \code{cx} denotes the worker's workspace and \code{tx} the current
+attempt. On failure, \code{?} propagates the error to the caller.
+The functions \code{checked_sub} and \code{checked_add} denote subtraction
+and addition with overflow checks.
+\end{wideexample}
+
+\subsection{Selecting an STM Algorithm and Executing an Attempt}
+
+Each STM algorithm implements two common interfaces (Rust traits).
+\code{Backend} defines the store and workspace types and how to begin an
+attempt. \code{Attempt} defines how to read, write, commit, and abort.
+For each backend type selected for a store, \code{rustc} generates a
+specialized instance of the transaction code. With TL2, the reads and
+writes in Listing~\ref{lst:generated}(a) follow the TL2 protocol and the
+compiler omits prefetching in part~(b).
+
+\subsubsection{Combining PF and VG}
+When VG groups the two cells in Algorithm~\ref{alg:reserve},
+\code{prefetch_reads} in Listing~\ref{lst:generated}(b) reads the version
+word of representative cell~0 twice. When reading \code{booked}, SS-STM
+reuses the version recorded on the read of \code{vacant}. In the notation
+of Section~\ref{sec:cost}, $g_R=1$, so there are no revalidations during
+reads with or without PF, since $F(1,1)=F(1,0)=0$. SS-STM still checks
+the version immediately after reading each value.
+
+\subsubsection{Worker workspace}
+The capacity of each log is the maximum of the corresponding upper bounds
+over all transactions in the module. A call to \code{db.worker()} prepares
+arrays of these capacities, which the worker reuses across transactions.
+In Listing~\ref{lst:hotel}, each log needs space for two entries even when
+the two cells share a version word. Neither the fixed-capacity store nor
+the workspace requires heap allocation.
+
+\subsubsection{Commit and retry}
+A call to \code{worker.reserve()} executes Listing~\ref{lst:generated}(b)
+and withholds the return value of part~(a) until \code{commit} succeeds.
+Even if part~(a) returns \code{Ok(true)}, another worker may reserve the
+last room first, causing a version mismatch at commit. The worker then
+discards both the return value and the buffered writes. It repeats
+part~(b) with the same inputs only on a conflict. If the retry finds
+the hotel full and commits, \code{worker.reserve()} returns
+\code{Ok(false)} and the caller sends no confirmation email. If every
+attempt conflicts, counting from the first attempt through the configured
+limit, the call returns \code{RetryLimit}. If an arithmetic check fails,
+\code{abort} in part~(b) discards the tentative writes and the call returns
+an error without retrying.

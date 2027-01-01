@@ -97,6 +97,10 @@ impl<T> UserReport for Report<T> {
 
 /// Generated ordinary calls check admission before their first attempt.
 pub trait Admission {
+    /// Keep dependency logs unless the hook explicitly opts out.
+    fn record_reads(&self) -> bool {
+        true
+    }
     type Dependency;
     fn closed(&self) -> bool;
 }
@@ -115,6 +119,9 @@ pub trait Watch<A: Attempt>: Admission {
 }
 
 impl Admission for NoWait {
+    fn record_reads(&self) -> bool {
+        false
+    }
     type Dependency = bool;
 
     #[inline]
@@ -186,6 +193,9 @@ impl<P: WaitPort<Q>, const Q: usize, A: AttemptLog> Watch<A> for WaitRegistry<P,
 }
 
 impl<H: Admission + ?Sized> Admission for &H {
+    fn record_reads(&self) -> bool {
+        H::record_reads(self)
+    }
     type Dependency = H::Dependency;
 
     #[inline]

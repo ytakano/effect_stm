@@ -74,6 +74,27 @@ fn rejects(result: Result<()>, expected: &str) {
 }
 
 #[test]
+fn elapsed_replays_exact_ticks_inside_brackets() {
+    let c = calibration(0, 0);
+    let t = trace(&c, 0, MILLION);
+    let start = SECOND * 2 + 5;
+    let end = start + MILLION - 10;
+    t.check_elapsed([start, end], end - start).unwrap();
+    for pair in [
+        [start - 1, end - 1],
+        [start + 1, end + 1],
+        [end, start],
+        [start, start],
+    ] {
+        rejects(t.check_elapsed(pair, end - start), "control interval");
+    }
+    rejects(
+        t.check_elapsed([start, end], end - start + 1),
+        "elapsed time",
+    );
+}
+
+#[test]
 fn batch_is_bounded_by_accepted_inspections_and_contains_periodic_reads() {
     let c = calibration(1, 0);
     let mut t = trace(&c, 0, 200 * MILLION);
@@ -324,4 +345,12 @@ fn periodic_capacity_and_missing_check_are_detected() {
     });
     t.accepted += 1;
     rejects(t.check(&c, MAX_POINTS), "capacity");
+}
+
+#[test]
+fn invalid_monitor_capacity_is_rejected_before_opening_a_reader() {
+    let c = calibration(1, 0);
+    for n in [0, 1, MAX_POINTS + 1, usize::MAX] {
+        rejects(Monitor::with_points(&c, n).map(drop), "capacity");
+    }
 }

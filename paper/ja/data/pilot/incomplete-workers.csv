@@ -1,0 +1,8 @@
+id,ordinal,status,issuer,active,alternate_cas,alternate_join,attempts,batches,calls,completed,conflicts,eligible,entered,exhausted,exited,followers,hit_limit,leaders,limit_begin,limit_clock,limit_read,limit_validation,limit_write,limits,max_calls,members,requests,resubmitted,wait_ns,waits
+pilot-f1-vacation-mv-p7-r01,9,exhausted,0,0,0,0,67431351,0,382321,376512,67054839,0,0,0,0,0,3676,0,5693,0,65,34,17,5809,118,0,376512,5809,0,0
+pilot-f1-vacation-mv-p7-r01,9,exhausted,1,0,0,0,76873353,0,513312,509312,76364041,0,0,0,0,0,1728,0,3941,0,38,12,9,4000,274,0,509312,4000,0,0
+pilot-f1-vacation-mv-p7-r01,9,exhausted,2,0,0,0,70107510,0,406678,400960,69706550,0,0,0,0,0,3870,0,5600,0,64,34,20,5718,77,0,400960,5718,0,0
+pilot-f1-vacation-mv-p7-r01,9,exhausted,3,0,0,0,78411263,0,564338,561152,77850111,0,0,0,0,0,1193,0,3136,0,40,8,2,3186,143,0,561152,3186,0,0
+pilot-f1-vacation-mv-p7-r01,9,exhausted,4,0,0,0,68444768,0,377404,370951,68073817,0,0,1,0,0,3946,0,6335,0,65,31,22,6453,1024,0,370952,6452,0,0
+pilot-f1-vacation-mv-p7-r01,9,exhausted,5,0,0,0,72558944,0,597055,593792,71965152,0,0,0,0,0,537,0,3209,0,46,5,3,3263,769,0,593792,3263,0,0
+pilot-f1-vacation-mv-p7-r01,9,exhausted,6,0,0,0,68146753,0,379809,372672,67774081,0,0,0,0,0,4190,0,7032,0,68,17,20,7137,715,0,372672,7137,0,0

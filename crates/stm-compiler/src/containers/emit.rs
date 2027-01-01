@@ -529,7 +529,21 @@ fn step(
             operand,
         } => local::operation(local, method, operand),
         Step::Literal(v) => crate::generate::literal(v, quote!(__p)),
-        Step::Call(op, ref operands) => call(store, op, operands, metadata.access),
+        Step::Call(op, ref operands) => {
+            let ordinary = call(store, op, operands, WordAccess::Ordinary);
+            if matches!(metadata.access, WordAccess::Ordinary) {
+                ordinary
+            } else {
+                let fast = call(store, op, operands, metadata.access);
+                quote!({
+                    if <<S::Storage as __c::Storage>::Backend as #rt::Backend>::SINGLE_WORD_HINT {
+                        #fast
+                    } else {
+                        #ordinary
+                    }
+                })
+            }
+        }
         Step::Index { field, index } => {
             let Kind::Value(_, Some(n)) = store.fields()[field].kind else {
                 unreachable!()
@@ -1003,14 +1017,39 @@ fn transaction(
     let k = tx.bounds.ticks;
     let reads = tx.bounds.reads;
     let writes = tx.bounds.writes;
-    let commit = if shared && writes == 0 {
-        ident("commit_read_only")
+    let backend = quote!(<<S::Storage as __c::Storage>::Backend as #rt::Backend>);
+    let ordinary = quote!(#rt::retry::Watch::commit(&self.db.1,attempt));
+    let (begin_read_only, commit) = if shared && writes == 0 {
+        (
+            quote! {
+                if #backend::READ_ONLY_HINT && <S::Storage as __c::Storage>::FIXED_CELLS.is_some() {
+                    #rt::Attempt::begin_read_only(&mut attempt,
+                        READ_BOUND as __p::usize <= R && !#rt::retry::Admission::record_reads(&self.db.1));
+                }
+            },
+            quote! {
+                (if #backend::READ_ONLY_HINT {
+                    #rt::retry::Watch::commit_read_only(&self.db.1,attempt)
+                } else {
+                    #ordinary
+                })
+            },
+        )
     } else {
-        ident("commit")
+        (TokenStream::new(), ordinary)
     };
     let temp = tx.bounds.temp_words;
     let hash = tx.program_hash(store);
     let (hints, finish) = attempt_hooks(tx, store, rt);
+    // Backoff covers only short updates. The final report includes every
+    // conflict, even for read-only or metered calls and failed starts.
+    let record_conflicts = cfg!(feature = "conflict-diagnostic").then(|| {
+        quote! {
+            if report.conflicts != 0 && <S::Storage as __c::Storage>::FIXED_CELLS.is_some() {
+                #backend::record_conflicts::<R, W>(cx.scratch(), report.reasons);
+            }
+        }
+    });
     let local_words = tx.local_words as usize;
     let local_bound = local_context.then(|| quote!(pub const LOCAL_WORDS:__p::usize=#local_words;));
     let parts = local_context.then(|| quote!(let super::Context { __cx: cx, __words } = cx;));
@@ -1080,10 +1119,11 @@ fn transaction(
                             __r::Err(e)=>__r::Err(e),
                             __r::Ok(mut attempt)=>{
                                 let before=#rt::retry::Watch::reads(&self.db.1,&attempt);
+                                #begin_read_only
                                 #hints
                                 let mut tx=__c::Tx::<_,M>::begin(&mut attempt,db,policy);
                                 match #invoke {
-                                    __r::Ok(value)=>#rt::retry::Watch::#commit(&self.db.1,attempt).map(|()|value).map_err(__c::Failure::Stm),
+                                    __r::Ok(value)=>#commit.map(|()|value).map_err(__c::Failure::Stm),
                                     __r::Err(exit)=>{
                                         if exit==__exit::Failure(__c::Failure::PoolExhausted){shortage=tx.shortage(db.owner_id());}
                                         if let __exit::Retry=exit {
@@ -1096,6 +1136,7 @@ fn transaction(
                             }
                         };
                         if let Some(report)=#finish {
+                            #record_conflicts
                             return #rt::retry::Request{report,retry};
                         }
                     }

@@ -501,6 +501,8 @@ fn multi_key_joins_only_the_first_open_batch_and_reuses_the_slot() {
             member.join().unwrap()
         });
         assert!(matches!(role, Role::Member(batch) if batch.ids().eq([expected, 0])));
+        #[cfg(feature = "wait-timing")]
+        assert_eq!(worker.alternate, (expected == 2).then_some(true));
         assert_eq!(report.result, result);
         assert_eq!(
             (report.attempts, report.conflicts),

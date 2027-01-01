@@ -9,6 +9,7 @@ publish.workspace = true
 version64 = ["stm-backends/version64"]
 version32 = ["stm-backends/version32"]
 version-groups = ["stm/version-groups", "stm-backends/version-groups", "stm-compiler/version-groups", "effect-stm/version-groups"]
+vg-comparison = ["version-groups", "stm/vg-comparison"]
 model = []
 # Repeat the complete C09 matrix on stores of over 3,000 cells.
 wide = []

@@ -45,3 +45,15 @@ stm-workloads = { path = "crates/stm-workloads" }
 [workspace.lints.rust]
 unused_must_use = "deny"
 unsafe_op_in_unsafe_fn = "deny"
+
+[profile.paper]
+inherits = "release"
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+strip = "none"
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false

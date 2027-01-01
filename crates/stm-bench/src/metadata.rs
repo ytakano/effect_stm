@@ -104,6 +104,7 @@ fn generator_revision_includes_nested_pool_codegen() {
         "../stm-compiler/src/containers/control.rs",
         "../stm-compiler/src/containers/emit/dispatch.rs",
         "../stm-compiler/src/containers/emit/groups/nodes.rs",
+        "../stm-compiler/src/containers/emit/groups/rows.rs",
         "../stm-compiler/src/containers/emit/groups/tests.rs",
         "../stm-compiler/src/containers/emit/groups.rs",
         "../stm-compiler/src/containers/emit/local.rs",

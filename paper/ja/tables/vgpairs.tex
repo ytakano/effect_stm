@@ -1,0 +1,13 @@
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llrrrrrrrrrrrr@{}}
+\toprule
+ &  & \multicolumn{2}{c}{中止／要求} & \multicolumn{3}{c}{組数} & \multicolumn{4}{c}{中止数比} & \multicolumn{3}{c}{試行数比} \\
+\cmidrule(lr){3-4}\cmidrule(lr){5-7}\cmidrule(lr){8-11}\cmidrule(lr){12-14}
+方式 & 計時 & RLAR & VG & 減 & 同 & 増 & $n$ & 25 & 50 & 75 & 25 & 50 & 75 \\
+\midrule
+SS-STM & 完了 & 2.761 & 2.564 & 36 & 0 & 0 & 36 & 0.927 & 0.929 & 0.930 & 0.947 & 0.948 & 0.949 \\
+ & 取引 & 2.467 & 2.242 & 36 & 0 & 0 & 36 & 0.906 & 0.908 & 0.909 & 0.933 & 0.934 & 0.935 \\
+\addlinespace[2pt]
+TL2 & 完了 & 5.651 & 4.089 & 36 & 0 & 0 & 36 & 0.723 & 0.725 & 0.728 & 0.764 & 0.766 & 0.769 \\
+ & 取引 & 5.556 & 3.939 & 36 & 0 & 0 & 36 & 0.704 & 0.707 & 0.709 & 0.749 & 0.751 & 0.753 \\
+\bottomrule
+\end{tabular*}

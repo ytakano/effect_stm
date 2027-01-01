@@ -1,0 +1,489 @@
+\section{Design of EffectSTM and SS-STM}
+\label{sec:design}
+\subsection{A Transaction DSL for Controlling Effects}
+
+EffectSTM users write transaction bodies in a DSL inside the Rust procedural
+macro \code{stm_module!}. Listing~\ref{lst:hotel} illustrates the division of
+work in a hotel reservation system. The transaction body uses \code{read}
+and \code{write} to access the numbers of vacant and booked rooms. The caller
+sends a confirmation email after the reservation commits. The DSL excludes
+the Rust function \code{send_confirmation}, so the macro rejects any call
+to it from within the transaction at compile time. The macro also checks
+helper functions called by the transaction and generates code that reruns
+the transaction body with the same inputs on a conflict.
+
+\begin{wideexample}[tbh]
+\examplecaption{Reserving a hotel room and sending a confirmation}\label{lst:hotel}
+\begin{minipage}[t]{.58\linewidth}
+{\sffamily\bfseries\color{ink}(a) Transaction definition (DSL)}
+\begin{lstlisting}[style=tx]
+stm_module! {
+    pub mod hotel {
+        pub shared { vacant: u32 = 1, booked: u32 = 0 }
+
+        pub transaction reserve() -> bool {
+            let v = read(vacant);
+            let b = read(booked);
+            if v == 0 { return false; }
+            write(vacant, v - 1);
+            write(booked, b + 1);
+            true
+        }
+    }
+}
+\end{lstlisting}
+\end{minipage}\hfill
+\begin{minipage}[t]{.40\linewidth}
+{\sffamily\bfseries\color{ink}(b) Caller (Rust)}
+\begin{lstlisting}[style=tx]
+let db = hotel::new()?;
+let mut worker = db.worker();
+
+if worker.reserve()? {
+    send_confirmation();
+}
+\end{lstlisting}
+\medskip\raggedright
+The caller sends a confirmation only if \code{reserve} returns
+\code{Ok(true)}. If the hotel is full, \code{reserve} returns
+\code{Ok(false)}. If the transaction fails, \code{?} propagates the error
+to the caller of the enclosing function.
+\end{minipage}
+\end{wideexample}
+
+In Listing~\ref{lst:hotel}, \code{db} is the \emph{shared store} that holds
+the values accessed by transactions. We call one 32-bit shared value a
+\emph{cell}. The counters \code{vacant} and \code{booked} each occupy one
+cell. A thread executing a transaction (a \emph{worker}) records information
+about the cells it reads in a read log and buffers pending writes in a
+write log until commit. From the definition of \code{reserve}, the compiler
+determines that each log needs at most two entries. It also establishes
+that \code{reserve} always reads \code{vacant} and then \code{booked} before
+checking availability, and writes both counters only when it makes a
+reservation. We use this read order for version prefetching in
+Section~\ref{sec:ssstm} and the pair of write targets for automatic version
+grouping in Section~\ref{sec:compile}.
+
+\subsection{Snapshot Construction and Version Prefetching in SS-STM}
+\label{sec:ssstm}
+
+In Listing~\ref{lst:hotel}, a reservation changes the two counters
+$(\mathit{vacant},\mathit{booked})$ from $(1,0)$ to $(0,1)$ at commit.
+A transaction that reads the old vacancy count and the new booking count
+would observe $(1,1)$, a state that never committed. If the system detected
+the inconsistency only at commit time, the transaction body might already
+have used $(1,1)$ to select a branch or compute an array index before
+aborting.
+
+SS-STM builds a \emph{snapshot} one read at a time. Before returning a value read
+from the shared store to the transaction body, it verifies that the value
+coexisted with all values previously read from the store.
+This check applies even to transactions that later abort.
+
+SS-STM packs a number that advances on each committed update (a
+\emph{version}) and the lock state into one integer (a \emph{version word}).
+Algorithm~\ref{alg:reserve} shows how SS-STM reads the two counters when
+each cell has its own version word. Section~\ref{sec:compile} describes how
+cells can share a version word.
+
+\begin{widealgorithm}[tbh]
+\algorithmcaption{Executing the two \code{read} operations in Listing~\ref{lst:hotel} with per-cell version words}\label{alg:reserve}
+\begingroup
+\renewcommand{\arraystretch}{1.12}
+\newcommand{\stepno}[1]{{\sffamily\footnotesize\color{ink}#1}}
+\newcommand{\markop}[1]{\mbox{\sffamily\bfseries\footnotesize\color{accent}#1}}
+\begin{tabularx}{.96\linewidth}{@{}r@{\quad}Y@{\hspace{3em}}r@{\quad}Y@{}}
+\multicolumn{2}{@{}l}{\sffamily\bfseries\color{ink}(a) Without prefetching} &
+\multicolumn{2}{@{}l}{\sffamily\bfseries\color{ink}(b) With version prefetching (PF)}\\[2pt]
+\stepno{1} & $s_v \gets \mathrm{Version}(\mathit{vacant})$ & \stepno{1} & $s_v \gets \mathrm{Version}(\mathit{vacant})$\\
+\stepno{2} & $v \gets \mathrm{Value}(\mathit{vacant})$ & \stepno{2} & \textcolor{accent}{$s_b \gets \mathrm{Version}(\mathit{booked})$}\hfill\markop{Prefetch}\\
+\stepno{3} & $\mathrm{Check}(\mathit{vacant},s_v)$ & \stepno{3} & $v \gets \mathrm{Value}(\mathit{vacant})$\\
+\stepno{4} & $s_b \gets \mathrm{Version}(\mathit{booked})$ & \stepno{4} & $\mathrm{Check}(\mathit{vacant},s_v)$\\
+\stepno{5} & \textcolor{accent}{$\mathrm{Check}(\mathit{vacant},s_v)$}\hfill\markop{Revalidate} & & \markop{Revalidation omitted}\\
+\stepno{6} & $b \gets \mathrm{Value}(\mathit{booked})$ & \stepno{5} & $b \gets \mathrm{Value}(\mathit{booked})$\\
+\stepno{7} & $\mathrm{Check}(\mathit{booked},s_b)$ & \stepno{6} & $\mathrm{Check}(\mathit{booked},s_b)$\\
+\end{tabularx}
+\endgroup
+\par\vspace{3pt}\hrule\vspace{3pt}
+\raggedright
+$\mathrm{Version}$ reads the version word and $\mathrm{Value}$ reads the cell
+value. $\mathrm{Check}$ verifies that the current version word matches the
+recorded word and that the cell is unlocked. We call one execution of a
+transaction an \emph{attempt}. If a check fails, SS-STM aborts the attempt
+without returning a value from \code{read}.
+\end{widealgorithm}
+
+In Algorithm~\ref{alg:reserve}(a), another transaction could commit a
+reservation immediately after the check on \code{vacant}. SS-STM therefore
+checks the version of \code{vacant} again after recording the version of
+\code{booked} (line~5). We call this second check \emph{revalidation}.
+
+In Algorithm~\ref{alg:reserve}(b), SS-STM records both versions before
+reading either value. We call this \emph{version prefetching} (PF).
+SS-STM prevents wraparound by aborting updates that would exceed the
+maximum version number. If both checks succeed, no update to \code{vacant}
+occurred between lines~1 and~4 and no update to \code{booked} occurred
+between lines~2 and~6. Both values therefore coexisted at line~2, so SS-STM
+can omit the revalidation on line~5 of part~(a).
+
+\subsubsection{Cost of revalidation}
+Two transactions in Transactional Locking II (TL2)~\cite{tl2} can
+contend when advancing a shared clock even if they update disjoint cells.
+SS-STM builds its snapshot by checking per-cell versions without a shared clock. In
+Algorithm~\ref{alg:reserve}(a), each read of a new cell requires
+revalidation of the set of cells already read (the read set)~\cite{rstm}.
+Suppose an attempt starts by reading $k$ distinct cells once each, with
+no conflicts and no version grouping. The total number of version
+revalidations is $0+1+\cdots+(k-1)=k(k-1)/2$. Prefetching all $k$
+versions as in part~(b) eliminates these revalidations during reads.
+SS-STM still checks each version immediately after reading the value.
+
+\subsubsection{Scope of prefetching}
+A \emph{fixed-capacity store} has a constant number of cells throughout
+execution, as in the two-cell store \code{db} in Listing~\ref{lst:hotel}.
+The compiler identifies read targets in order from the start of the
+transaction, stopping at constructs such as branches and array accesses.
+If it identifies at least two targets in a fixed-capacity store, SS-STM
+prefetches their versions in order at the start of the attempt, up to a
+limit of 16 targets. For each such cell, the interval from
+loading its version to checking it includes the instant when prefetching
+ends. All values whose versions pass these checks therefore coexisted at
+that instant. If the first check fails, however, the work of prefetching
+the remaining versions goes to waste.
+
+\subsubsection{Reads without a usable prefetched version}
+If the write log contains a value for the target cell, SS-STM returns
+that value. If the order of reads from the shared store deviates from
+the prediction, SS-STM discards the remaining prefetched versions.
+A repeated read of a cell can reuse its recorded version. If neither a
+prefetched nor a recorded version is usable, SS-STM follows the procedure
+in lines~4--7 of Algorithm~\ref{alg:reserve}(a). It loads the target
+version, revalidates the read set, reads the value, and checks the version.
+If these checks succeed, the new value and the values in the read set
+coexisted when SS-STM loaded the target version.
+
+\subsubsection{Committing updates}
+Each \code{write} buffers a new value in the write log. At commit time,
+SS-STM locks the write targets in increasing order of cell number.
+It locks a previously read cell only if the version word still matches
+the word observed during the read. A single atomic compare-and-swap
+(CAS) operation compares the version word and acquires the lock.
+As SS-STM locks each cell, it checks that the version can advance.
+Once it holds all locks, it revalidates the previously read cells whose
+versions it did not check during lock acquisition. On success, it writes
+back all buffered values before releasing any locks. The least significant
+bit of the version word holds the lock bit, so the word after release
+exceeds its value before acquisition by two. If preparation fails, SS-STM
+restores the original version words of all locked cells and discards the
+buffered writes.
+
+\subsection{Automatic Version Grouping Based on Write Sets}
+\label{sec:compile}
+
+\subsubsection{Version granularity}
+With object-level versioning, all fields of a structure
+share one version. Word-level versioning allows different words of the
+same structure to have distinct versions~\cite{tmbook}. EffectSTM uses
+word-level versioning for SS-STM and TL2, with one version per 32-bit
+cell in the baseline configuration.
+
+Suppose we store the two counters in Listing~\ref{lst:hotel} and a visit
+counter for the reservation page in a single structure. A transaction
+that makes a reservation and one that increments only the visit counter
+neither read nor write each other's update targets. With a single version
+word for the structure, the two transactions contend for the same lock.
+We call such contention over independent data due to a shared version
+a \emph{false conflict}. Assigning a version to each cell avoids this
+false conflict without splitting the structure.
+
+Per-cell versioning requires as many version words as there are cells.
+A transaction must acquire a lock and advance a version for each cell
+it updates. For example, \code{reserve} updates both \code{vacant} and
+\code{booked} when it makes a reservation and neither when the hotel is
+full. Sharing a version between just these two cells reduces the lock
+count for a reservation from two to one while keeping updates to the visit
+counter independent.
+
+\subsubsection{Cells accessed together and cells written together}
+Redundant Lock Access Removal (RLAR) by Mannarswamy and
+Govindarajan~\cite{rlar} examines each atomic section of a program and uses
+one lock to protect data that satisfy the Always Accessed Together (AAT)
+condition. Adding a query that reads only \code{vacant} breaks AAT for
+\code{vacant} and \code{booked}. Our automatic version grouping (VG) groups
+cells that transactions always \emph{write} together. Since the query
+modifies neither counter, VG still requires just one lock for a reservation.
+If we also add a transaction that increments only \code{vacant}, VG assigns
+separate versions to the two counters.
+
+\subsubsection{Condition for sharing a version}
+Let $t$ be an execution path that reaches commit (a \emph{committing path})
+and let $W(t)$ be the set of cells written back at commit (the \emph{write
+set}). The write set includes cells written back with their original
+values and excludes tentative writes rolled back when a branch is
+discarded. VG assigns a single version to a group $G$ of cells if the
+compiler can establish that every committing path $t$ of every transaction
+satisfies
+\[
+     W(t)\cap G\ne\varnothing\quad\Longrightarrow\quad G\subseteq W(t).
+\]
+In other words, any transaction that writes one cell in the group writes
+every cell in it.
+
+Two committing paths conflict logically if they access the same cell and
+at least one writes it. Suppose path $t$ updates group $G$ and path $u$
+reads or writes some cells in $G$. By the condition above, every cell in
+$G$ that $u$ accesses is also a write target of $t$. Thus, two paths that
+conflict over the group version also conflict under per-cell versioning.
+Conversely, accesses to the same cell always use the same version, so
+paths that conflict under per-cell versioning still conflict after
+grouping. This property preserves the logical conflict relation between
+committing paths. The number of conflict aborts at run time can still
+change.
+
+For example, suppose one branch of a transaction updates only $x$ and
+another updates only $y$. If the cells shared a version, two attempts
+taking different branches would contend for the same lock. VG assigns
+separate versions even if both cells occupy the same cache line.
+
+\subsubsection{Compile-time inference}
+Algorithm~\ref{alg:group} shows how the compiler identifies groups of
+cells that satisfy the condition above in a fixed-capacity store.
+
+\begin{widealgorithm}[tbh]
+\algorithmcaption{Inferring version groups from the writes of all transactions}\label{alg:group}
+\begin{tabularx}{.97\linewidth}{@{}r@{\quad}l@{\quad}Y@{}}
+1 & Partition paths &
+Split transactions into regions at branches, joins, early exits, and
+rollback boundaries. Ignore branches and returns inside helper functions
+that perform only local computation. For a loop with a constant trip
+count of at most 64, substitute constants for the iteration index during
+analysis only, provided the loop has no early exits, conditional execution,
+loop-carried values, or nesting.\\[3pt]
+2 & Collect write targets &
+Decompose structures into 32-bit cells. Express array indices as rows
+and columns. Within a region, form a set of columns with equal row counts
+if their writes provably target the same row. Form one set per region
+for writes to fixed locations.\\[3pt]
+3 & Number the sets &
+Assign an identifier to each set from step~2. For each cell $x$, let
+$S(x)$ contain the identifiers of all sets that include $x$.
+For arrays, compute $S(x)$ per column.
+For rows also written through constant indices, include those writes and
+recompute the sets for the affected rows.\\[3pt]
+4 & Assign versions &
+Group cells with identical, nonempty $S(x)$. Form independent groups
+for each array row. Keep cells separate unless the analysis proves that
+transactions always write them together.
+\end{tabularx}
+\end{widealgorithm}
+
+For writes through variable indices, we consider the sets from step~2
+separately for each row. On each committing path, all writes in a set
+survive together or all are rolled back. Thus $W(t)$ is the union of the
+surviving sets. It cannot contain only a proper, nonempty subset of the
+cells with identical $S(x)$. Conservative partitioning into regions can
+yield groups smaller than the largest possible groups.
+
+\subsubsection{Grouping across arrays of different lengths}
+K-means assigns points to clusters. It stores the number of points in
+cluster $c$ in \code{counts[c]}. Eight structures of four words each hold
+the sums of the 32 coordinates in \code{sums[8*c]} through
+\code{sums[8*c+7]}. With 15 clusters, the two arrays have lengths 15 and
+120, respectively. The \code{contribute} transaction adds a point and the
+\code{clear} transaction resets the aggregates for the next iteration.
+Each writes the point count and all coordinate sums for one cluster.
+
+Write an array index as $sx+b$, where $x$ is a runtime value and $s$ and
+$b$ are constants. If both $sx$ and the array length are multiples of $d$,
+we can arrange the array in rows of $d$ elements. The row index is
+$sx/d+\lfloor b/d\rfloor$ and the column index is $b\bmod d$. For each
+word in a structure, the compiler uses the additions and multiplications
+in the index expression to find a guaranteed divisor of $sx$. The row
+width $d$ is the greatest common divisor of the array length and the
+divisors obtained for all writes to that word. If a write can target
+an arbitrary index, the width for that word is one.
+
+For the eight writes to \code{sums[8*c+i]}, the compiler substitutes
+$i=0,\ldots,7$ during analysis. The writes cover every column of row
+$c$ at width eight. Both the row count and the row index match those of
+\code{counts} at width one. VG can therefore group the one-word count and
+the 32 words of coordinate sums for each cluster. The generated code
+retains the loop, array bounds checks, and arithmetic checks at run time.
+
+For comparison, we apply RLAR's AAT condition to each committing path $t$
+in the DSL. We replace the write targets in Algorithm~\ref{alg:group} with
+the union of the read and write targets. We refer to this comparison
+implementation as RLAR hereafter. The \code{aggregate} transaction
+supplies data for centroid recomputation. Each call reads the point
+count and the sums for eight specified dimensions. It reads the sums from two elements of
+\code{sums} at indices $8c+2j$ and $8c+2j+1$, where $j$ ranges from 0
+to~3. Including these reads gives \code{sums} a width of two and 60 rows.
+RLAR can therefore group the sums in blocks of eight words, but cannot
+combine different blocks or group a block with the count.
+Since \code{contribute} also updates a word recording the point's cluster
+membership, it acquires 34 locks at commit with per-cell versioning,
+six with RLAR, and two with VG.
+
+\subsubsection{Runtime behavior}
+We call the cell that stores a group's shared version word its
+\emph{representative cell}. SS-STM and TL2 keep values and write log
+entries per cell and acquire a single lock per group in increasing order
+of representative cell number. When SS-STM reads another cell in the
+same group, it uses the first version observed for that group.
+At commit time, TL2 checks the version of each cell in the read log even
+when several cells share a version word. Updating multiple cells in one
+group requires changing only one version word. A fixed-capacity store
+reserves one version word per cell regardless of grouping. VG and RLAR
+share this runtime implementation and leave the data layout and clock
+management unchanged.
+
+\subsubsection{Contributions of VG}
+VG combines three ideas.
+\begin{enumerate}
+\setlength{\itemsep}{1pt}
+\item \emph{A sufficient condition for avoiding additional false conflicts.}
+Grouping cells that transactions always write together preserves the
+logical conflict relation between committing paths under per-cell
+versioning, even if a transaction reads only part of a group.
+\item \emph{Inference from write targets.}
+The compiler determines the write targets in each region of every
+transaction and groups cells whose sets of identifiers $S(x)$ are
+identical and nonempty.
+\item \emph{Separation of data layout and version management.}
+Keeping values and log entries at cell granularity allows a version to
+span selected fields of a structure or corresponding rows of arrays
+of different lengths.
+\end{enumerate}
+Our implementation takes cells as the basic unit. Section~\ref{sec:objectvg}
+discusses how the condition applies to object-level versioning.
+
+\subsection{Read-Only and Single-Word Specializations}
+
+Harris et al.~\cite{optstm} reduced redundant log operations within
+transactions at compile time. EffectSTM uses the upper bound on the number
+of writes and the order of reads and writes inferred from the DSL to
+apply two optimizations.
+
+\subsubsection{Read-only specialization (RO)}
+TL2~\cite{tl2} omits read logging and revalidation for transactions
+statically identified as read-only. In our fixed-capacity implementation,
+a write bound of zero selects a specialized path at commit time in SS-STM
+and from the start of the attempt in TL2. TL2 also omits read logging
+when the static read bound fits within the log capacity and waiting for
+updates does not require a record of the read targets.
+
+\subsubsection{Single-word access specialization (RW)}
+As reported by Zardoshti et al.~\cite{rfw}, GCC's Read-for-Write detects
+at compile time when a read is always followed by a write to the same
+location and selects a specialized read operation. EffectSTM specializes
+a single read of one word. It also handles a single subsequent write that
+one conditional branch may skip. On a write, if the target matches the
+cell in the first read log entry, the implementation skips the usual log
+search. TL2 also shortens the check for locks acquired by the current
+attempt. Both backends use the general path when the specialization
+conditions do not hold.
+
+\subsection{Read and Write Sets and the Cost of One Attempt}
+\label{sec:cost}
+
+For the four STM algorithms in our task completion time comparison, we
+consider one attempt that commits an update without conflicts in a
+fixed-capacity store.
+
+Let $R(t)$ denote the set of cells read from the shared store on path $t$.
+It excludes cells read only from the attempt's own write log. Using the
+write set $W(t)$ from Section~\ref{sec:compile}, let $r=|R(t)|$ and
+$w=|W(t)|$. Let $g_R$ and $g_W$ denote the numbers of distinct version
+words used for read and write targets, respectively, and let $c$ count
+the version words common to both. With per-cell versioning, $g_R=r$,
+$g_W=w$, and $c=|R(t)\cap W(t)|$.
+
+\subsubsection{Revalidation during reads}
+List the distinct version words in the order in which SS-STM first reads
+their associated shared values. Suppose SS-STM can use prefetched versions
+for the first $p$ words. Subsequent reads of cells with the same version
+word reuse the recorded version. For $i>p$, the first read of the $i$th
+version word requires revalidation of the preceding $i-1$ words. The
+total number of version revalidations is therefore
+\[
+  F(g_R,p)=\sum_{i=p+1}^{g_R}(i-1)
+           =\frac{g_R(g_R-1)-p(p-1)}{2}.
+\]
+Prefetching all versions gives $F=0$. Since $p\leq 16$ in our
+implementation, prefetching saves at most 120 revalidations. The worst-case
+time for revalidation during reads remains $O(g_R^2)$.
+
+Kuznetsov and Ravi~\cite{tmcomplexity} assumed weak disjoint-access
+parallelism (weak DAP), which limits interference between independent
+transactions, and weak invisible reads, under which reads in isolation
+leave shared state unchanged. They also assumed opacity, which requires
+consistency even for aborted transactions, and progress in isolation.
+They showed that under these assumptions there exists an execution in
+which a transaction reading $m$ distinct objects requires $\Omega(m^2)$
+base operations in total.
+Our $F$ counts only revalidations during reads in SS-STM.
+
+Table~\ref{tab:cost} gives the numbers of revalidations and CAS operations
+for SS-STM, TL2, DCTL, and DCOTL.
+\begin{table*}[tbh]
+\caption{Operation counts for a single attempt that commits an update without conflicts. Revalidation counts exclude the check immediately after each value read.}
+\label{tab:cost}
+\centering\footnotesize
+\begin{tabularx}{.94\linewidth}{@{}Y*{4}{>{\centering\arraybackslash}X}@{}}
+\toprule
+ & \multicolumn{2}{c}{Revalidations of prior reads} & \multicolumn{2}{c}{CAS operations} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+Algorithm & During reads & After locking & Lock acquisition & Shared clock update \\
+\midrule
+SS-STM & $F(g_R,p)$ & $g_R-c$ & $g_W$ & 0 \\
+TL2 & 0 & $r$ & $g_W$ & 1 \\
+DCTL, DCOTL & 0 & $r$ & $w$ & 0 \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+SS-STM checks the $c$ versions common to reads and writes in the CAS
+operations that acquire the locks. It then scans $g_R$ entries and
+revalidates the remaining $g_R-c$ versions. TL2~\cite{tl2} validates even
+cells it has locked itself, using their versions immediately before lock
+acquisition. It therefore performs $r$ revalidations even with version
+grouping. DCTL and DCOTL~\cite{dctl} check the version and writer of each
+cell and advance the shared clock only on conflicts.
+
+\subsubsection{Set sizes and the effect of version grouping}
+Without version grouping or prefetching, when $r\geq 4$, SS-STM performs
+more revalidations during reads alone than the $r$ revalidations each of
+the other three algorithms performs at commit. The cost per revalidation
+varies across algorithms, so the counts alone do not determine transaction
+latency.
+
+The \code{contribute} transaction in K-means reads and writes the same
+34 cells. Its first index is determined at run time, precluding
+prefetching. For both SS-STM and TL2, $r=w=34$ throughout, while the
+common value of $g_R=g_W=c$ falls from 34 with per-cell versioning to
+six with RLAR and two with VG. SS-STM therefore performs 561, 15, and
+one revalidation, respectively. TL2 performs 34 in all three cases.
+Switching from per-cell versioning to VG reduces the lock count from 34
+to two for both algorithms. Both still write back 34 values.
+
+\subsubsection{Log searches and commit processing}
+Let $a$ be the total number of cell reads and writes and let
+$R_{\max}$ and $W_{\max}$ be the capacities of the read and write logs.
+Linear searches take $O(a(R_{\max}+W_{\max}+1))$ time per attempt in
+the worst case. All four algorithms take $O(w\log(w+1))$ time in the
+worst case to sort the write targets. With version grouping, SS-STM
+also matches the version words of write targets to those of previously
+read cells before acquiring any locks. This step takes an additional
+$O(g_Rg_W)$ time in the worst case. From the start of lock acquisition
+through release, SS-STM takes $O(g_R+w)$ time. TL2 uses binary search
+over acquired locks and takes $O(w+r\log(g_W+1))$ time in the worst
+case. DCTL and DCOTL take $O(w+r\log(w+1))$ time in the worst case.
+
+Read-only transactions need neither locks nor revalidation at commit.
+SS-STM performs $F(g_R,p)$ revalidations during their reads.
+
+A shared store of $N$ cells occupies $O(N)$ space. Each worker uses
+$O(R_{\max}+W_{\max})$ space for logs and reuses them on retries.
+The work for one transaction issued by the application (one request)
+is the sum of the work of all attempts, including those that abort.
+Waiting can add further delay.

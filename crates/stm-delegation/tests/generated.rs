@@ -116,6 +116,8 @@ fn same_inputs_and_attempt_limits_before_and_after_participation() -> TestResult
             let expected = call.run(&mut cx, policy);
             let call = add::bind(&scheduled, scheduled.values().at(i)?, n)?;
             let (report, role) = worker.run_report(call)?;
+            #[cfg(feature = "wait-timing")]
+            assert_eq!(worker.last_call_eligible(), n > 32);
             assert_eq!(role, Role::Solo);
             assert_eq!(report, expected);
             match n {

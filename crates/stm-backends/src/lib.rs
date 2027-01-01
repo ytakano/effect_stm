@@ -25,6 +25,9 @@ compile_error!(
     "version64 requires 64-bit atomic operations; disable default features and select version32 with the backend"
 );
 
+mod specialized;
+pub use specialized::Specialized;
+
 // A backend's parent module selects the version representation at compile time.
 #[cfg(all(feature = "version32", feature = "norec-bounded"))]
 use core::sync::atomic::AtomicU32 as NorecCell;

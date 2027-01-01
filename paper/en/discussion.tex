@@ -1,0 +1,78 @@
+\section{Discussion}
+\label{sec:discussion}
+\subsection{Does Lower Latency Predict Earlier Task Completion?}
+
+Fig.~\ref{fig:ordering} compares SS-STM separately with Mutex, TL2, DCTL, and DCOTL at seven workers.
+For each pair, it shows which implementation had lower latency by each of three measures and which completed the task sooner.
+
+\figdata{6}{ordering}{Pairwise comparisons with seven workers.
+A circle indicates a lower value for SS-STM, a square a lower value for the implementation named above the group, and an equals sign a tie.
+The first three columns of each group show median (p50), mean, and 99th-percentile (p99) transaction latency (Section~\ref{sec:tx}).
+The shaded Task column shows median task completion time (Section~\ref{sec:scaling}).
+Outlines highlight the three examples discussed in the text.}
+
+Compare each of the first three symbols in a group with the symbol in its Task column.
+Matching symbols mean that the implementation with lower latency also completed the task sooner.
+Across the 32 comparisons (eight applications and four alternatives), the ordering by mean latency agreed with the ordering by median completion time in 29 cases.
+The counts were 22 for p99 and 21 for median latency.
+We compared unrounded values and excluded the two ties in median latency from the agreement count.
+
+\emph{Genome versus Mutex.}
+In the Genome row of the Mutex group, only p50 is a square.
+Both implementations processed 2,543,564 requests per run.
+Median latency was 130\,ns for SS-STM and 90\,ns for Mutex, yet mean latency for SS-STM was about half that for Mutex.
+SS-STM also had a shorter median completion time, 33.58\,ms compared with 119.29\,ms.
+
+\emph{K-means versus Mutex.}
+In the K-means row of the same group, only p99 is a circle.
+The p99 latency of SS-STM was 60.9\% lower than that of Mutex (Table~\ref{tab:latency}).
+However, its mean latency was 12.9\% higher and its median completion time was 6.6\% longer (Table~\ref{tab:completion}).
+
+\emph{SSCA2 versus DCOTL.}
+In the SSCA2 row of the DCOTL group, all three latency columns contain circles and only Task contains a square.
+Both implementations processed 22,362,291 requests per run.
+Median latency was 160\,ns for SS-STM and 170\,ns for DCOTL.
+SS-STM had 9.2\% lower mean latency, yet its median completion time was 25.2\% longer.
+DCOTL finished sooner in all 36 pairs.
+
+The other two disagreements between mean latency and median completion time occurred on SSCA2 against DCTL and Bayes against TL2.
+On Bayes, SS-STM finished sooner than TL2 in 23 of 36 pairs, and the medians differed by 0.05\%.
+
+The product of mean latency and the number of requests counts time more than once when transactions overlap on different workers.
+The product also excludes computation outside transactions.
+For example, in Labyrinth, grid copies account for over 99\% of the requests.
+The application expands the search frontier and traces the path back from the destination outside transactions.
+
+Even with a fixed input, commit order can change the amount of work.
+In all 36 pairs of task completion runs on Yada with seven workers, SS-STM finished sooner than Mutex.
+In every pair, SS-STM also discarded more candidate regions because it failed to acquire or replace them.
+These results illustrate why we check request counts and result quality and measure task completion time separately from transaction latency.
+
+\subsection{Applying VG to Object-Level Versioning}
+\label{sec:objectvg}
+
+We evaluated VG on cells (Section~\ref{sec:vg}).
+In K-means, one version per object would give the same granularity as VG if each object held one cluster's point count and 32 coordinate sums.
+Our implementation keeps counts and sums in separate arrays.
+The compiler infers one group per cluster from the writes in \code{contribute} and \code{clear}.
+Suppose instead that the transaction takes separate cluster indices $i$ and $j$ for the counts and sums.
+Even if callers always supply $i=j$, the compiler cannot establish equality from the transaction body alone.
+VG then keeps the versions of the two arrays separate.
+
+Two objects holding a cluster's count and sums can share a version if transactions always update both together.
+Even with separate versions, a read of the count alone conflicts with such an update.
+
+Suppose the count's version represents both objects and we add a transaction that corrects only the sums.
+If the correction advances only the sums' own version, a reader of the sums that checks the representative version misses the correction.
+Advancing the representative version as well makes the correction visible but creates a false conflict with a transaction that reads only the count.
+With user-declared groups, the programmer would need to revisit the declaration when adding the correction.
+VG reanalyzes all transactions at each compilation and would assign two versions here.
+The store fixes this assignment for all transactions at initialization.
+
+In general, reinterpret $W(t)$ in Section~\ref{sec:compile} as the set of objects updated by committing path $t$, and $G$ as a set of objects sharing a version.
+If every committing path updates either all of $G$ or none of it, grouping introduces no additional false conflicts between committing paths relative to per-object versioning.
+
+False conflicts between independent fields within an object remain.
+In the hotel example of Section~\ref{sec:compile}, updating the visit count would still conflict with making a reservation.
+All references to the same object must map to the same version.
+For dynamically allocated objects, the grouping condition must continue to hold when storage is reused.

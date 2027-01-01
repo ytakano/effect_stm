@@ -1,0 +1,46 @@
+{
+  "build": "62819b85e06a13a792308405fefb5c1afeedb49ebc647eb407eebc253a71e3f1",
+  "forecast": {
+    "retakes": 0,
+    "study_bytes": 22231053,
+    "study_seconds": 8989
+  },
+  "inputs": {
+    "kmeans": "c8853f47d9dac7187b9ada0213447813c15eec2ada2ef8cbfac845faf41a49d2"
+  },
+  "panels": {
+    "task": {
+      "completed": {
+        "kmeans": 8
+      },
+      "medians": {
+        "kmeans": 734245772.0
+      },
+      "rows": [
+        [
+          "kmeans"
+        ]
+      ]
+    },
+    "tx": {
+      "completed": {
+        "kmeans": 9
+      },
+      "medians": {
+        "kmeans": 1373.5
+      },
+      "rows": [
+        [
+          "kmeans"
+        ]
+      ]
+    }
+  },
+  "pilot": "0d9eb76a834fa378c01869db41b85700e6c9d298c26d56e0841fb25c50f0e2c8",
+  "pilot_incomplete": [],
+  "schedule": "73f63a2dfd93f0a531e4870db3938530dca68ec1eeb549789b88be1f7e2319c7",
+  "timeouts": {
+    "kmeans-task": 300,
+    "kmeans-tx": 1054
+  }
+}

@@ -597,6 +597,10 @@ impl<A: Adapter<E>, E: Failure> Group<A, E> {
             #[cfg(feature = "wait-timing")]
             reply_wait: None,
             #[cfg(feature = "wait-timing")]
+            alternate: None,
+            #[cfg(feature = "wait-timing")]
+            last_call_eligible: false,
+            #[cfg(feature = "wait-timing")]
             time_reply: true,
         })
     }
@@ -687,6 +691,10 @@ pub struct Worker<'a, A: Adapter<E>, E: Failure = Error> {
     id: Option<usize>,
     #[cfg(feature = "wait-timing")]
     reply_wait: Option<std::time::Duration>,
+    #[cfg(feature = "wait-timing")]
+    alternate: Option<bool>,
+    #[cfg(feature = "wait-timing")]
+    last_call_eligible: bool,
     #[cfg(feature = "wait-timing")]
     time_reply: bool,
 }
@@ -810,6 +818,7 @@ impl<A: Adapter<E>, E: Failure> Worker<'_, A, E> {
         #[cfg(feature = "wait-timing")]
         {
             self.reply_wait = None;
+            self.alternate = None;
         }
         let group = self.group;
         let key = if participate && self.can_delegate() {
@@ -820,6 +829,10 @@ impl<A: Adapter<E>, E: Failure> Worker<'_, A, E> {
         } else {
             None
         };
+        #[cfg(feature = "wait-timing")]
+        {
+            self.last_call_eligible = key.is_some();
+        }
         let Some(key) = key else {
             let policy = group.policy(group.limit);
             return (group.adapter.run(cx, request, policy), Role::Solo);
@@ -843,10 +856,15 @@ impl<A: Adapter<E>, E: Failure> Worker<'_, A, E> {
         #[cfg(feature = "wait-timing")]
         let start = (self.time_reply && matches!(admission, Admission::Member(_)))
             .then(std::time::Instant::now);
+        #[cfg(feature = "wait-timing")]
+        let alternate = (!core::ptr::eq(lane, &group.lanes[primary].0))
+            .then_some(matches!(admission, Admission::Member(_)));
         let outcome = self.finish(cx, request, lane, admission);
         #[cfg(feature = "wait-timing")]
         {
             self.reply_wait = start.map(|instant| instant.elapsed());
+            // A different lane is selected only for a single append CAS.
+            self.alternate = alternate;
         }
         outcome
     }

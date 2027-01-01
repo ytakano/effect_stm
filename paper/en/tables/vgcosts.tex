@@ -1,0 +1,15 @@
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llrrrrrrr@{}}
+\toprule
+ &  & \multicolumn{2}{c}{CAS attempts} & \multicolumn{1}{c}{Versions} & \multicolumn{4}{c}{Conflict aborts} \\
+\cmidrule(lr){3-4}\cmidrule(lr){5-5}\cmidrule(lr){6-9}
+STM & Versioning & Lock & Clock & Rechecks & Read & Validation & Write lock & Clock \\
+\midrule
+SS-STM & Per cell & 25.862 & 0.000 & 540.016 & 3.798 & 0.000 & 0.122 & 0.000 \\
+ & RLAR & 4.991 & 0.000 & 16.241 & 2.196 & 0.000 & 0.140 & 0.000 \\
+ & VG & 1.933 & 0.000 & 2.858 & 2.029 & 0.000 & 0.103 & 0.000 \\
+\addlinespace[2pt]
+TL2 & Per cell & 27.579 & 1.050 & 25.618 & 7.236 & $<0.001$ & 0.172 & 0.055 \\
+ & RLAR & 5.281 & 1.066 & 25.618 & 5.627 & $<0.001$ & 0.160 & 0.071 \\
+ & VG & 2.021 & 1.064 & 25.618 & 3.985 & $<0.001$ & 0.136 & 0.069 \\
+\bottomrule
+\end{tabular*}

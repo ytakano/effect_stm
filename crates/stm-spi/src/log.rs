@@ -123,6 +123,28 @@ impl<const R: usize, const W: usize, RM: Copy + Default, WM: Copy + Default> Log
         }) {
             return Ok(Read::Pending(entry.value));
         }
+        self.shared_lookup(slot, scan).map(Read::Shared)
+    }
+
+    /// Read-only lookup. Refuse to bypass a pending write set.
+    #[inline]
+    pub fn shared_with_scan(
+        &mut self,
+        slot: usize,
+        scan: impl FnMut(),
+    ) -> Result<SharedRead<'_, RM>, Fault> {
+        if self.write_len != 0 {
+            return Err(Fault::WriteFull);
+        }
+        self.shared_lookup(slot, scan)
+    }
+
+    #[inline]
+    fn shared_lookup(
+        &mut self,
+        slot: usize,
+        mut scan: impl FnMut(),
+    ) -> Result<SharedRead<'_, RM>, Fault> {
         let original = self
             .reads()
             .iter()
@@ -134,12 +156,59 @@ impl<const R: usize, const W: usize, RM: Copy + Default, WM: Copy + Default> Log
         if original.is_none() && self.read_len == R {
             return Err(Fault::ReadFull);
         }
-        Ok(Read::Shared(SharedRead {
+        Ok(SharedRead {
             slot,
             original,
             reads: &mut self.reads,
             len: &mut self.read_len,
-        }))
+        })
+    }
+
+    /// Append a first observation with no lookup. Reject stale assumptions
+    /// about the log state, including pending writes.
+    #[inline]
+    pub fn record_first(&mut self, slot: usize, value: u32, metadata: RM) -> Result<(), Fault> {
+        if self.read_len != 0 || self.write_len != 0 {
+            return Err(Fault::ReadFull);
+        }
+        *self.reads.first_mut().ok_or(Fault::ReadFull)? = Entry {
+            slot,
+            value,
+            metadata,
+        };
+        self.read_len = 1;
+        Ok(())
+    }
+
+    /// Append the first write only for an exact read-modify-write pair.
+    #[inline]
+    pub fn write_pair(&mut self, slot: usize, value: u32, metadata: WM) -> bool {
+        self.write_pair_with_scan(slot, value, metadata, || {})
+    }
+
+    /// Report the exact read entry checked, including a mismatched hint.
+    #[inline]
+    pub fn write_pair_with_scan(
+        &mut self,
+        slot: usize,
+        value: u32,
+        metadata: WM,
+        scan: impl FnOnce(),
+    ) -> bool {
+        if self.write_len != 0 || self.read_len != 1 || W == 0 {
+            return false;
+        }
+        scan();
+        if self.reads[0].slot != slot {
+            return false;
+        }
+        self.writes[0] = Entry {
+            slot,
+            value,
+            metadata,
+        };
+        self.write_len = 1;
+        true
     }
 
     /// Replaces both value and metadata on a duplicate, even at capacity.

@@ -1,0 +1,14 @@
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llrrrrr@{}}
+\toprule
+ &  & \multicolumn{3}{c}{Diagnostic build (per attempt)} & \multicolumn{2}{c}{Standard build (36 runs)} \\
+\cmidrule(lr){3-5}\cmidrule(lr){6-7}
+Application & STM & Version rechecks & Log entries scanned & Reads logged & Median (ns) & Faster / tied / slower \\
+\midrule
+Labyrinth & TL2 & 0.045\,$\to$\,0.044 & 53.338\,$\to$\,25.347 & 7.990\,$\to$\,0.050 & 90\,$\to$\,70 & 36 / 0 / 0 \\
+Labyrinth & SS-STM & 40.915\,$\to$\,41.286 & 65.804\,$\to$\,66.329 & 7.991\,$\to$\,7.991 & 100\,$\to$\,90 & 36 / 0 / 0 \\
+Bayes & SS-STM & 5.126\,$\to$\,2.453 & 6.535\,$\to$\,3.994 & 3.020\,$\to$\,3.116 & 70\,$\to$\,70 & 0 / 36 / 0 \\
+Intruder & TL2 & 0.068\,$\to$\,0.130 & 0.266\,$\to$\,0.754 & 0.230\,$\to$\,0.430 & 230\,$\to$\,240 & 0 / 13 / 23 \\
+SSCA2 & SS-STM & 1.000\,$\to$\,1.000 & 8.000\,$\to$\,8.000 & 2.000\,$\to$\,2.000 & 170\,$\to$\,160 & 29 / 7 / 0 \\
+Vacation & TL2 & 4.339\,$\to$\,4.367 & 62.919\,$\to$\,63.073 & 5.438\,$\to$\,5.439 & 391\,$\to$\,381 & 18 / 18 / 0 \\
+\bottomrule
+\end{tabular*}

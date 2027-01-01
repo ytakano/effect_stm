@@ -140,6 +140,11 @@ fn intervening_commits_at_read_lock_clock_and_validation_boundaries() {
     tx.write(0, 99).unwrap();
     assert_eq!(tx.commit(), Err(Fault::Conflict(WriteLock)));
     state(&STORE, &scratch, 2, [1, 2], [2, 4]);
+    #[cfg(feature = "clock-cas")]
+    assert_eq!(
+        scratch.counts.specialization().unwrap().clock_cas_attempts,
+        0
+    );
     assert_eq!(
         Tl2WithCounters::take_counters(&mut scratch),
         counts(2, 0, 1)
@@ -151,6 +156,11 @@ fn intervening_commits_at_read_lock_clock_and_validation_boundaries() {
     tx.write(0, 99).unwrap();
     assert_eq!(tx.commit(), Err(Fault::Conflict(ClockReservation)));
     state(&STORE, &scratch, 3, [1, 3], [2, 6]);
+    #[cfg(feature = "clock-cas")]
+    assert_eq!(
+        scratch.counts.specialization().unwrap().clock_cas_attempts,
+        1
+    );
     assert_eq!(
         Tl2WithCounters::take_counters(&mut scratch),
         counts(2, 0, 0)
@@ -163,6 +173,11 @@ fn intervening_commits_at_read_lock_clock_and_validation_boundaries() {
     tx.write(0, 99).unwrap();
     assert_eq!(tx.commit(), Err(Fault::Conflict(Validation)));
     state(&STORE, &scratch, 5, [1, 4], [2, 10]);
+    #[cfg(feature = "clock-cas")]
+    assert_eq!(
+        scratch.counts.specialization().unwrap().clock_cas_attempts,
+        1
+    );
     assert_eq!(
         Tl2WithCounters::take_counters(&mut scratch),
         counts(2, 1, 1)
@@ -265,6 +280,12 @@ fn exhaustion_allows_reads_and_never_wraps_or_leaks_a_lock() {
             };
             assert_eq!(result, Err(Fault::VersionExhausted));
             state(&store, &scratch, limit, values, locks);
+            // Only the first of these two attempts reached the clock CAS.
+            #[cfg(feature = "clock-cas")]
+            assert_eq!(
+                scratch.counts.specialization().unwrap().clock_cas_attempts,
+                1
+            );
             assert_eq!(
                 Tl2WithCounters::take_counters(&mut scratch),
                 counts(4, 1, 1)
@@ -478,6 +499,49 @@ fn diagnostics_include_failed_lookups_aborts_and_reuse_until_taken() {
         Tl2WithCounters::take_counters(&mut scratch),
         counts(0, 0, 0)
     );
+}
+
+#[test]
+fn pair_scans_include_checked_misses_and_only_inspected_entries() {
+    let store = Tl2WithCounters::init([1, 2]);
+    let mut scratch = Tl2WithCounters::scratch::<1, 1>();
+    let mut tx = Tl2WithCounters::begin(&store, &mut scratch).unwrap();
+    assert_eq!(tx.read_single(0), Ok(1));
+    tx.write_after_single(0, 3).unwrap();
+    tx.commit().unwrap();
+    // One read at write time, then a read and a write at validation.
+    assert_eq!(
+        Tl2WithCounters::take_counters(&mut scratch),
+        counts(2, 1, 3)
+    );
+
+    let mut tx = Tl2WithCounters::begin(&store, &mut scratch).unwrap();
+    assert_eq!(tx.read_single(0), Ok(3));
+    tx.write_after_single(1, 4).unwrap();
+    tx.commit().unwrap();
+    // One mismatched hint and one ordinary read-set entry.
+    assert_eq!(
+        Tl2WithCounters::take_counters(&mut scratch),
+        counts(2, 1, 2)
+    );
+
+    let mut tx = Tl2WithCounters::begin(&store, &mut scratch).unwrap();
+    assert_eq!(tx.read_single(0), Ok(3));
+    tx.write_after_single(0, 5).unwrap();
+    update(&store, 0, 6).unwrap();
+    assert_eq!(tx.commit(), Err(Fault::Conflict(Validation)));
+    assert_eq!(
+        Tl2WithCounters::take_counters(&mut scratch),
+        counts(2, 1, 3)
+    );
+    state(&store, &scratch, 4, [6, 4], [6, 4]);
+
+    let mut full = Tl2WithCounters::scratch::<1, 0>();
+    let mut tx = Tl2WithCounters::begin(&store, &mut full).unwrap();
+    assert_eq!(tx.read_single(0), Ok(6));
+    assert_eq!(tx.write_after_single(0, 7), Err(Fault::WriteFull));
+    tx.abort();
+    assert_eq!(Tl2WithCounters::take_counters(&mut full), counts(0, 0, 0));
 }
 
 #[test]

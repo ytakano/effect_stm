@@ -1,9 +1,22 @@
 //! Per-worker state selected by backend type. The normal path uses ().
 
-use stm_spi::Counters;
+use stm_spi::{Counters, SpecializationDetails};
 
 pub trait Diagnostics: Default + Send + Sync + 'static {
     const ENABLED: bool;
+
+    #[cfg(any(feature = "ss-stm", feature = "tl2-bounded"))]
+    fn specialization(&self) -> Option<SpecializationDetails> {
+        None
+    }
+    #[cfg(any(feature = "ss-stm", feature = "tl2-bounded"))]
+    fn count(&mut self, _field: impl FnOnce(&mut SpecializationDetails) -> &mut u64) {}
+
+    #[cfg(all(
+        feature = "conflict-diagnostic",
+        any(feature = "ss-stm", feature = "tl2-bounded")
+    ))]
+    fn record_conflicts(&mut self, _reasons: [u32; 5]) {}
 
     fn cas(&mut self) {}
     fn validation(&mut self) {}
@@ -17,16 +30,57 @@ impl Diagnostics for () {
     const ENABLED: bool = false;
 }
 
-#[derive(Default)]
-pub struct Counts<T = ()> {
+pub struct Counts<T = (), const DETAILS: usize = 0> {
     _detail: T,
+    _specialization: [SpecializationDetails; DETAILS],
     cas: u64,
     validations: u64,
     scans: u64,
 }
 
-impl<T: Default + Send + Sync + 'static> Diagnostics for Counts<T> {
+impl<T: Default, const DETAILS: usize> Default for Counts<T, DETAILS> {
+    fn default() -> Self {
+        Self {
+            _detail: T::default(),
+            _specialization: [SpecializationDetails::default(); DETAILS],
+            cas: 0,
+            validations: 0,
+            scans: 0,
+        }
+    }
+}
+
+// Only TL2 and SS-STM diagnostic variants reserve these counters.
+#[cfg(any(feature = "tl2-bounded", feature = "version-groups"))]
+pub type AccessCounts = Counts<(), 1>;
+
+impl<T: Default + Send + Sync + 'static, const DETAILS: usize> Diagnostics for Counts<T, DETAILS> {
     const ENABLED: bool = true;
+
+    #[cfg(any(feature = "ss-stm", feature = "tl2-bounded"))]
+    fn specialization(&self) -> Option<SpecializationDetails> {
+        self._specialization.first().copied()
+    }
+    #[cfg(any(feature = "ss-stm", feature = "tl2-bounded"))]
+    #[inline]
+    fn count(&mut self, field: impl FnOnce(&mut SpecializationDetails) -> &mut u64) {
+        if let Some(details) = self._specialization.first_mut() {
+            let v = field(details);
+            *v = v.saturating_add(1);
+        }
+    }
+
+    #[cfg(all(
+        feature = "conflict-diagnostic",
+        any(feature = "ss-stm", feature = "tl2-bounded")
+    ))]
+    fn record_conflicts(&mut self, reasons: [u32; 5]) {
+        if let Some(details) = self._specialization.first_mut() {
+            for (count, n) in details.conflicts.iter_mut().zip(reasons) {
+                *count = count.saturating_add(u64::from(n));
+            }
+        }
+    }
 
     #[inline]
     fn cas(&mut self) {
@@ -53,11 +107,29 @@ impl<T: Default + Send + Sync + 'static> Diagnostics for Counts<T> {
     }
 }
 
+#[cfg(all(
+    test,
+    feature = "conflict-diagnostic",
+    any(feature = "ss-stm", feature = "tl2-bounded")
+))]
+#[test]
+fn conflict_reasons_saturate_independently_until_taken() {
+    let mut counts = Counts::<(), 1>::default();
+    counts._specialization[0].conflicts = [u64::MAX - 1, 2, 3, 4, 5];
+    counts.record_conflicts([2, 0, 1, 2, u32::MAX]);
+    assert_eq!(
+        counts.specialization().unwrap().conflicts,
+        [u64::MAX, 2, 4, 6, u64::from(u32::MAX) + 5]
+    );
+    counts.take().unwrap();
+    assert_eq!(counts.specialization().unwrap().conflicts, [0; 5]);
+}
+
 #[cfg(feature = "ss-stm")]
 pub mod ss {
     use stm_spi::{ConflictReason, ScanCount, ScanDetails};
 
-    pub type Counts = super::Counts<ScanDetails>;
+    pub type Counts = super::Counts<ScanDetails, 1>;
 
     #[inline]
     fn increment(n: &mut u64) {

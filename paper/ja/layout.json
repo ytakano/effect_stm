@@ -1,0 +1,66 @@
+{
+  "tx": [
+    [
+      "bayes",
+      "labyrinth",
+      "yada"
+    ],
+    [
+      "genome",
+      "ssca2"
+    ],
+    [
+      "vacation",
+      "kmeans"
+    ],
+    [
+      "intruder"
+    ]
+  ],
+  "task": [
+    [
+      "bayes",
+      "genome"
+    ],
+    [
+      "vacation",
+      "yada",
+      "intruder"
+    ],
+    [
+      "kmeans",
+      "labyrinth",
+      "ssca2"
+    ]
+  ],
+  "figures": {
+    "1": {
+      "focus": true,
+      "focus_limits_ns": {
+        "yada": 500
+      }
+    },
+    "2": {
+      "match_figure1": true
+    },
+    "3": {
+      "version_grouping": true
+    },
+    "4": {
+      "delegation": true,
+      "height_pt": 74
+    },
+    "5": {
+      "delegation": true,
+      "height_pt": 85
+    },
+    "6": {
+      "specialization": true,
+      "height_pt": 74
+    },
+    "7": {
+      "specialization": true,
+      "height_pt": 68
+    }
+  }
+}

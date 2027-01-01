@@ -43,6 +43,61 @@ pub trait VersionGroups: Send + Sync + 'static {
     const NODE_HEADS: &'static [usize] = &[];
 }
 
+/// Populate the initially unassigned (u32::MAX) head field of each cell.
+#[doc(hidden)]
+pub fn assign_version_heads<M: VersionGroups, T>(cells: &mut [T], get: fn(&mut T) -> &mut u32) {
+    const UNASSIGNED: u32 = u32::MAX;
+    let n = cells.len();
+    // Reserve the sentinel even for explicit self assignments. If the
+    // indices cannot fit, the fixed prefix keeps the identity mapping.
+    if n > u32::MAX as usize {
+        return;
+    }
+    for &(slot, head) in M::FIXED {
+        if head < n
+            && let Some(cell) = cells.get_mut(slot).map(get)
+            && *cell == UNASSIGNED
+        {
+            *cell = head as u32;
+        }
+    }
+    for family in M::FAMILIES {
+        for row in 0..family.rows.min(n) {
+            let mut head = UNASSIGNED;
+            for &(base, stride) in family.columns {
+                let Some(slot) = row.checked_mul(stride).and_then(|i| base.checked_add(i)) else {
+                    continue;
+                };
+                if let Some(cell) = cells.get_mut(slot).map(get)
+                    && *cell == UNASSIGNED
+                {
+                    if head == UNASSIGNED {
+                        head = slot as u32;
+                    }
+                    *cell = head;
+                }
+            }
+        }
+    }
+}
+
+/// Fill a fixed-store inspection buffer with the physical version index
+/// for each logical slot. Return false without changes if indices cannot
+/// be represented. In that case the backend uses the identity mapping.
+pub fn version_heads<M: VersionGroups>(heads: &mut [u32]) -> bool {
+    if heads.len() > u32::MAX as usize {
+        return false;
+    }
+    heads.fill(u32::MAX);
+    assign_version_heads::<M, _>(heads, |head| head);
+    for (i, head) in heads.iter_mut().enumerate() {
+        if *head == u32::MAX {
+            *head = i as u32;
+        }
+    }
+    true
+}
+
 /// The stage at which an attempt encountered contention.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConflictReason {
@@ -124,6 +179,39 @@ pub struct Counters {
     pub scanned_entries: Option<u64>,
 }
 
+/// Saturating per-worker observations of selected code paths. Includes
+/// aborted attempts. Snapshot before taking the ordinary counters.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SpecializationDetails {
+    pub attempts: u64,
+    /// Conflicts by `ConflictReason` in generated fixed-store container
+    /// reports, including the last attempt of an exhausted request.
+    #[cfg(feature = "conflict-diagnostic")]
+    pub conflicts: [u64; 5],
+    /// TL2 clock CAS attempts (including lost races), also in the total CAS count.
+    #[cfg(feature = "clock-cas")]
+    pub clock_cas_attempts: u64,
+    /// Attempts that collected at least one version in the prefix pass.
+    pub prefetches: u64,
+    pub prefetched_words: u64,
+    /// TL2 read-only starts or SS-STM read-only commits.
+    pub read_only: u64,
+    /// Successful TL2 reads that needed no log entry.
+    pub unlogged_reads: u64,
+    /// Single-word operations requested, including fallbacks and failures.
+    pub single_read_hints: u64,
+    pub single_write_hints: u64,
+    /// Fast-path reads and writes, excluding ordinary fallbacks.
+    pub single_reads: u64,
+    pub single_writes: u64,
+    /// TL2 direct saved-version checks for a single matching pair.
+    pub self_validations: u64,
+    /// Individual previously observed versions checked during validation.
+    pub rechecked_versions: u64,
+    /// Distinct logical read entries actually appended to the log.
+    pub read_registrations: u64,
+}
+
 /// A call includes empty logs and negative filter results. Entries count
 /// inspected log items, including failed comparisons and checked hints.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -196,6 +284,10 @@ pub trait Backend: Sized + Send + Sync + 'static {
     const ID: &'static str;
     /// Request optional direct-read hints on fixed stores.
     const PREFETCH_READS: bool = false;
+    /// Allow the generated shared executor to select read-only operations.
+    const READ_ONLY_HINT: bool = true;
+    /// Allow the generated shared executor to use single-word operations.
+    const SINGLE_WORD_HINT: bool = true;
     /// Request completion and retry hooks for short fixed-store updates.
     const RETRY_BACKOFF: bool = false;
     /// The store must have nonzero size even for zero cells so that references
@@ -255,6 +347,15 @@ pub trait Backend: Sized + Send + Sync + 'static {
     ) {
     }
 
+    /// Diagnostic hook after a complete fixed-store container request.
+    /// The retry policy and history have already been updated.
+    #[doc(hidden)]
+    fn record_conflicts<const R: usize, const W: usize>(
+        _scratch: &mut Self::Scratch<R, W>,
+        _reasons: [u32; 5],
+    ) {
+    }
+
     /// Bounded delay only when another attempt follows `record_attempt`.
     /// The count includes this conflict and starts at one per execution.
     fn retry_backoff<const R: usize, const W: usize>(
@@ -269,6 +370,13 @@ pub trait Backend: Sized + Send + Sync + 'static {
     fn scan_details<const R: usize, const W: usize>(
         _scratch: &Self::Scratch<R, W>,
     ) -> Option<ScanDetails> {
+        None
+    }
+
+    /// Snapshot the optional specialization counters without resetting them.
+    fn specialization_details<const R: usize, const W: usize>(
+        _scratch: &Self::Scratch<R, W>,
+    ) -> Option<SpecializationDetails> {
         None
     }
 
@@ -350,6 +458,13 @@ pub trait Rebase: Backend {
 /// }
 /// ```
 pub trait Attempt: Sized {
+    /// Select an exclusively read-only attempt before any access. Generated
+    /// executors may request log elision only for a verified bound within
+    /// capacity and when no dependency or log inspection will follow. An
+    /// implementation eliding reads must reject writes on this attempt.
+    #[doc(hidden)]
+    fn begin_read_only(&mut self, _elide_log: bool) {}
+
     /// Optional metadata hint. Slots may be invalid, duplicated, or unused.
     /// Never expose values, charge capacity or fail because of a hint.
     fn prefetch_reads(&mut self, _slots: &[usize]) {}

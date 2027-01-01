@@ -10,6 +10,8 @@ proc-macro = true
 
 [features]
 version-groups = ["stm-compiler/version-groups"]
+vg-comparison = ["version-groups", "stm-compiler/vg-comparison"]
+conflict-diagnostic = ["stm-compiler/conflict-diagnostic"]
 explicit-layout = []
 free-list = []
 indexed = []

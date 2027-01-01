@@ -1,0 +1,59 @@
+\documentclass[uplatex,dvipdfmx,a4paper,10pt,oneside]{jsarticle}
+\usepackage{amsmath,amssymb,booktabs,graphicx,tabularx,array,xcolor,fancyhdr}
+\usepackage{float}
+\usepackage[left=20mm,right=20mm,top=23mm,bottom=23mm,headheight=15pt]{geometry}
+\usepackage{hyperref}
+\usepackage{pxjahyper}
+\definecolor{ink}{HTML}{163855}
+\definecolor{accent}{HTML}{176583}
+\hypersetup{bookmarksdepth=3,colorlinks=true,linkcolor=ink,urlcolor=accent,citecolor=ink}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\sffamily\small\color{ink}\textbf{EffectSTM}\quad 取引 DSL と STM アルゴリズムの協調設計}
+\fancyhead[R]{\sffamily\small 論文草稿}
+\fancyfoot[C]{\sffamily\small\thepage}
+\renewcommand{\headrulewidth}{0.35pt}
+\makeatletter
+\renewcommand{\fnum@figure}{\textbf{\figurename\thefigure}}
+\renewcommand{\fnum@table}{\textbf{\tablename\thetable}}
+\makeatother
+\clubpenalty=10000
+\widowpenalty=10000
+\displaywidowpenalty=10000
+\setlength{\textfloatsep}{12pt plus 2pt minus 2pt}
+\setlength{\intextsep}{7pt plus 2pt minus 2pt}
+\setlength{\floatsep}{10pt plus 2pt minus 2pt}
+\renewcommand{\topfraction}{.94}
+\renewcommand{\bottomfraction}{.9}
+\renewcommand{\textfraction}{.06}
+\renewcommand{\floatpagefraction}{.76}
+\renewcommand{\arraystretch}{1.18}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+% Keep the source plot ID independent of the figure number in the article.
+% Keep each result with the paragraph that introduces it.
+\newcommand{\figdata}[3]{%
+  \par\nopagebreak
+  \begin{figure}[H]\centering
+    \includegraphics[width=\linewidth]{figures/figure#1.pdf}
+    \caption{#3}\label{fig:#2}
+  \end{figure}}
+\newcommand{\na}{\textemdash}
+\newcommand{\code}[1]{\texttt{\detokenize{#1}}}
+\newcommand{\resulttable}[3]{%
+  \par\nopagebreak
+  \begin{table}[H]\centering\small
+  \caption{#2}\label{tab:#1}
+  \setlength{\tabcolsep}{#3}\input{tables/#1.tex}
+  \end{table}}
+\emergencystretch=1em
+\raggedbottom
+
+\usepackage{listings}
+\lstdefinestyle{tx}{
+  basicstyle=\small\ttfamily,columns=fullflexible,keepspaces=true,
+  showstringspaces=false,aboveskip=3pt,belowskip=0pt,
+  alsoletter={_},morekeywords={pub,mod,shared,transaction,let,if,return,true,false,mut},
+  keywordstyle=\bfseries\color{ink},
+  emph={read,write,send_confirmation},emphstyle=\bfseries\color{accent}}
+\newcounter{example}
+\newcounter{algorithm}

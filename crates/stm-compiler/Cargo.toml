@@ -7,6 +7,8 @@ publish.workspace = true
 
 [features]
 version-groups = []
+vg-comparison = ["version-groups"]
+conflict-diagnostic = []
 
 [dependencies]
 stm-ir.workspace = true

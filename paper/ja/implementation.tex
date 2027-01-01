@@ -1,0 +1,82 @@
+\section{実装}
+\label{sec:implementation}
+リスト\ref{lst:hotel}の宿泊予約を例に，固定長ストア用の Rust コードの生成と各 STM 方式の呼出しを示す．
+
+\subsection{取引 DSL から Rust コードへの変換}
+EffectSTM~\cite{effectstm} は \code{stm_module!} の展開時に取引と補助関数の型を検査し，読書き，算術，分岐などを型付きの中間表現に変換する．
+検査済みの命令列から取引ごとに命令の実行回数と各ログの件数の上限を求め，取引本体を生成する．
+標準の Rust コンパイラ \code{rustc} が，生成した関数とアプリを事前コンパイルする．
+
+\textbf{セル番号と版語の割当て．}
+EffectSTM のコンパイラは，\code{vacant} をセル0，\code{booked} をセル1に割り当てる．
+\code{reserve} の冒頭で読む順にセル番号を並べ，先読みの引数 \code{[0, 1]} を生成する．
+VG ではモジュール内の全取引を調べ，常に一緒に更新される2セルの代表にセル0を選ぶ．
+ストアを初期化する際，各セルに代表セルの番号を記録する．
+予約数の読取りでは，セル1から値を読み，セル0の版語で更新の有無を調べる．
+
+配列では，版の割当てを示す定数表が行数に比例して大きくならないよう，規則的な部分を行数と各列の先頭位置・間隔で表す．
+初期化時には固定位置の指定を先に適用し，残りのセルの代表を行ごとに決める．
+
+リスト\ref{lst:generated}は，\code{reserve} の取引本体と，SS-STM でその本体を1回実行する処理を示す．
+\par\smallskip
+\noindent\begin{minipage}{\linewidth}
+\refstepcounter{example}\label{lst:generated}
+\centering\small \textbf{リスト\theexample}\quad 宿泊予約の生成コードを簡略化した擬似コード（PF・VG 有効）
+\par\vspace{3pt}\hrule\vspace{5pt}
+\begin{minipage}[t]{.49\linewidth}
+{\sffamily\bfseries\color{ink}（a）取引本体}
+\begin{lstlisting}[style=tx]
+fn body(tx) {
+    let v = tx.read(0)?;
+    let b = tx.read(1)?;
+    if v == 0 { return Ok(false); }
+    tx.write(0, checked_sub(v, 1)?)?;
+    tx.write(1, checked_add(b, 1)?)?;
+    Ok(true)
+}
+\end{lstlisting}
+\end{minipage}\hfill
+\begin{minipage}[t]{.49\linewidth}
+{\sffamily\bfseries\color{ink}（b）1回の試行}
+\begin{lstlisting}[style=tx]
+fn attempt(db, cx) {
+    let mut tx = db.begin(cx)?;
+    tx.prefetch_reads(&[0, 1]);
+    match body(&mut tx) {
+        Ok(r)  => tx.commit().map(|()| r),
+        Err(e) => { tx.abort(); Err(e) }
+    }
+}
+\end{lstlisting}
+\end{minipage}
+\par\vspace{4pt}\hrule\vspace{3pt}
+\raggedright
+\code{cx} はワーカーの作業領域，\code{tx} は進行中の試行を表す．
+\code{?} は失敗時にエラーを呼出し元に返す．\code{checked_sub} と \code{checked_add} は桁あふれを検査する減算と加算を表す．
+\end{minipage}
+\par\smallskip
+
+\subsection{STM 方式の選択と試行の実行}
+各 STM 方式は，二つの共通インタフェース（Rust のトレイト）を実装する．
+\code{Backend} はストアと作業領域の型，試行の開始手順を定め，\code{Attempt} は読書き，確定，中止の手順を定める．
+\code{rustc} はストアに指定した方式の型ごとに取引コードを生成する．
+TL2 ではリスト\ref{lst:generated}（a）の読書きが TL2 の手順に従い，（b）の先読みは省かれる．
+
+\textbf{PF と VG の併用．}
+アルゴリズム\ref{alg:reserve}の2セルに VG を適用すると，リスト\ref{lst:generated}（b）の \code{prefetch_reads} は代表セル0の版語を2回読む．
+SS-STM は予約数を読むときも，空室数の読取りで記録した版を使う．
+\ref{sec:cost}節の $g_R$ は1なので，読取り中の再検証は PF の有無によらず $F(1,1)=F(1,0)=0$ 件である．
+各値を読んだ直後の照合は残る．
+
+\textbf{ワーカーの作業領域．}
+読取り・書込みログの容量はそれぞれ，モジュール内の各取引で求めた上限の最大値とする．
+\code{db.worker()} がこの容量の配列を用意し，ワーカーが取引ごとに同じ配列を再利用する．
+リスト\ref{lst:hotel}では版語を共有しても各ログに2件分の領域が必要である．固定長ストアと作業領域にヒープは不要である．
+
+\textbf{確定と再試行．}
+\code{worker.reserve()} はリスト\ref{lst:generated}（b）を実行し，\code{commit} が成功するまで（a）の戻り値を保留する．
+（a）が \code{Ok(true)} を返しても，他のワーカーが最後の1室を先に予約すれば，版の不一致で確定に失敗する．
+このときワーカーは戻り値と書込みを破棄する．競合時だけ同じ入力で（b）をやり直す．
+再試行で満室を確認して確定すれば，\code{worker.reserve()} は \code{Ok(false)} を返し，呼出し側は確認メールを送らない．
+初回から試行回数の上限まで競合が続けば \code{RetryLimit} を返す．
+算術検査に失敗した場合は，（b）の \code{abort} で仮書込みを破棄し，再試行せずにエラーを返す．
