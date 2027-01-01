@@ -22,4 +22,4 @@ pub use calibration_transactions::calibration;
 
 #[path = "search.rs"]
 mod search_transactions;
-pub use search_transactions::search;
+pub use search_transactions::{search, wide_search};

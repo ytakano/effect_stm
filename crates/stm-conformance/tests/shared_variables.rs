@@ -488,3 +488,100 @@ mod alternatives {
         }
     }
 }
+
+mod containers {
+    use super::*;
+    fixture! {
+        pub mod mixed {
+            pub struct Entry { id:u32, value:u64 }
+            pub enum State { Waiting, Done { code:u64 } }
+            pub shared { cell:u32=0 }
+            pub transaction rotate(start:u64, mode:u32) -> u64 {
+                local {
+                    q:Queue<Entry,2>,
+                    v:Vec<u64,2>,
+                    a:[u64;3]=[start + 1u64;3],
+                    s:Stack<State,1>,
+                    sum:u64=start,
+                }
+                write(cell, 1);
+                if mode == 1 { s.pop(); }
+                q.push_back(Entry { id:1, value:start });
+                q.push_back(Entry { id:2, value:a.get(0) });
+                if mode == 2 { q.push_back(Entry { id:0, value:start }); }
+                if mode == 3 { return start; }
+                let first = q.pop_front();
+                a.set(first.id, first.value);
+                q.push_back(Entry { id:0, value:a.get(1) });
+                for i in 0..bounded(2,2) {
+                    let next = q.pop_front();
+                    v.push(next.value);
+                    sum = sum + cast::<u64>(next.id);
+                }
+                if mode == 4 { v.get(2); }
+                v.set(0, v.get(0) + v.pop());
+                s.push(State::Done { code:v.get(0) });
+                match s.pop() {
+                    State::Done {code} => { code + sum },
+                    State::Waiting => { 0u64 },
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wrapped_queue_and_mixed_scratch_reset_on_every_path() {
+        use mixed::*;
+        let m = stm_compiler::containers::compile(SOURCE.parse().unwrap()).unwrap();
+        let tx = &m.transactions[0];
+        assert_eq!(LOCAL_WORDS, 8 + 5 + 6 + 4);
+        assert_eq!((tx.bounds.reads, tx.bounds.writes), (0, 1));
+        let mut cx = Context::<SsStm>::new();
+        for (start, mode, expected) in [
+            (2, 1, Err(Failure::Empty)),
+            (3, 2, Err(Failure::Full)),
+            (4, 3, Err(Failure::Limit)),
+            (5, 4, Err(Failure::Stm(Fault::OutOfBounds))),
+            (u64::MAX, 0, Err(Failure::Stm(Fault::Arithmetic))),
+            (1u64 << 40, 0, Ok((3u64 << 40) + 3)),
+            (0, 0, Ok(3)),
+        ] {
+            let mut model = Model::new(&m.store)
+                .with_initial(vec![vec![U32(0)]])
+                .unwrap();
+            let mut meter = Meter::default();
+            let args = [Value::U64(start), U32(mode)];
+            let model_result = model.run_observed(&tx.args, &tx.code, &args, &mut meter);
+            assert_eq!(
+                model_result,
+                expected.map(Value::U64).map_err(|e| match e {
+                    Failure::Empty => ModelFailure::Empty,
+                    Failure::Full => ModelFailure::Full,
+                    Failure::Limit => ModelFailure::Limit,
+                    Failure::Stm(f) => ModelFailure::Stm(f),
+                    _ => unreachable!(),
+                })
+            );
+            let k = meter.0;
+            assert!(k <= rotate::K);
+            for budget in [0, k - 1, k, k + 1, rotate::K - 1, rotate::K, rotate::K + 1] {
+                for metered in [false, true] {
+                    let db = Stm::<SsStm>::new().unwrap();
+                    let call = rotate::bind(&db, start, mode).unwrap();
+                    let report = if metered {
+                        call.run_metered(&mut cx, policy(budget))
+                    } else {
+                        call.run(&mut cx, policy(budget))
+                    };
+                    let want = if budget < k {
+                        Err(Failure::Stm(Fault::Budget))
+                    } else {
+                        expected
+                    };
+                    assert_eq!(report.result, want, "mode={mode} k={k} budget={budget}");
+                    assert_eq!(db.into_values().cell, u32::from(want.is_ok()));
+                }
+            }
+        }
+    }
+}
