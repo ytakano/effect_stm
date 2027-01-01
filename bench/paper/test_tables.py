@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from . import test_report, test_stats
-from .publication import Publication
+from .publication import Publication, checked
 from .report import export, summarize
 from .schedule import APPS, FIGURES, NAMES, SCALING_FIGURES, schedule
 from .tables import (NA, check_specialization, completion_table, delegation_table, engine_tables,
@@ -16,6 +16,29 @@ from .tables import (NA, check_specialization, completion_table, delegation_tabl
 
 
 class Tables(unittest.TestCase):
+    def test_english_publication_preserves_all_published_values(self):
+        paper = Path(__file__).resolve().parents[2]/"paper"/"ja"
+        data = paper/"data"
+        selected = checked(data)
+        japanese = render(data, selected)
+        english = render(data, selected, language="en")
+        self.assertEqual(set(english), {"traits", "relative", "latency", "completion", "versions",
+                                       "vgtimes", "vgpairs", "vgcosts", "work"})
+        for name, tex in japanese.items():
+            with self.subTest(table=name):
+                self.assertEqual(tex.encode(), (paper/"tables"/(name+".tex")).read_bytes())
+        for name, tex in english.items():
+            with self.subTest(table=name):
+                self.assertTrue(tex.isascii())
+                body = japanese[name].split(r"\midrule", 1)[1]
+                body = body.replace("セル別", "Per cell").replace("完了", "Task").replace("取引", "Transaction")
+                self.assertEqual(tex.split(r"\midrule", 1)[1], body)
+        self.assertIn("Aborts (VG/RLAR)", english["vgpairs"])
+        self.assertIn("Attempts (VG/RLAR)", english["vgpairs"])
+        self.assertIn("Per cell / VG", english["versions"])
+        with self.assertRaisesRegex(ValueError, "require --publication"):
+            render(data, language="en")
+
     def test_completion_ranks_before_rounding_and_uses_only_seven_worker_tasks(self):
         main = {(2, a, e, p): dict(mode="task", complete="0", median="")
                 for a in APPS for e, p in SCALING_FIGURES[2]}

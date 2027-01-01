@@ -231,7 +231,7 @@ def variation_table(work):
                    bands=((2, "1並列"), (2, "7並列")))
 
 
-def completion_table(main):
+def completion_table(main, *, english=False):
     """Rank unrounded task medians in ns and display them in ms."""
     rows = []
     for app in APPS:
@@ -251,10 +251,10 @@ def completion_table(main):
             ms = fmt(t, 2, "1e-6")
             cells.append(rf"\textbf{{{ms}}}" if t is not None and t == fastest else ms)
         rows.append(cells)
-    return tabular(["アプリ", "SS-STM", "TL2", "DCTL", "DCOTL", "Mutex"], rows)
+    return tabular(["App" if english else "アプリ", "SS-STM", "TL2", "DCTL", "DCOTL", "Mutex"], rows)
 
 
-def application_tables(main, pairs, valid):
+def application_tables(main, pairs, valid, *, english=False):
     traits, latency, memory, relative = [], [], [], []
     for a in APPS:
         name = NAMES[a]
@@ -276,6 +276,20 @@ def application_tables(main, pairs, valid):
                                 ("groups", "covered", "reserved_bytes", "active_bytes")),
                        fmt(grouped["active_reduction"], 2, 100),
                        *(fmt(pairs[3, a, e, 7, "vg"]["speedup"], 3) for e in ("ss", "tl2"))])
+    if english:
+        return {
+            "traits": tabular(["Application", "Shared cells", "$R$", "$W$", "Min", "Max", "Min", "Max"],
+                              traits, bands=((1, "Store"), (2, "Log capacity"), (2, "Requests per run"),
+                                             (2, "Successes per run"))),
+            "latency": tabular(["Application", "p50", "p99", "p99.9", "p50", "p99", "p99.9",
+                                r"Conflicts (\%)", "Attempts", "Limit (ppm)"], latency,
+                               bands=((3, r"SS-STM ($\mu$s)"), (3, r"Mutex ($\mu$s)"), (3, "SS-STM"))),
+            "relative": tabular(["Application", "GL", "TL2", "NOrec", "DCTL", "DCOTL", "2PLSF",
+                                 "MV", "Mutex"], relative),
+            "versions": tabular(["Application", "Groups", "Cells", "Reserved (B)", "Used (B)",
+                                 r"Reduction (\%)", "SS-STM", "TL2"], memory,
+                                bands=((2, "VG coverage"), (3, "Version storage"), (2, "Per cell / VG"))),
+        }
     return {
         "traits": tabular(["アプリ", "共有セル", "$R$", "$W$", "要求最小", "要求最大",
                            "成功最小", "成功最大"], traits),
@@ -388,7 +402,7 @@ def per_attempt(d, field):
     return str(value.quantize(Decimal("0.001"), rounding=ROUND_HALF_UP))
 
 
-def specialization_table(pairs, details):
+def specialization_table(pairs, details, *, english=False):
     rows = []
     arrow = r"\,$\to$\,"
     for a, e in WORK_CASES:
@@ -401,6 +415,10 @@ def specialization_table(pairs, details):
         counts = " / ".join(str(int(c[field])) for field in WORK_COUNTS)
         family = "SS-STM" if e == "ss-all" else "TL2"
         rows.append([NAMES[a], family, *work, ns, counts])
+    if english:
+        return tabular(["Application", "STM", "Version rechecks", "Log entries scanned",
+                        "Reads logged", "Median (ns)", "Faster / tied / slower"], rows, left=2,
+                       bands=((3, "Diagnostic build (per attempt)"), (2, "Standard build (36 runs)")))
     return tabular(["アプリ", "方式", "既読版再検証", "ログ探索", "読取り登録", "中央値 (ns)",
                     "短縮／同値／延長"], rows, left=2,
                    bands=((3, "診断版（1試行あたり）"), (2, "通常版（36周）")))
@@ -425,12 +443,13 @@ def per_request(row, field):
     return fmt(Decimal(row[field])/requests, 3) if requests else NA
 
 
-def vg_tables(main, pairs, details):
+def vg_tables(main, pairs, details, *, english=False):
     """Separate wall-clock runs from timed transactions and diagnostic passes."""
     times, matched, costs = [], [], []
+    per_cell = "Per cell" if english else "セル別"
     for p, tx, task in ((7, 3, 9), (1, 8, 10)):
         for e, label, off in (("ss", "SS-STM", "ss-all"), ("tl2", "TL2", "tl2-both")):
-            for variant, name in ((off, "セル別"), (e+"-rlar", "RLAR"), (e, "VG")):
+            for variant, name in ((off, per_cell), (e+"-rlar", "RLAR"), (e, "VG")):
                 k = (task, "kmeans", variant, p)
                 t, w, d = main[tx, *k[1:]], main[k], details[k]
                 require(all(int(r.get("requests") or 0) == int(r["complete"])*int(d["requests"])
@@ -448,7 +467,7 @@ def vg_tables(main, pairs, details):
                                    "conflict_read", "conflict_validation", "conflict_write",
                                    "conflict_clock"))])
             if p == 7:
-                for f, kind in ((task, "完了"), (tx, "取引")):
+                for f, kind in ((task, "Task" if english else "完了"), (tx, "Transaction" if english else "取引")):
                     c = pairs[f, "kmeans", e, p, "rlar_over_vg"]
                     n, defined = int(c["pairs"]), int(c["conflicts_target_over_reference_pairs"])
                     require(c["reference"] == e+"-rlar" and 0 <= defined <= n <= 36
@@ -461,6 +480,21 @@ def vg_tables(main, pairs, details):
                                     *(fmt(c[m+"_target_over_reference_"+q], 3) if size else NA
                                       for m, size in (("conflicts", defined), ("attempts", n))
                                       for q in ("q1", "median", "q3"))])
+    if english:
+        return {
+            "vgtimes": tabular(["Workers", "STM", "Layout", "Runs", "Median", "Mean", "p95", "p99",
+                                "Runs", "Median (s)", "Aborts", "Attempts", r"Conflicts (\%)"],
+                               times, left=3, groups=3,
+                               bands=((5, r"Transaction time ($\mu$s)"), (5, "Task measurements"))),
+            "vgpairs": tabular(["STM", "Timing", "RLAR", "VG", "Fewer", "Equal", "More",
+                                "$n$", "p25", "p50", "p75", "p25", "p50", "p75"],
+                               matched, left=2, groups=2,
+                               bands=((2, "Aborts/request"), (3, "Pairs"), (4, "Aborts (VG/RLAR)"),
+                                      (3, "Attempts (VG/RLAR)"))),
+            "vgcosts": tabular(["STM", "Layout", "Lock", "Clock", "Rechecks", "Read", "Validation",
+                                "Write", "Clock"], costs, left=2, groups=3,
+                               bands=((2, "CAS attempts"), (1, "Versions"), (4, "Conflict aborts"))),
+        }
     return {
         "vgtimes": tabular(["並列", "方式", "構成", "周", "中央値", "平均", "p95", "p99",
                             "周", "秒", "中止", "試行", r"競合\%"], times, left=3, groups=3,
@@ -474,16 +508,24 @@ def vg_tables(main, pairs, details):
     }
 
 
-def render(data, selected=None):
+def render(data, selected=None, *, language="ja"):
+    require(language in ("ja", "en"), "unknown table language")
+    english = language == "en"
     if selected is None:
+        require(not english, "English tables require --publication")
         main, pairs, details, valid, work = checked_inputs(data)
-        extra = {}
+        tables = {}
     else:
         main, pairs, details, valid, work = publication_inputs(data, selected)
-        extra = vg_tables(main, pairs, selected.details) | {"completion": completion_table(main)}
-    return (application_tables(main, pairs, valid)
-            | {"delegates": delegation_table(main), "work": specialization_table(pairs, details)}
-            | {"variation": variation_table(work)} | engine_tables(main) | extra)
+        tables = vg_tables(main, pairs, selected.details, english=english)
+        tables["completion"] = completion_table(main, english=english)
+    tables.update(application_tables(main, pairs, valid, english=english))
+    tables["work"] = specialization_table(pairs, details, english=english)
+    if not english:
+        tables["delegates"] = delegation_table(main)
+        tables["variation"] = variation_table(work)
+        tables.update(engine_tables(main))
+    return tables
 
 
 def run():
@@ -491,6 +533,8 @@ def run():
     cli.add_argument("data", type=Path)
     cli.add_argument("output", type=Path)
     cli.add_argument("--check", action="store_true")
+    cli.add_argument("--language", choices=("ja", "en"), default="ja",
+                     help="table language (English covers the nine tables in the paper)")
     cli.add_argument("--publication", action="store_true",
                      help="use the selected comparisons and verify the source index")
     args = cli.parse_args()
@@ -500,7 +544,7 @@ def run():
         selected = checked(args.data)
     else:
         require(not (args.data/"selection.csv").exists(), "use --publication on the data root")
-    tables = render(args.data, selected)
+    tables = render(args.data, selected, language=args.language)
     if not args.check:
         args.output.mkdir(parents=True, exist_ok=True)
     for name, tex in tables.items():

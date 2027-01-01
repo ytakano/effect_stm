@@ -1,0 +1,13 @@
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llrrrrrrrrrrrr@{}}
+\toprule
+ &  & \multicolumn{2}{c}{Aborts/request} & \multicolumn{3}{c}{Pairs} & \multicolumn{4}{c}{Aborts (VG/RLAR)} & \multicolumn{3}{c}{Attempts (VG/RLAR)} \\
+\cmidrule(lr){3-4}\cmidrule(lr){5-7}\cmidrule(lr){8-11}\cmidrule(lr){12-14}
+STM & Timing & RLAR & VG & Fewer & Equal & More & $n$ & p25 & p50 & p75 & p25 & p50 & p75 \\
+\midrule
+SS-STM & Task & 2.761 & 2.564 & 36 & 0 & 0 & 36 & 0.927 & 0.929 & 0.930 & 0.947 & 0.948 & 0.949 \\
+ & Transaction & 2.467 & 2.242 & 36 & 0 & 0 & 36 & 0.906 & 0.908 & 0.909 & 0.933 & 0.934 & 0.935 \\
+\addlinespace[2pt]
+TL2 & Task & 5.651 & 4.089 & 36 & 0 & 0 & 36 & 0.723 & 0.725 & 0.728 & 0.764 & 0.766 & 0.769 \\
+ & Transaction & 5.556 & 3.939 & 36 & 0 & 0 & 36 & 0.704 & 0.707 & 0.709 & 0.749 & 0.751 & 0.753 \\
+\bottomrule
+\end{tabular*}
