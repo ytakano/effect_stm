@@ -149,6 +149,14 @@ fn failed_conversion_and_addition_discard_writes_and_reset_values() {
     }
 }
 
+fn cases() -> impl Iterator<Item = (u32, u32, bool)> {
+    [0, 1, 4, 5].into_iter().flat_map(|n| {
+        [0, 2, 3, 4]
+            .into_iter()
+            .flat_map(move |stop| [false, true].into_iter().map(move |early| (n, stop, early)))
+    })
+}
+
 macro_rules! check_integer {
     ($name:ident, $ty:ident, $variant:ident) => {
         mod $name {
@@ -156,14 +164,14 @@ macro_rules! check_integer {
             fixture! {
                 pub mod sample {
                     pub shared { marker: u32 = 0 }
-                    pub transaction add(n:u32, x:$ty, step:$ty) -> $ty {
+                    pub transaction add(n:u32, x:$ty, step:$ty, stop:u32, early:bool) -> $ty {
                         local { current:$ty=x }
                         for i in 0..bounded(n, 4) {
                             for j in 0..bounded(1,1) {
-                                if i == 2 { current = x; break; }
+                                if i == stop { current = x; break; }
                                 current = current + step;
                             }
-                            if i == 2 { break; }
+                            if i == stop { if early { return current; } break; }
                         }
                         current
                     }
@@ -179,18 +187,24 @@ macro_rules! check_integer {
                 let mut model = Model::new(&module.store)
                     .with_initial(vec![vec![U32(0)]])
                     .unwrap();
-                for n in [0, 1, 2, 4, 5] {
+                for (n, stop, early) in cases() {
                     let expected = if n > 4 {
                         Err(Fault::OutOfBounds)
                     } else {
-                        Ok(if n > 2 { 3 } else { 3 + n as $ty })
+                        Ok(if n > stop { 3 } else { 3 + n as $ty })
                     };
-                    let call = add::bind(&db, n, 3, 1).unwrap();
+                    let call = add::bind(&db, n, 3, 1, stop, early).unwrap();
                     assert_eq!(
                         call.run(&mut cx, policy(add::K)).result,
                         expected.map_err(Failure::Stm)
                     );
-                    let args = [U32(n), Value::$variant(3), Value::$variant(1)];
+                    let args = [
+                        U32(n),
+                        Value::$variant(3),
+                        Value::$variant(1),
+                        U32(stop),
+                        Value::Bool(early),
+                    ];
                     assert_eq!(
                         model.run(&tx.args, &tx.code, &args),
                         expected.map(Value::$variant).map_err(ModelFailure::Stm)
@@ -233,6 +247,25 @@ mod records {
                     let code = cast::<u64>(i);
                     s = Status::Done { code };
                 }
+                s
+            }
+            pub transaction control(n:u32, stop:u32, early:bool) -> Status {
+                local {
+                    c:Cursor=Cursor {prev:0,current:1,distance:0u64},
+                    s:Status=Status::Waiting,
+                    done:bool=false, a:f64=0.0f64, b:f32=0.0f32,
+                }
+                for i in 0..bounded(n,4) {
+                    for j in 0..1 {
+                        c.distance = c.distance + 1u64;
+                        a = a + 1.0f64;
+                        b = b + 1.0f32;
+                        s = Status::Done { code:c.distance };
+                    }
+                    if i == stop { done = true; if early { return s; } break; }
+                }
+                if done { if a == 0.0f64 { abort(3); } }
+                if b == 0.0f32 { return Status::Waiting; }
                 s
             }
             pub transaction float(n:u32, start:f64, step:f32) -> f64 {
@@ -307,6 +340,64 @@ mod records {
     }
 
     #[test]
+    fn typed_exit_paths_and_float_special_values() {
+        use walk::*;
+        let m = stm_compiler::containers::compile(SOURCE.parse().unwrap()).unwrap();
+        let mut model = Model::new(&m.store)
+            .with_initial(vec![vec![U32(0)]])
+            .unwrap();
+        let db = Stm::<SsStm>::new().unwrap();
+        let mut cx = Context::<SsStm>::new();
+        let tx = &m.transactions[2];
+        for (n, stop, early) in cases() {
+            let args = [U32(n), U32(stop), Value::Bool(early)];
+            let expected = if n > 4 {
+                Err(Fault::OutOfBounds)
+            } else {
+                Ok(u64::from(n.min(stop + 1)))
+            };
+            assert_eq!(
+                model.run(&tx.args, &tx.code, &args),
+                expected
+                    .map(|k| Value::Enum {
+                        id: 1,
+                        tag: usize::from(k > 0),
+                        fields: if k > 0 { vec![Value::U64(k)] } else { vec![] },
+                    })
+                    .map_err(ModelFailure::Stm)
+            );
+            let result = control::bind(&db, n, stop, early)
+                .unwrap()
+                .run(&mut cx, policy(control::K))
+                .result;
+            assert_eq!(
+                result.map(|s| match s {
+                    Status::Waiting => 0,
+                    Status::Done { code } => code,
+                }),
+                expected.map_err(Failure::Stm)
+            );
+        }
+        let tx = &m.transactions[3];
+        let nan = 0x7ff8_0000_0000_abcd;
+        for (n, bits) in [(0, nan), (1, 0x7ff8_0000_0000_0000)] {
+            let args = [U32(n), Value::F64Bits(nan), Value::F32Bits(1f32.to_bits())];
+            assert_eq!(
+                model.run(&tx.args, &tx.code, &args),
+                Ok(Value::F64Bits(bits))
+            );
+            assert_eq!(
+                float::bind(&db, n, f64::from_bits(nan), 1.0)
+                    .unwrap()
+                    .run(&mut cx, policy(float::K))
+                    .result
+                    .map(f64::to_bits),
+                Ok(bits)
+            );
+        }
+    }
+
+    #[test]
     fn enum_tags_and_float_bits_survive_multiple_iterations() {
         use walk::*;
         let m = stm_compiler::containers::compile(SOURCE.parse().unwrap()).unwrap();
@@ -335,7 +426,7 @@ mod records {
                     fields: code.into_iter().map(Value::U64).collect()
                 })
             );
-            let tx = &m.transactions[2];
+            let tx = &m.transactions[3];
             let expected = (0..n.min(2)).fold(-0.0f64, |a, _| a + 0.5).to_bits();
             let args = [
                 U32(n),
