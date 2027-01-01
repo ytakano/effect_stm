@@ -2,7 +2,7 @@
 
 このリポジトリ全体に適用する。作業前に [実装計画](plan/rust_stm_implementation_plan.md)
 の第9節と、変更する機能の仕様を確認する。計画にある API、テスト、CLI は段階的に実装する。
-完了の判断には各段階のマージ条件を使う。
+各段階の完了を判定するときは、その段階のマージ条件を使う。個々の変更の検証範囲は「検証」に従う。
 
 ## 言語とスタイル
 
@@ -54,14 +54,14 @@ sub-agent には原則として `gpt-6.3-astra` を使う。実装の推論レ�
 
 ### 実装から最終検証まで
 
-1. 主担当が設計、仕様、作業範囲、完了条件を整理し、実装を sub-agent に依頼する。
+1. 主担当が設計、仕様、作業範囲、完了条件を整理し、担当する検査を明示して実装を sub-agent に依頼する。
 2. 実装担当がコードとテストを作成し、変更内容と検証結果を主担当に報告する。
 3. 並行制御、コミット・再試行、ログ構造、コード生成などの重要な変更では、実装担当とは別の
    `high` の sub-agent 2名に、同じ差分と関連仕様を渡す。下記の観点を1つずつ割り当て、
    ファイルを編集せずに独立して並行レビューし、指摘と根拠を返すよう依頼する。
 4. 主担当が指摘をコードやテストと照合し、重複や見解の相違を整理して修正方針を決める。
 5. 実装担当が必要な修正を行い、主担当は変更の影響に応じて再レビューを依頼する。
-6. 主担当が最終差分を確認し、下記の「検証」に沿って検査を実施して結果を報告する。
+6. 主担当が最終差分と実装担当の検証結果を照合し、下記の「検証」に沿って不足する検査だけを実施して結果を報告する。
 
 影響が局所的でリスクの低い変更では、主担当が両方の観点を確認してよい。
 sub-agent が利用できない場合は、主担当が実装と両面のレビューを行う。
@@ -89,37 +89,37 @@ sub-agent が利用できない場合は、主担当が実装と両面のレビ�
 
 ## 検証
 
-リポジトリのルートで実行する。
+**通常は変更した挙動と影響を受ける利用箇所を確認できる最小限の検査を選び、合格したら終了する。**
+リポジトリのルートで実行し、Cargo のビルド・テスト・依存検査には `+stable` と `--locked` を使う。
+実装担当や CI が同じ構成で合格を確認済みで、その後の変更が結果に影響しない検査は繰り返さない。
 
-**ドキュメントのみの更新では、ワークスペース全体のテスト（`cargo +stable test --workspace --locked`）は不要。**
-計画書、README、AGENTS.md などの差分を `git diff --check` で検査し、変更した記述やリンクの整合性を確認する。
-実行可能なコード例を変更した場合は、該当する例を個別に検証する。
+### 変更に応じた検査の選び方
 
-**長時間の網羅探索は、ユーザーがその実行を明示的に依頼した場合に限り実行する。**
-実装計画の第9.3節にある `stm-conformance` の `opacity` 試験では、`model` 機能が有効な場合、
-通常の検証から `exhaustive_` で始まる試験を除外する。
-`cargo test --all-features` などで `model` が間接的に有効になる場合も同じ扱いとする。
+| 変更内容 | 実行する検査 |
+|---|---|
+| 文書・コメントのみ | `git diff --check` と記述・リンクの確認。実行可能な例を変更した場合はその例だけを追加で検証する |
+| テストのみ | 追加・変更したテスト。共通のテスト補助を変更した場合はその利用箇所も含める |
+| クレート内に閉じる実装 | 変更した処理の正常系・境界値・失敗系を確認する単体テストや回帰テスト |
+| 公開 API・SPI・共通ログ・並行制御 | 影響を受ける利用側のビルドや統合テスト。STM の契約に関わる場合は第6節から該当する共通・方式別・履歴試験を選ぶ |
+| DSL・コード生成 | 変更した構文や型の受理・拒否を確認し、生成結果が変わる場合は該当する生成コードと参照実行を照合する |
+| 機能フラグ・依存関係・`no_std` 対応 | 影響する構成で `cargo check`。実行時依存が変わる場合は第9.3節に従い `cargo tree --edges normal,no-proc-macro` で確認する |
+| ベンチマーク・集計スクリプト | 変更箇所のテストや小さな既知データで結果を確認する。本測定は通常の検証に含めない |
 
-```sh
-cargo +stable fmt --all -- --check
-cargo +stable clippy --workspace --all-targets --all-features --locked -- -D warnings
-cargo +stable test --workspace --locked
-cargo +stable test --locked -p stm-alloc --no-default-features
-cargo +stable test --locked -p effect-stm --features std
-```
+Rust のテストは `cargo +stable test --locked -p <crate>` に `--lib`、`--bin <name>`、
+`--test <name>` などを指定し、必要に応じてテスト名と機能フラグで絞る。
+対象のテストが実際に実行されたことを確認し、該当件数が0件なら指定を見直す。
+書式検査や Clippy も対象クレートに絞り、Clippy では `-- -D warnings` を維持する。
 
-ターゲット用コード、コード生成、依存関係を変更したら、次の2ターゲットも確認する。
-Stable 用の各ターゲットが導入済みであることを前提とする。
+### 検査を広げる条件
 
-```sh
-for target in x86_64-unknown-none aarch64-unknown-none
-do
-  cargo +stable check --locked --target "$target" --no-default-features \
-    -p stm-workloads -p stm-backends --features stm-backends/all-backends || exit 1
-  cargo +stable check --locked --target "$target" -p effect-stm || exit 1
-  cargo +stable check --locked --target "$target" -p effect-stm --no-default-features --features alloc,tl2 || exit 1
-done
-```
+- 影響範囲を絞り切れない場合や失敗の切り分けに必要な場合は、理由を示し、関連するクレートや構成へ順に広げる。
+- ワークスペース全体のテスト・Clippy や全機能の一括検査は、ユーザーが指定した場合、
+  段階の完了判定でマージ条件が求める場合、または変更がその全範囲に影響する場合に限る。
+  実装計画の第9.3節から必要な検査を選ぶ。
+- ベアメタル向けのビルドに影響する場合は、`x86_64-unknown-none` と `aarch64-unknown-none` で
+  影響する構成だけを確認する。`effect-stm` では既定構成と既定機能を無効にした `alloc,tl2` 構成を区別する。
+- **長時間の網羅探索はユーザーがその実行を明示的に依頼した場合に限る。**
+  `stm-conformance` の `model` が有効な場合（`--all-features` を含む）は、通常は `-- --skip exhaustive_` を付ける。
+  [`trim_history`](crates/stm-conformance/trim_history.md#試験と再生) も実行対象なら `--skip explore::` を加える。
 
-依存関係を変更したときは実装計画の第9.3節に従い、`cargo tree --edges normal,no-proc-macro`
-で実行時依存も確認する。作業報告では実行した検査と未確認の項目を区別する。
+作業報告では、選んだ検査と結果、影響範囲のうち未確認の点を簡潔に示す。
