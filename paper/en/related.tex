@@ -1,0 +1,114 @@
+\section{Related Work}
+\label{sec:related}
+\subsection{Transaction Effects and Code Generation}
+\label{sec:related-dsl}
+
+In Listing~\ref{lst:hotel}, the caller sends the confirmation email outside the transaction after the reservation commits.
+This prevents retries from sending duplicate messages.
+Haskell STM~\cite{haskellstm} distinguishes transactions and I/O through their types.
+The proposed C++ extension described by Ruan et al.~\cite{ruangcc} defines atomic transactions that restrict irrevocable operations such as I/O.
+For calls in transaction bodies and functions marked \code{transaction_safe}, the compiler checks whether the callee can run safely in a transaction.
+
+TORTIS~\cite{tortis} extends the Rust compiler to identify statically the shared objects that each transaction may access.
+It constructs a graph with one vertex per transaction and edges between transactions whose access sets overlap.
+Each connected component receives one lock.
+Acquiring the lock at transaction entry eliminates retries, allowing transactions to perform I/O on resources such as files wrapped in \code{TxPointer}.
+
+CMTJava~\cite{cmtjava}, a transaction DSL for Java, generates methods for reading and writing transactional fields.
+Each method returns a value representing the corresponding operation.
+Users compose these values into transactions and execute them with \code{atomic}.
+This confines accesses to the fields to transactions.
+
+Adl-Tabatabai et al.~\cite{starjit} recorded transaction boundaries and dependencies between reads and writes in the intermediate representation of StarJIT, a just-in-time compiler for Java.
+When a transaction writes the same object repeatedly, later writes can omit preparatory work such as acquiring a lock that the first write has already acquired.
+
+During Rust macro expansion, EffectSTM checks that transaction bodies subject to retries and their helper functions use only operations permitted by the DSL.
+From the checked intermediate representation, it generates a transaction body common to multiple STMs.
+In the hotel example, the bounds on the number of entries determine log capacities, and the initial read sequence determines the prefetch arguments (Section~\ref{sec:implementation}).
+
+TORTIS and VG both analyze multiple transactions statically.
+They differ in what each lock protects.
+TORTIS groups transactions whose accesses overlap, whereas VG groups cells that transactions always write together.
+
+\subsection{Shared Clocks and Read Validation}
+\label{sec:related-reads}
+
+TL2~\cite{tl2} reads a shared clock at the start of a transaction to set an upper bound on the versions it may accept when reading data.
+DCTL and DCOTL~\cite{dctl} reduce writes to the shared clock by advancing it on conflicts.
+Thread-Local Clock (TLC)~\cite{tlc} maintains a clock for each thread.
+SS-STM checks that the intervals over which individual versions remained unchanged have a point in common.
+It does so without comparing the magnitudes of different cells' versions.
+
+The software Lock-and-Redo algorithm that Spear et al.~\cite{lockredo} used as a starting point revalidates the read set on the first read of an object within a transaction.
+It also checks the version before using each field's value.
+SS-STM performs both checks when it first encounters a version word that it has not prefetched, as shown in Algorithm~\ref{alg:reserve}(a).
+
+Brown and Ravi~\cite{hytmslow} combined hardware and software transactions.
+Like SS-STM, their software path operates without a shared clock, locks the write targets at commit, and revalidates the read set before writing back values.
+The timing of validation during reads differs.
+Brown and Ravi read the version and the value, then validate the read set including the current read.
+In Algorithm~\ref{alg:reserve}(a), SS-STM obtains the version and revalidates the earlier reads before loading the value and checking its version.
+
+To reduce the number of memory fences, which constrain the order of memory operations, Spear et al.~\cite{pfbatch} split each read into a precheck, a value load, and a postcheck.
+They identified conditions under which these steps can be reordered across reads.
+Applied to our hotel example, Listing~2 in their paper would precheck both cells, read the vacancy and booking counts, and then postcheck both cells.
+Algorithm~\ref{alg:reserve}(b) checks the version of the vacancy count immediately after reading it, before reading the booking count.
+
+Selective Per-Partition Time Stamp (SPTS)~\cite{rlar} partitions shared data and reads the clocks of the relevant partitions at transaction entry.
+On first access to a partition whose clock it has yet to read, SPTS reads that clock and revalidates the read set.
+For PF, the compiler derives the ordered list of initial read targets from the DSL, and SS-STM prefetches the version words that also serve as their locks.
+SS-STM can verify separately that each value existed at the end of prefetching, so these reads need no read-set revalidation.
+If the actual read sequence deviates from the prediction, SS-STM discards the remaining prefetched versions.
+It resumes the procedure in Algorithm~\ref{alg:reserve}(a) if it cannot reuse a recorded version.
+
+\subsection{Data Layout and Conditions for Sharing Versions}
+\label{sec:related-vg}
+
+Suchert and Castrillon~\cite{stamprust} examined how the unit of storage affects transaction costs in STAMP-Rust, their Rust port of STAMP.
+Their version of Yada used one transactional variable per hash table bucket, so updating one entry required copying and writing back the entire bucket.
+EffectSTM reads, writes, and logs values per cell even when several cells share one version.
+
+Riegel and Becker de Brum~\cite{tangerobj} used pointer analysis to check whether all accesses to the same region agreed on object boundaries.
+When they could establish agreement, they switched conflict detection from words to objects.
+In their K-means workload, most accesses targeted arrays of primitive types outside the scope of the transformation, and no reads or writes were converted to object granularity.
+Our K-means implementation keeps counts and coordinate sums in separate arrays and shares one version across cells from both arrays that belong to the same cluster (Section~\ref{sec:objectvg}).
+
+Variable Granularity Access Tracking (VGAT) by Mannarswamy and Govindarajan~\cite{vgat} uses whole-program static analysis to choose the granularity of conflict detection for each shared data structure.
+When grouping fields, VGAT uses access frequencies to estimate the benefit of fewer lock accesses and the cost of additional false conflicts.
+VG infers groups from the writes of all transactions under the constraint that grouping preserve the conflict relation between committing paths.
+
+\subsubsection{Joint access and joint writes}
+RLAR by Mannarswamy and Govindarajan~\cite{rlar} uses one lock to protect data that transactions always access together.
+Let $A(t)$ be the set of cells read or written on committing path $t$.
+In our implementation of the RLAR criterion (Section~\ref{sec:compile}), cells $x$ and $y$ may share a version if, for every committing path, $A(t)$ contains both cells or neither.
+VG applies the same test to the write set $W(t)$.
+
+Table~\ref{tab:groupconditions} shows two cases in which the two criteria yield different version assignments.
+Each case has only the two transactions shown.
+
+\begin{table}[tbh]
+\centering\footnotesize
+\caption{Version assignments for cells $x$ and $y$ under RLAR and VG}
+\label{tab:groupconditions}
+\setlength{\tabcolsep}{2pt}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}cllcc@{}}
+\toprule
+Case & Transaction 1 & Transaction 2 & RLAR & VG \\
+\midrule
+A & Write $x$ and $y$ & Read only $x$ & Separate & Shared \\
+B & Read $x$, write $y$ & Read $y$, write $x$ & Shared & Separate \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+In case A, RLAR keeps the versions separate because the second transaction reads only $x$.
+VG can group the cells because the first transaction writes both and the second writes neither.
+This is the pattern in K-means (Section~\ref{sec:rlar}) when $x$ is a cluster's point count and $y$ is its coordinate sum for one dimension.
+The \code{contribute} transaction updates both.
+Each call to \code{aggregate} reads the count and the sums for eight dimensions, so it can read $x$ without reading $y$.
+
+In case B, both transactions access both cells, but each writes only one.
+Only RLAR can group the cells.
+The transactions already have read--write conflicts on $x$ and $y$ under per-cell versioning, so sharing a version creates no false conflict.
+The VG criterion is sufficient to avoid introducing false conflicts between committing paths.
+As the two cases show, neither criterion subsumes the other.

@@ -1,0 +1,212 @@
+\section{Evaluation}
+\label{sec:evaluation}
+
+Experiment~1 compares transaction latency across nine implementations.
+Eight STMs execute transactions written in the same DSL, and a handwritten implementation uses a mutex (Mutex).
+Experiment~2 compares task completion time for four of the STMs and Mutex as the number of workers varies.
+Experiments~3 and~4 examine how version assignment and combinations of transaction code specializations, respectively,
+affect operation counts and execution time.
+
+\subsection{Workloads and Measurement Methodology}
+\label{sec:method}
+
+We used the largest inputs (\code{++}) in Table~IV of the original STAMP paper~\cite{stamp}.
+Table~\ref{tab:inputs} lists the input parameters from the original implementation~\cite{stampcode},
+the main changes we made to port each application to a fixed-capacity store, and the checks we performed on the results.
+We used the same pseudorandom number generator as the original implementation (MT19937)
+and generated the inputs and their SHA-256 hashes before timing began.
+One run processes the entire fixed input for an application.
+We used the same input across implementations and worker counts and verified its hash on every run.
+Even with identical initial states, the commit order can affect the number of repeated searches or successful reservations.
+We therefore checked both the amount of work performed and the quality of the results when determining whether a run had completed.
+
+\begin{table*}[tbh]
+\centering\footnotesize
+\caption{Largest STAMP inputs, transaction boundaries in the ports, and validation checks.
+Parentheses indicate random seeds. High denotes the high-contention setting.}
+\label{tab:inputs}
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{@{}l>{\raggedright\arraybackslash}p{.265\textwidth}Y@{}}
+\toprule
+Application & Input & Changes and checks \\
+\midrule
+Bayes & 32 variables, 4,096 records (1), up to 8 parents per variable &
+Replaced the priority queue with synchronized rounds. Represented parent sets as bit vectors and separated graph edit proposals from acceptance.
+Checked for cycles, excessive parent counts, and remaining opportunities for improvement.\\
+Genome & 16,384 bases, 16,777,216 fragments of length 64 (0) &
+Removed duplicates by dictionary ID in batches of 12 fragments and indexed fragments by prefix.
+Verified that 63-base overlaps were unique and that the reconstructed sequence matched the original.\\
+Intruder & 262,144 flows, maximum length 128, 10\% attack rate (1) &
+Tracked received fragments with bit sets and concatenated the fragments of each flow after dequeuing its ID.
+Checked all fragments, reconstructed strings, and dictionary matches.\\
+K-means & High, 65,536 points, 32 dimensions, 15 clusters (7), convergence threshold $10^{-5}$ &
+Quantized standardized coordinates for integer accumulation. Found the nearest centroid outside the transaction and updated the point assignment and cluster totals atomically.
+Checked all assignments, centroids, and squared errors.\\
+Labyrinth & $512\times512\times7$ grid, 512 routes &
+Packed 32 grid points per word. Separated grid copying, search, candidate path transfer, and commit.
+Checked for overlap, adjacency, and correct endpoints. Verified that no path remained for any unrouted pair of endpoints.\\
+SSCA2 & $2^{20}$ vertices, 22,934,058 edges (0), Kernel~1 &
+Divided construction of the outgoing edge table among workers and added a complementary edge to a linked list whenever a reverse edge was missing.
+Checked all edges, the presence of reverse edges, list lengths, duplicates, and omissions.\\
+Vacation & High, $2^{20}$ entries per table (0), $2^{22}$ requests (1), 60\% query range &
+Partitioned a common request sequence among workers and tracked reservations with bit sets.
+Used one transaction per reservation request, customer deletion, or inventory change.
+Cross-checked inventory, reservations, and amounts settled.\\
+Yada & Initial mesh of 1,999,998 elements, minimum angle $15^\circ$, initial order (0) &
+Replaced the heap-based priority queue with a stack. Moved geometric calculations outside transactions and validated the entire region before publishing changes.
+Checked for remaining bad elements and verified adjacency, area, and angles.\\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+For Genome, we seeded the generator with 0 to generate the base sequence and continued the same random stream to select fragment starting positions.
+For SSCA2, we used seed 0 to generate the vertex permutation, cliques, and edges within and between cliques in sequence.
+We sorted all edges, including parallel edges, by source and then by destination and checked the result against the output of the original C program.
+We timed only graph construction (Kernel~1), using this edge sequence without weights.
+For K-means, we quantized each standardized coordinate $z$ as $\operatorname{round}((z+4)\cdot8192)$
+and checked the upper bound on the sum. We computed distances and centroids in double precision.
+In Yada, a worker writes new geometry once to reserved array elements and publishes the region replacement to other workers in a subsequent transaction.
+
+All eight STMs used the same shared data declarations (\code{pub shared}) with \code{explicit-layout} disabled.
+Each cell held a 32-bit value. STMs that use versions stored them in 64-bit words.
+All atomic operations used sequential consistency (\code{SeqCst}).
+For each transaction, we set the instruction budget at least as high as the instruction count on the longest path.
+This allowed us to omit the per-instruction budget decrement.
+We retained checks on arithmetic, array indices, and log capacity.
+
+We configured SS-STM to reuse the versions of previously read cells and shorten log searches in the fixed-capacity store.
+For eligible transactions, we also enabled backoff that adjusts the delay before a retry based on the history of conflicts.
+
+Our handwritten Rust implementation protects the entire shared state with one \code{std::sync::Mutex}.
+It acquires the lock once per transaction and performs all nontransactional computation outside the critical section.
+
+TL2 checks that each version it reads is at most the value of the shared clock at the start of the transaction.
+Even without specialization, an empty write log allows TL2 to skip lock acquisition, clock reservation
+(advancing the shared clock to obtain a new version), and revalidation at commit.
+For updates, TL2 compares the version immediately before lock acquisition with the version observed at read time.
+Global Lock (GL) protects the generated transaction body with a single lock and treats a failed acquisition as a conflict.
+When the shared sequence number changes, NOrec~\cite{norec} compares previously read values with their current values.
+
+DCTL and DCOTL~\cite{dctl} advance the shared clock on conflicts.
+DCOTL relaxes the lock acquisition condition for write targets the transaction has yet to read.
+2PLSF~\cite{twopl} uses two-phase locking and tracks the set of readers and the writer for each cell.
+Our implementation bounds both waiting and the number of attempts, so it provides no guarantee of request completion.
+Multiverse (MV)~\cite{mv} starts with a single version and switches to a path that can access older versions after a conflict.
+Our MV implementation uses eight reader registration slots and two slots per cell for older versions.
+The comparisons thus reflect differences in generated code and conflict handling as well as concurrency control.
+
+We call each transaction issued by the application a \emph{request}, each submission to the STM a \emph{call},
+and each execution starting at \code{begin} an \emph{attempt}.
+The STM retries only on conflicts and allows up to 1,024 attempts per call, including the first.
+When the STM returns \code{RetryLimit} after exhausting this budget, the application resubmits the same request.
+Before resubmission $j\geq 1$, it sets $b_j=2^{9+\min(j,3)}$ and pseudorandomly selects a delay
+of $b_j$ to $2b_j-1$ loop iterations.
+All STMs allow at most 1,023 resubmissions and 1,048,576 attempts per request.
+We counted requests with normal responses, including unsuccessful reservations, as completed
+and counted application-level successes separately.
+
+We measured transaction latency and task completion time in separate runs using a timestamp counter (TSC) calibrated on each CPU.
+For an STM, transaction latency spans the interval from just before the first binding of the request input to the transaction
+until the worker receives the result, including retries and resubmissions.
+For Mutex, the interval starts just before the worker attempts to acquire the lock and ends just after it releases the lock.
+
+Task completion time starts just before the start signal, once all workers are ready,
+and ends after all workers have reported completion and the application has finished any required aggregation.
+We disabled individual transaction timing in these runs.
+Both measures exclude input preparation and result validation.
+
+We estimated transaction latency quantiles from a histogram pooling all requests across the runs included in each analysis.
+We refer to the median of this distribution as the \emph{pooled median}.
+For task completion time, each run contributes one observation.
+We used all completed runs for each configuration.
+For paired comparisons, we matched runs by repetition number and retained only pairs in which both runs completed.
+The conflict abort count includes all attempts aborted because of conflicts, including initial attempts, retries, and attempts after resubmission.
+The conflict rate is the fraction of all attempts that end in a conflict abort.
+The \code{RetryLimit} rate is the fraction of all requests that reach this limit at least once.
+
+Table~\ref{tab:matrix} summarizes the timing mode, worker counts, configurations, and planned number of measured runs for each experiment.
+We conducted one pilot run for each of the 404 conditions and set separate timeouts per application for each timing mode.
+We scheduled three warm-up runs and 36 measured runs per condition, initializing the state in a fresh process for every run.
+Within each experiment, we ran the configurations for each application consecutively using the same input and executable.
+To reduce order effects, we selected 18 execution orders and ran each once in the chosen order and once in reverse.
+When multiple experiments used the same configuration, we measured it independently in each experiment.
+
+\begin{table*}[tbh]
+\centering\footnotesize
+\caption{Experimental conditions and planned measured runs. Experiment~3 uses different version assignments for K-means and the other applications.}
+\label{tab:matrix}
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{@{}clcYrr@{}}
+\toprule
+Exp. & Timing mode & Workers & Comparison & Conditions & Runs \\
+\midrule
+1 & Transaction & 7 & Eight STMs and handwritten Mutex & 72 & 2,592 \\
+2 & Task & 1, 3, 5, 7 & SS-STM, TL2, DCTL, DCOTL, and Mutex & 160 & 5,760 \\
+3 & Transaction & 7 & SS-STM and TL2 with per-cell versions and VG on all seven applications other than K-means & 28 & 1,008 \\
+  & Transaction and task & 1, 7 & Both STMs with per-cell versions, RLAR, and VG on K-means & 24 & 864 \\
+4 & Transaction & 7 & Specializations (six configurations for SS-STM and four for TL2) & 80 & 2,880 \\
+  & Transaction & 1 & Specializations (three configurations for SS-STM and two for TL2) & 40 & 1,440 \\
+\midrule
+\multicolumn{4}{@{}l}{Total} & 404 & 14,544 \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+Of the 14,544 measured runs in Table~\ref{tab:matrix}, 14,513 completed.
+All 31 incomplete runs reached the resubmission limit on Vacation in Experiment~1.
+We aggregated all requests from 8,321 completed runs for transaction latency and the durations of 6,192 runs for task completion time.
+
+To select the STMs for Experiment~2, we computed the median, mean, and 99th percentile (p99) of transaction latency
+over all requests in the runs each STM completed in Experiment~1.
+For each metric and application, we divided each STM's value by the minimum across the eight STMs
+and took the geometric mean of these ratios across the eight applications.
+SS-STM, TL2, DCTL, and DCOTL ranked in the top four on all three metrics, with SS-STM attaining the lowest geometric mean on each.
+We included Mutex and permuted the combinations of five implementations and four worker counts for each repetition.
+
+In Experiments~1 and~2, we enabled VG, PF, RO, and RW for SS-STM and VG, RO, and RW for TL2.
+The other six STMs used neither VG nor specialization.
+In Experiment~3, we held the specializations fixed within each STM and varied the version assignment.
+Comparisons with per-cell versions include the costs of looking up representative cells and eliminating duplicate lock acquisitions.
+RLAR and VG used the same runtime code for version grouping and differed only in the assignment of representative cells.
+For K-means, we compared RLAR and VG within each STM.
+Our primary metrics were conflict aborts per completed request and task completion time with seven workers and individual transaction timing disabled.
+We also counted conflicts in the transaction latency runs and used a single worker as a control with no interworker contention.
+
+In Experiment~4, we disabled VG and varied the combination of specializations.
+With seven workers, we tested four configurations for both STMs, namely no specialization (Base), RO, RW, and RO+RW.
+For SS-STM, we also tested PF alone and all three specializations together (All).
+With one worker, we tested Base and RO+RW for both STMs and All for SS-STM.
+
+Table~\ref{tab:platform} lists the hardware, worker placement, and build settings.
+We reserved one core for the control thread and assigned up to seven workers to the remaining seven cores.
+For each application within an experiment, we used the same standard-build executable for all configurations under comparison.
+We selected the implementation and timing mode before timing began.
+We also built a diagnostic executable from the same source to count operations.
+We ran it once for each of the 12 K-means configurations in Experiment~3 and each of the 120 conditions in Experiment~4.
+We disabled individual request timing in the diagnostic build and excluded diagnostic runs from timing comparisons.
+
+\begin{table}[tbh]
+\centering\footnotesize
+\caption{Experimental platform and build settings.}
+\label{tab:platform}
+\setlength{\tabcolsep}{3pt}
+\begin{tabularx}{\columnwidth}{@{}lY@{}}
+\toprule
+Item & Setting \\
+\midrule
+System & HX90, AMD Ryzen 9 5900HX, 8 physical cores, simultaneous multithreading (SMT) disabled, 62.2\,GiB of memory visible to the OS \\
+OS & Ubuntu 24.04.5 LTS, Linux 6.8.0-155-generic, high precision event timer (HPET) as clock source \\
+Placement & CPU 0 for control. Workers assigned in order to CPUs 2, 4, 6, 8, 10, 12, and 14 \\
+Frequency & \code{amd_pstate} (active), CPUFreq minimum and maximum both set to 3.2\,GHz \\
+Compiler & Rust and Cargo 1.99.1, Edition 2024, LLVM 23.1.1, fixed dependency versions \\
+Target & \code{x86_64-unknown-linux-gnu}, \code{target-cpu=znver3} \\
+Optimization & \code{opt-level=3}, thin link-time optimization (ThinLTO), one code generation unit, profile-guided optimization (PGO) and incremental builds disabled \\
+Other & \code{panic=unwind}. Debug information, debug assertions, and implicit integer overflow checks disabled \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+We preallocated memory for the input, shared store, per-worker workspaces, histograms, and clock checks.
+Before timing, we touched every page and verified that \code{mlockall(MCL_CURRENT)} had locked the pages in memory.
+In preliminary checks with smaller inputs, we monitored memory allocations and deallocations and traced system calls.
+These checks confirmed that recording measurements required no dynamic memory management or file I/O during the timed interval.

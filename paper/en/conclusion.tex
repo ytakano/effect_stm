@@ -1,0 +1,23 @@
+\section{Conclusion}
+\label{sec:conclusion}
+
+We presented EffectSTM, an STM library for Rust, the SS-STM algorithm, and automatic version grouping at compile time.
+EffectSTM restricts transaction effects through a DSL and uses the checked transaction descriptions for AOT optimization.
+SS-STM prefetches versions for the initial sequence of reads and avoids revalidating the read set while those versions remain usable.
+VG infers groups of cells from the writes of all transactions.
+It preserves the conflict relation between committing paths under per-cell versioning without changing the data layout.
+
+Across eight STAMP applications with seven workers, SS-STM had lower median transaction latency than Mutex on only one application and lower p99.9 latency on all eight.
+Its median task completion time was shorter than that of Mutex on six applications and shorter than those of TL2, DCTL, and DCOTL on five.
+Among all five implementations, SS-STM had the shortest median completion time on four applications with seven workers and on three when each implementation used its best worker count for each application.
+Across the 32 pairwise comparisons with seven workers, mean transaction latency ranked the two implementations in the same order as median completion time in 29 cases, p99 in 22, and median latency in 21.
+
+With seven workers, SS-STM used version prefetching on Bayes and Intruder.
+Adding prefetching alone to the unspecialized configuration reduced the number of revalidations per attempt on both applications.
+Only Intruder showed a reduction in pooled median latency.
+
+K-means updates a cluster's point count and coordinate sums together and later reads them in subsets.
+By exploiting this pattern, VG reduced the number of locks acquired per point contribution from six under RLAR to two.
+In the task completion experiments with seven workers, VG incurred fewer conflict aborts than RLAR in all 36 pairs for both SS-STM and TL2.
+Median completion time fell by 4.87\% for SS-STM and 1.89\% for TL2.
+TL2 saw the larger reduction in aborts and the smaller reduction in completion time.

@@ -1,0 +1,51 @@
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs,graphicx,tabularx,array}
+\usepackage{xcolor,listings}
+\usepackage{cite,stfloats}
+\usepackage[hidelinks,bookmarksnumbered]{hyperref}
+% Keep the PDF reproducible when the sources are built in a different directory.
+\ifdefined\pdftrailerid\pdftrailerid{}\fi
+
+\definecolor{ink}{HTML}{163855}
+\definecolor{accent}{HTML}{176583}
+\newcommand{\code}[1]{\texttt{\detokenize{#1}}}
+\newcommand{\na}{\textemdash}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\renewcommand{\arraystretch}{1.13}
+\renewcommand{\dbltopfraction}{.95}
+\renewcommand{\textfraction}{.05}
+\emergencystretch=1em
+
+\lstdefinestyle{tx}{
+  basicstyle=\footnotesize\ttfamily,columns=fullflexible,keepspaces=true,
+  showstringspaces=false,aboveskip=3pt,belowskip=0pt,
+  alsoletter={_},morekeywords={pub,mod,shared,transaction,let,if,return,true,false,mut},
+  keywordstyle=\bfseries\color{ink},
+  emph={read,write,send_confirmation},emphstyle=\bfseries\color{accent}}
+\newcounter{example}
+\newcounter{algorithm}
+\newenvironment{wideexample}[1][tbh]
+  {\begin{figure*}[#1]\centering\footnotesize}
+  {\par\smallskip\hrule\end{figure*}}
+\newenvironment{widealgorithm}[1][tbh]
+  {\begin{figure*}[#1]\centering\footnotesize}
+  {\par\smallskip\hrule\end{figure*}}
+\newcommand{\examplecaption}[1]{%
+  \refstepcounter{example}\textbf{Listing~\theexample.} #1\par\smallskip\hrule\smallskip}
+\newcommand{\algorithmcaption}[1]{%
+  \refstepcounter{algorithm}\textbf{Algorithm~\thealgorithm.} #1\par\smallskip\hrule\smallskip}
+
+\newcommand{\figdata}[3]{%
+  \begin{figure*}[tbh]\centering
+    \includegraphics[width=\textwidth]{figures/figure#1.pdf}
+    \caption{#3}\label{fig:#2}
+  \end{figure*}}
+\newcommand{\resultbody}[3]{%
+  \centering\footnotesize
+  \caption{#2}\label{tab:#1}
+  \setlength{\tabcolsep}{#3}\input{tables/#1.tex}}
+\newcommand{\resulttable}[3]{%
+  \begin{table*}[tbh]\resultbody{#1}{#2}{#3}\end{table*}}
+\newcommand{\columnresulttable}[3]{%
+  \begin{table}[tbh]\resultbody{#1}{#2}{#3}\end{table}}

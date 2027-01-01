@@ -1,0 +1,239 @@
+\subsection{Effects of Optimizations Based on Static Analysis}
+\label{sec:optimizations}
+
+\subsubsection{Automatic version grouping}
+
+Experiment~3 compares per-cell versions with VG for SS-STM and TL2.
+Table~\ref{tab:versions} reports the number of cells that share versions and the bytes reserved and used for 64-bit version words in each application.
+The store reserves the same space with and without VG.
+The percentage reduction is the fraction of reserved version words that VG leaves unused.
+The SS-STM and TL2 columns give the ratio of pooled median transaction latencies with seven workers (per-cell versions divided by VG).
+
+\resulttable{versions}{Coverage of VG, version word storage, and ratios of pooled median transaction latencies with seven workers.}{2.5pt}
+
+VG grouped cells in five of the eight applications.
+We compared the representative cell chosen by the compiler for every cell under RLAR and VG.
+The assignments differed only for K-means and Labyrinth.
+
+Fig.~\ref{fig:vg} compares reductions in the number of version words used and in pooled median transaction latency
+for the five applications in which VG formed groups.
+
+\figdata{3}{vg}{Effects of version grouping with seven workers.
+Applications appear in descending order of the reduction in version words used (left).
+For pooled median transaction latency (right), we calculated the reduction as $100(1-1/r)$\%,
+where $r$ is the unrounded ratio of the per-cell median to the VG median in Table~\ref{tab:versions}.
+Negative values indicate higher latency.}
+
+SSCA2 had the largest reduction in version words used in Fig.~\ref{fig:vg}.
+Grouping the head of each vertex's complementary edge list with its in-degree nearly halved the number of version words used.
+The pooled median latency fell from 220 to 200\,ns for TL2 and remained at 160\,ns for SS-STM.
+In paired comparisons of per-run medians, VG reduced latency in all 36 pairs for TL2.
+For SS-STM, VG reduced latency in one pair and tied in 35.
+
+In K-means, 33 cells shared one version in each of 15 clusters, leaving 480 of 66,033 version words unused.
+The reduction of 0.73\% was the smallest among the five applications.
+The pooled median latency fell from 1,381.5 to 650.5\,ns for SS-STM and from 1,541.5 to 1,293.5\,ns for TL2.
+These reductions of 52.9\% and 16.1\%, respectively, were the largest among the five applications for both STMs.
+VG also yielded lower per-run medians in all 36 pairs for both STMs.
+
+In Labyrinth, only the 7,168 words used to transfer candidate paths qualify for grouping.
+The application writes candidates four words at a time.
+It checks them one word at a time and returns early if it finds an occupied grid point on the path.
+This access pattern prevents RLAR from grouping the four words. VG can form 1,792 groups.
+Across the four configurations combining SS-STM or TL2 with per-cell versions or VG,
+candidate transfer and checking accounted for 0.71\% of all requests.
+Grid copying accounted for 99.28\% and accessed no cells that shared versions.
+Switching from per-cell versions to VG increased the pooled median latency from 90 to 110\,ns for SS-STM and from 70 to 80\,ns for TL2.
+Both STMs had higher medians with VG in all 36 pairs.
+On Bayes, SS-STM also had higher medians with VG in all 36 pairs, and the pooled median rose from 70 to 80\,ns.
+Our measurements did not isolate the cost of grouping by transaction type.
+
+On Vacation, the pooled median for TL2 fell from 391 to 381\,ns.
+Per-run medians tied in 30 of the 36 pairs and were lower with VG in six.
+The median of the paired ratios (per-cell versions divided by VG) was 1.
+Genome, Intruder, and Yada had no cells eligible for grouping, and the pooled medians were unchanged for both STMs.
+
+\subsubsection{Version group granularity and conflicts in K-means}
+\label{sec:rlar}
+
+Fewer cells share versions in K-means than in Labyrinth (Table~\ref{tab:versions}), but a larger fraction of requests update those cells.
+With seven workers, \code{contribute}, which adds one point to a cluster, accounts for 4,063,232 of the 5,445,506 requests per K-means run (74.62\%).
+As described in Section~\ref{sec:compile}, RLAR places the coordinate sums in 60 groups of eight words.
+VG combines the point counts and coordinate sums in 15 groups of 33 words.
+Consequently, \code{contribute} acquires 34 locks at commit with per-cell versions, six with RLAR, and two with VG.
+
+Table~\ref{tab:vgtimes} compares transaction latency and task completion time for the three version assignments in K-means.
+We measured them in separate runs for each configuration.
+The table reports completed runs and includes the 95th percentile (p95) of transaction latency.
+For task measurements, it gives the median completion time in seconds, aborts and attempts per completed request,
+and conflict aborts as a percentage of all attempts.
+
+\resulttable{vgtimes}{K-means transaction latency and task completion time with per-cell versions, RLAR, and VG.}{1.5pt}
+
+With seven workers, switching from per-cell versions to VG reduced median task completion time by 43.8\% for SS-STM and 14.9\% for TL2.
+To assess the effect of grouping the point count with the coordinate sums, we compared RLAR and VG.
+Switching from RLAR to VG with seven workers reduced median completion time by 4.87\% for SS-STM and 1.89\% for TL2.
+VG finished sooner in all 36 pairs for SS-STM and in 33 of 36 pairs for TL2.
+Even with one worker and no conflict aborts, the median completion time with VG was 3.82\% lower for SS-STM and 4.77\% lower for TL2.
+
+Table~\ref{tab:vgpairs} shows how conflict abort and attempt counts changed from RLAR to VG with seven workers.
+We paired runs by repetition number and analyzed the transaction and task timing modes separately.
+The pair counts show how often the abort count decreased, stayed the same, or increased with VG.
+We report the 25th, 50th, and 75th percentiles of the paired ratios (VG/RLAR).
+For abort ratios, $n$ counts the pairs in which RLAR had at least one abort, making the ratio defined.
+
+\resulttable{vgpairs}{Paired comparison of conflict aborts and attempts for RLAR and VG on K-means with seven workers.}{1.5pt}
+
+In the task completion runs in Table~\ref{tab:vgpairs}, VG had fewer conflict aborts than RLAR in all 36 pairs for both STMs.
+Aborts per completed request fell from 2.761 to 2.564 for SS-STM and from 5.651 to 4.089 for TL2.
+Total aborts across the 36 runs fell by 7.14\% and 27.64\%, respectively.
+Only the final attempt of each request succeeded in this experiment, so total attempts equal aborts plus completed requests.
+The median paired ratio of attempt counts (VG/RLAR) was 0.948 for SS-STM and 0.766 for TL2.
+
+When we timed individual transactions, VG again had fewer aborts in every pair for both STMs.
+Total aborts fell by 9.13\% for SS-STM and 29.09\% for TL2.
+For TL2, the pooled median transaction latency was 1,293.5\,ns with both RLAR and VG.
+The per-run medians tied in 21 pairs and were lower with VG in 15.
+
+\textit{Work saved in the absence of conflicts.}
+In single-worker diagnostic runs, the number of CAS attempts to acquire locks fell from 25,738,541 per run with RLAR to 9,481,953 with VG for both STMs.
+We can account for this difference using the two transactions that update cluster totals.
+K-means performs 62 cluster updates per run, executing \code{contribute} 4,063,232 times to add points to clusters.
+Before each of the 61 subsequent updates, \code{clear} resets the totals once for each of the 15 clusters, for 915 executions.
+In both transactions, grouping reduces the number of locks protecting the point count and coordinate sums from five to one.
+The resulting savings of $4\times(4{,}063{,}232+915)=16{,}256{,}588$ CAS attempts match the measured difference.
+
+We next use Table~\ref{tab:cost} in Section~\ref{sec:cost} to derive the number of version revalidations in one single-worker run of SS-STM.
+Every cell read by an update transaction in K-means is also a write target, so SS-STM can check its version during lock acquisition.
+Only \code{contribute} and the read-only transaction \code{aggregate}, which supplies the data for centroid recomputation, can access multiple version words during reads.
+Computing each centroid takes four calls to \code{aggregate}. Each reads one word for the point count and eight for coordinate sums.
+Updating 15 centroids 62 times gives 3,720 calls per run.
+The nine words use nine version words with per-cell versions, two with RLAR, and one with VG.
+Prefetching does not apply, so the corresponding counts are 36, one, and zero revalidations per attempt.
+In each expression below, the first term counts revalidations by \code{contribute} and the second by \code{aggregate}.
+\[
+\begin{aligned}
+  \text{Per cell}\quad &561\times4{,}063{,}232+36\times3{,}720\\
+     &\quad=2{,}279{,}607{,}072,\\
+  \text{RLAR}\quad &15\times4{,}063{,}232+1\times3{,}720\\
+     &\quad=60{,}952{,}200,\\
+  \text{VG}\quad &1\times4{,}063{,}232+0\times3{,}720\\
+     &\quad=4{,}063{,}232.
+\end{aligned}
+\]
+All three totals matched the single-worker diagnostic counts.
+TL2 revalidates each cell in the read log when committing an update transaction regardless of version assignment.
+It performed 139,504,340 revalidations per run in all three configurations.
+
+\textit{Operation counts and causes of aborts under contention.}
+Table~\ref{tab:vgcosts} reports CAS attempts, version revalidations, and conflict aborts in diagnostic runs with seven workers.
+We divided each total, including work in aborted attempts, by the number of completed requests.
+We counted CAS attempts separately for lock acquisition and TL2 clock reservation.
+For TL2, revalidations include comparisons between the version read from a cell the transaction later locked and the version saved when acquiring its lock.
+We classified aborts by where the conflict was detected and verified that the counts across causes summed to each worker's conflict abort count.
+The last four columns give counts by cause. No configuration had any aborts at transaction start.
+
+\resulttable{vgcosts}{K-means diagnostic counts per completed request with seven workers, one run per configuration.}{2pt}
+
+Switching from RLAR to VG reduced CAS attempts for lock acquisition from 4.991 to 1.933 for SS-STM and from 5.281 to 2.021 for TL2.
+Version revalidations fell from 16.241 to 2.858 for SS-STM.
+For TL2, the count was 25.618 in both configurations to three decimal places.
+
+For both STMs, aborts during reads were the most frequent and showed the largest drop with VG.
+For TL2, aborts during reads fell from 5.627 to 3.985 and aborts during write-lock acquisition fell from 0.160 to 0.136.
+We ran the diagnostic and standard builds separately, so the diagnostic abort counts cannot be paired with individual repetitions in Table~\ref{tab:vgpairs}.
+
+\subsubsection{Changes in transaction latency with specialization}
+
+Fig.~\ref{fig:specialization} shows how specialization changed the pooled median transaction latency with seven workers in Experiment~4.
+
+\figdata{4}{specialization}{Transaction latency (ns) with seven workers.
+The Base column gives the pooled median across 36 runs.
+Each other column gives the pooled median for Base minus that for the indicated configuration of the same STM.
+Positive values indicate lower latency and negative values indicate higher latency.
+All combines PF, RO, and RW.}
+
+Of the 64 comparisons with Base, the pooled median fell in 17, stayed the same in 39, and rose in eight.
+In 22 of the 25 comparisons with a change, the difference was 10\,ns.
+For SS-STM, All lowered the median by 10\,ns on four applications and raised it by 10\,ns on Genome.
+RO+RW and All yielded identical pooled medians on all eight applications.
+
+The largest reduction for TL2 in Fig.~\ref{fig:specialization} occurred on Labyrinth, from 90 to 70\,ns.
+Both RO alone and RO+RW yielded lower per-run medians than Base in all 36 pairs.
+On K-means with TL2, RO alone increased the median by 20\,ns, and adding RW brought it back to the Base value.
+
+Fig.~\ref{fig:parallelism} compares reductions in pooled median transaction latency with one and seven workers for SS-STM with All and TL2 with RO+RW.
+
+\figdata{5}{parallelism}{Reductions in pooled median latency relative to Base (ns) by worker count.
+Open circles denote one worker and filled circles denote seven. Overlapping circles indicate equal reductions.
+Base (1) is the pooled median for Base with one worker.
+The seven-worker results use the same measurements as Fig.~\ref{fig:specialization}.}
+
+The two cases in Fig.~\ref{fig:parallelism} with open and filled circles on opposite sides of zero both involve TL2 with RO+RW.
+On Intruder, latency fell from 60 to 50\,ns with one worker and rose from 230 to 240\,ns with seven.
+On Vacation, latency rose by 10\,ns with one worker and fell by 10\,ns with seven.
+For SS-STM with one worker, K-means was the only application with different medians for RO+RW and All.
+The reductions were 11 and 21\,ns, respectively.
+Transaction latency includes timing overhead. The median interval between consecutive TSC reads was 40\,ns.
+
+No request reached \code{RetryLimit} with one worker.
+With seven workers, at most 2.5 requests per million reached it at least once (K-means on TL2 with RO alone).
+No request exhausted the resubmission budget.
+
+\subsubsection{Diagnostic operation counts and transaction latency}
+\label{sec:diagnostic}
+
+Table~\ref{tab:work} shows how specialization changed operation counts per attempt and transaction latency per request in six examples with seven workers.
+We divided the operation counts from one diagnostic run by the total number of attempts in that run.
+Latency is the pooled median from 36 runs of the standard build.
+The builds ran separately, so we cannot match individual requests across them.
+The log columns count entries examined during searches and entries added to the read log.
+The last column counts pairs in which the specialized configuration had a lower, equal, or higher median latency than Base in the same repetition.
+
+\begingroup
+\renewcommand{\arraystretch}{1.30}
+\resulttable{work}{Operation counts and transaction latency with seven workers.
+Arrows show changes from Base to All for SS-STM or to RO+RW for TL2.}{2pt}
+\endgroup
+
+On Labyrinth in Table~\ref{tab:work}, TL2 logged fewer reads, scanned fewer log entries, and had a lower pooled median latency.
+On Bayes, SS-STM performed less than half as many version revalidations with All as with Base. Its pooled median was unchanged.
+
+\textit{Version prefetching alone.}
+We compared Base and PF alone for SS-STM with seven workers (Fig.~\ref{fig:specialization})
+on the two applications that used the prefetching mechanism of Section~\ref{sec:ssstm}.
+We counted revalidations during reads and at commit in one diagnostic run per configuration.
+On Bayes, SS-STM prefetched five versions in 54.3\% of attempts.
+Revalidations per attempt fell from 5.126 to 2.438, a reduction of 52.4\%.
+In the standard build, median latencies were equal in all 36 pairs and both pooled medians were 70\,ns.
+
+Intruder reassembles the fragments of each flow and searches for strings that indicate attacks.
+In our port, the \code{take} transaction dequeues the ID of a flow whose fragments have all arrived.
+Prefetching the versions of the queue head and tail words saves one revalidation of the head when reading the tail.
+If the queue is nonempty, the transaction must read the head to determine which array element to read.
+After obtaining that element's version, it revalidates the head and tail versions.
+Across Intruder, SS-STM prefetched two versions in 20.8\% of attempts.
+Revalidations per attempt fell from 0.448 to 0.245, a reduction of 45.3\%.
+The pooled median latency across 36 runs of the standard build fell from 120 to 110\,ns.
+The per-run median fell in 18 pairs, was unchanged in 17, and rose in one.
+
+\textit{When the STM selects the read-only path.}
+On Labyrinth with seven workers, TL2 with RO+RW and SS-STM with All each used RO in 99.3\% of attempts.
+The counters treat aborted attempts differently because TL2 counts RO at the start of an attempt and SS-STM counts it at commit.
+Identifying read-only transactions at the start allows TL2 to skip read logging in the transaction that copies the grid eight words at a time.
+Switching from Base to RO+RW reduced reads logged per attempt from 7.990 to 0.050 and entries scanned per attempt from 53.338 to 25.347.
+With one worker, reads logged per attempt fell from 7.998 to 0.052, and the pooled median latency fell from 80 to 70\,ns.
+SS-STM still revalidates versions during reads. With seven workers and All enabled, it averaged 41.286 version revalidations per attempt.
+
+\textit{Fewer attempts and more log entries scanned in Intruder.}
+With seven workers, switching TL2 from Base to RO+RW reduced attempts per request from 15.46 to 8.06.
+The number of log entries scanned rose from 0.266 to 0.754 per attempt and from 4.11 to 6.08 per request.
+In the standard build, RO+RW had a higher median latency than Base in 23 pairs and the same median in 13.
+
+\textit{Opportunities for single-word access specialization.}
+On SSCA2 with seven workers, SS-STM with All selected the specialized path for 100\% of both single-word reads and single-word writes.
+The denominator for each percentage is the number of calls to the corresponding function.
+Across 22,362,558 attempts, there were only seven such calls for reads and seven for writes.
+Neither RO nor PF applied, and both Base and All scanned 8.000 log entries per attempt to three decimal places.
+On Vacation, TL2 with RO+RW never used RO or called the single-word access functions.
+We therefore cannot attribute the observed 10\,ns reduction relative to Base with seven workers to work eliminated by specialization.

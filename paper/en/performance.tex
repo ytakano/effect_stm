@@ -1,0 +1,139 @@
+\subsection{Transaction Latency and Task Completion Time}
+\label{sec:time}
+
+\subsubsection{Work performed and application results}
+Table~\ref{tab:traits} gives each application's shared cell count and log capacities,
+along with the numbers of requests and application-level successes per run for SS-STM in Experiment~1.
+$R$ and $W$ denote the maximum numbers of entries in the read and write logs, respectively.
+The request count is the number of transactions issued by the application.
+The definition of success varies by application.
+Bayes counts accepted graph edits, Genome counts distinct fragments, and Intruder counts reassembled flows.
+K-means counts point assignments across all iterations, Labyrinth counts successfully routed paths,
+and SSCA2 counts complementary edges.
+Vacation counts requests that successfully made a reservation, deleted a customer, or changed inventory.
+Yada counts mesh refinements.
+
+\resulttable{traits}{Shared cell counts, log capacities, and ranges of requests and successes per run for SS-STM with seven workers in Experiment~1.}{3pt}
+
+In Table~\ref{tab:traits}, Labyrinth routed 511--512 paths per run and issued more than 4.2 million requests.
+Each path search begins with 7,168 transactions that copy the 57,344 words of the grid eight words at a time.
+Across all nine implementations in Experiment~1, these copies accounted for 99.28\% of Labyrinth requests.
+
+We compared application results across completed runs in all experiments.
+Bayes accepted 107 edits in 108 rounds and achieved a final score of $-65{,}016.682$.
+Genome reconstructed the original sequence from 16,321 distinct fragments, and Intruder found dictionary matches in 29,395 flows.
+K-means converged after 62 cluster updates. Its sum of squared errors was 304,321.720 after converting quantized coordinates back to standardized units.
+SSCA2 produced 22,362,277 complementary edges.
+These results were identical across implementations and worker counts.
+The number of paths routed by Labyrinth ranged from 509 to 512, and the number of mesh refinements in Yada ranged from 419,944 to 423,310.
+The minimum angle in Yada exceeded $15^\circ$ in every completed run.
+
+\subsubsection{Transaction latency with seven workers}
+\label{sec:tx}
+
+Fig.~\ref{fig:latency} shows the distributions of transaction latency for the eight STMs and Mutex with seven workers.
+For each application and implementation, we estimated the box and whisker positions from the pooled histogram of all completed runs.
+We set the upper limit of the vertical axis separately for each application to make differences among the lower latencies visible.
+
+\figdata{1}{latency}{Transaction latency (ns) with seven workers. SS denotes SS-STM and MV denotes Multiverse.
+Boxes span the first to third quartiles, with a line at the median.
+Whiskers extend to the minimum and maximum within 1.5 interquartile ranges below and above the box.
+All vertical axes are linear.
+For Yada, the 500\,ns limit accommodates the upper whiskers of all seven implementations other than GL and MV.
+For each of the other seven applications, we doubled the median of the pilot medians for implementations that completed the pilot run
+and rounded up to a tick mark.
+A filled triangle ($\blacktriangle$) and a value indicate a median above the limit (15 conditions).
+An open triangle ($\triangle$) marks a truncated box or upper whisker (24 conditions).}
+
+For Intruder in Fig.~\ref{fig:latency}, SS-STM and Mutex both had a median of 110\,ns.
+Their third quartiles were 170 and 341\,ns, respectively.
+The upper whisker for 2PLSF reached 59.58\,$\mu$s on the same application.
+
+Table~\ref{tab:relative} gives the ratio of the pooled median for SS-STM to that for each other implementation,
+including Global Lock (GL) and Multiverse (MV).
+For each comparison, we pooled only the repetitions in which both implementations completed the run.
+
+\resulttable{relative}{Ratios of median transaction latencies with seven workers (SS-STM divided by the implementation in each column).
+Values below 1 favor SS-STM.}{4pt}
+
+Among the eight STMs, SS-STM had the lowest median latency on Intruder, K-means, SSCA2, and Yada.
+On Vacation, the median was 331\,ns for 2PLSF and 341\,ns for SS-STM.
+
+Table~\ref{tab:latency} compares the median (p50), p99, and 99.9th percentile (p99.9) of transaction latency for SS-STM and Mutex.
+For SS-STM, the last three columns give the conflict rate, mean attempts per completed request,
+and the number of requests per million that reached \code{RetryLimit} at least once.
+
+\resulttable{latency}{Transaction latency percentiles ($\mu$s) and SS-STM conflict and retry statistics with seven workers.}{3pt}
+
+SS-STM had a lower median than Mutex only on Yada, at 50\,ns versus 100\,ns.
+The medians were equal on Intruder and SSCA2 and higher for SS-STM on the remaining five applications.
+SS-STM had a lower p99 on all seven applications other than Labyrinth and a lower p99.9 on all eight.
+On Genome, the median for SS-STM exceeded that for Mutex by 40\,ns, and its p99.9 was about 7.93\,$\mu$s lower.
+The ranking also reversed for mean transaction latency, at 121.59\,ns for SS-STM and 240.65\,ns for Mutex.
+
+Even among completed runs of Vacation, MV had a conflict rate of 99.25\% and averaged 132.77 attempts per completed request.
+Of 29,360,128 requests, 143,134 (0.488\%) reached \code{RetryLimit} at least once.
+For NOrec, the corresponding figures were 97.20\%, 35.69 attempts, and 230,766 of 142,606,336 requests (0.162\%).
+SS-STM averaged 1.00002 attempts and no request reached \code{RetryLimit}.
+Of the 36 measured runs, MV failed to complete 29 and NOrec failed to complete two.
+All nine implementations completed the run in only five repetitions.
+This left seven pairs for MV and 34 for NOrec in the comparisons with SS-STM in Table~\ref{tab:relative}.
+
+The box plots in Fig.~\ref{fig:latency} do not show how requests above the upper whisker affect latency statistics.
+For example, on K-means with 2PLSF, the upper whisker reached 2.81\,$\mu$s, p99 reached 3.27\,ms, and the mean was 135.43\,$\mu$s.
+Across the 36 completed runs, 1.30\% of requests reached \code{RetryLimit}.
+
+\subsubsection{Task completion time as the worker count varies}
+\label{sec:scaling}
+
+Experiment~2 compares the five implementations both at a common worker count and at the best measured worker count for each implementation.
+For each implementation, let $T_p$ denote the median task completion time with $p$ workers.
+Using the same implementation with one worker as the baseline, we define speedup as $S_p=T_1/T_p$
+and parallel efficiency as $E_p=S_p/p$.
+All 36 runs completed under each of the 160 conditions.
+
+Fig.~\ref{fig:scaling} shows how task completion time for SS-STM and Mutex changed as the worker count increased from one to three, five, and seven.
+
+\figdata{2}{scaling}{Task completion time (ms) for SS-STM and Mutex.
+Each application has its own upper limit on the vertical axis.
+Points mark the median of 36 runs and vertical bars span the first to third quartiles.
+Individual transaction timing was disabled.}
+
+With one worker, Mutex had a lower median completion time than SS-STM on all eight applications in Fig.~\ref{fig:scaling}.
+With seven workers, SS-STM finished sooner in all 36 pairs on each of the six applications other than K-means and Labyrinth.
+These were exactly the six applications on which SS-STM had a lower mean transaction latency than Mutex in Experiment~1.
+
+Table~\ref{tab:completion} gives the median task completion time $T_7$ for all five implementations.
+We selected TL2, DCTL, and DCOTL to join SS-STM and Mutex based on transaction latency across all eight applications.
+Although 2PLSF had the lowest median latency among the eight STMs on Vacation in Experiment~1,
+we did not measure its completion time in Experiment~2.
+
+\columnresulttable{completion}{Median task completion time (ms) with seven workers. The lowest median in each row is in bold.}{3pt}
+
+Among the four STMs in Table~\ref{tab:completion}, SS-STM had the lowest $T_7$ on five of eight applications.
+On Intruder, K-means, Vacation, and Yada, SS-STM finished sooner in all 36 pairs against each of the other three STMs.
+Relative to the STM with the second-lowest $T_7$ on each application, SS-STM reduced completion time
+by 68.0\%, 43.6\%, 8.6\%, and 18.0\%, respectively, based on unrounded medians.
+On K-means, SS-STM finished ahead of Mutex in only one of the 36 pairs.
+
+On the fifth application, Bayes, $T_7$ was 0.05\% lower for SS-STM than for TL2.
+The first and third quartiles of the paired completion time ratio (TL2/SS-STM) were 0.999 and 1.002.
+SS-STM finished sooner in 23 of the 36 pairs.
+On the remaining three applications, the STMs with the lowest $T_7$ were DCTL on Genome, TL2 on Labyrinth, and DCOTL on SSCA2.
+
+SSCA2 illustrates how a larger speedup can coincide with a longer completion time.
+SS-STM achieved its largest $S_7$ across the eight applications on SSCA2, at $6.86\times$ (98.1\% parallel efficiency),
+exceeding DCOTL's $6.11\times$.
+The single-worker medians $T_1$ were 7.40\,s for SS-STM and 5.26\,s for DCOTL.
+Even with seven workers, DCOTL finished sooner in all 36 pairs.
+SS-STM's parallel efficiency exceeded 100\% on SSCA2 with three and five workers. We could not determine why.
+
+Of the 32 combinations of four STMs and eight applications, 27 had their lowest median completion time with seven workers.
+The exceptions were TL2 on Genome (three workers) and all four STMs on Intruder (one worker for DCTL and three for the others).
+
+Across all five implementations including Mutex, SS-STM had the lowest $T_7$ on Bayes, Intruder, Vacation, and Yada.
+Choosing the worker count that minimized $T_p$ among the four tested counts for each implementation and application
+reversed the ranking of SS-STM and Mutex on Intruder.
+The median was 845.93\,ms for SS-STM with three workers and 584.85\,ms for Mutex with one.
+Under this comparison, SS-STM had the lowest median on three applications (Bayes, Vacation, and Yada),
+Mutex on four (Genome, Intruder, K-means, and Labyrinth), and DCOTL on one (SSCA2).

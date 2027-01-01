@@ -482,17 +482,17 @@ def vg_tables(main, pairs, details, *, english=False):
                                       for q in ("q1", "median", "q3"))])
     if english:
         return {
-            "vgtimes": tabular(["Workers", "STM", "Layout", "Runs", "Median", "Mean", "p95", "p99",
+            "vgtimes": tabular(["Workers", "STM", "Versioning", "Runs", "Median", "Mean", "p95", "p99",
                                 "Runs", "Median (s)", "Aborts", "Attempts", r"Conflicts (\%)"],
                                times, left=3, groups=3,
-                               bands=((5, r"Transaction time ($\mu$s)"), (5, "Task measurements"))),
+                               bands=((5, r"Transaction latency ($\mu$s)"), (5, "Task measurements"))),
             "vgpairs": tabular(["STM", "Timing", "RLAR", "VG", "Fewer", "Equal", "More",
                                 "$n$", "p25", "p50", "p75", "p25", "p50", "p75"],
                                matched, left=2, groups=2,
                                bands=((2, "Aborts/request"), (3, "Pairs"), (4, "Aborts (VG/RLAR)"),
                                       (3, "Attempts (VG/RLAR)"))),
-            "vgcosts": tabular(["STM", "Layout", "Lock", "Clock", "Rechecks", "Read", "Validation",
-                                "Write", "Clock"], costs, left=2, groups=3,
+            "vgcosts": tabular(["STM", "Versioning", "Lock", "Clock", "Rechecks", "Read", "Validation",
+                                "Write lock", "Clock"], costs, left=2, groups=3,
                                bands=((2, "CAS attempts"), (1, "Versions"), (4, "Conflict aborts"))),
         }
     return {

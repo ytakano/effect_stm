@@ -1,8 +1,8 @@
 \begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lllrrrrrrrrrr@{}}
 \toprule
- &  &  & \multicolumn{5}{c}{Transaction time ($\mu$s)} & \multicolumn{5}{c}{Task measurements} \\
+ &  &  & \multicolumn{5}{c}{Transaction latency ($\mu$s)} & \multicolumn{5}{c}{Task measurements} \\
 \cmidrule(lr){4-8}\cmidrule(lr){9-13}
-Workers & STM & Layout & Runs & Median & Mean & p95 & p99 & Runs & Median (s) & Aborts & Attempts & Conflicts (\%) \\
+Workers & STM & Versioning & Runs & Median & Mean & p95 & p99 & Runs & Median (s) & Aborts & Attempts & Conflicts (\%) \\
 \midrule
 7 & SS-STM & Per cell & 36 & 1.382 & 1.390 & 3.116 & 5.496 & 36 & 1.210 & 4.734 & 5.734 & 82.56 \\
  &  & RLAR & 36 & 0.691 & 0.742 & 1.754 & 3.364 & 36 & 0.714 & 2.761 & 3.761 & 73.41 \\

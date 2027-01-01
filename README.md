@@ -146,6 +146,7 @@ Linux の短縮試験では、[既存3方式の120行](bench/smoke.toml)、[全7
 HX90 で STAMP 全8アプリの最大規模の入力を最後まで処理し、取引ごとの時間とタスク完了時間を
 別々に測定しました。7ワーカーでは SS-STM の
 完了時間の中央値が8本中6本で単一の Mutex を下回りました。
+[英語版 PDF](paper/en/main.pdf) と [IEEE カンファレンス形式の LaTeX 原稿・arXiv 用アーカイブの作成手順](paper/en/README.md) も収録しています。
 [集計データと図表の再生成](paper/ja/README.md)、[未完了と時計検査の内訳](paper/ja/data/study/README.md)、
 [移植内容と測定手順](bench/paper/README.md)を参照してください。
 別資料の[適応的な要求委譲の評価](bench/paper/delegation.md)では、7ワーカーで委譲先の選び方と競合率、完了時間の関係を調べました。
