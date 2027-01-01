@@ -1,4 +1,6 @@
-# Rust 向け STM ライブラリ EffectSTM の設計と評価
+# EffectSTM：効果を制御する取引 DSL と STM アルゴリズムの協調設計
+
+― 静的解析に基づく版の先読みと自動版共有 ―
 
 [日本語原稿の PDF](main.pdf)、[LaTeX ソース](main.tex)、[再現用資料](#再現用資料)を収録する。
 実験の定義は [評価計画](../../plan/paper_eval.md)、

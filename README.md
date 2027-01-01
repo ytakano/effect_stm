@@ -141,7 +141,7 @@ Linux の短縮試験では、[既存3方式の120行](bench/smoke.toml)、[全7
 終了理由、最終状態を確認できます。[共有状態 DSL の検証記録](docs/shared_validation.md)には、新旧 API の
 資源差と短縮試験の結果を掲載しています。固定9負荷は回帰検査に使います。
 
-**[Rust 向け STM ライブラリ EffectSTM の設計と評価（日本語 PDF）](paper/ja/main.pdf)** では、
+**[EffectSTM：効果を制御する取引 DSL と STM アルゴリズムの協調設計（日本語 PDF）](paper/ja/main.pdf)** では、
 取引の効果を制限する DSL、版の先読みを活用する SS-STM、全取引の書込みを解析する自動版共有を説明します。
 HX90 で STAMP 全8アプリの最大規模の入力を最後まで処理し、取引ごとの時間とタスク完了時間を
 別々に測定しました。7ワーカーでは SS-STM の
