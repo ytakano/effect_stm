@@ -223,15 +223,30 @@ impl Builder<'_> {
         // Reuse a whole single-word write's immutable source in the same block.
         // A branch or loop that may update this local ends the equivalence.
         if field.is_none() && ty.words(self.store.definitions()) == Some(1) {
-            for step in self.code.iter().rev() {
+            for (distance, step) in self.code.iter().rev().enumerate() {
                 match *step {
+                    Step::LocalRead {
+                        local: source,
+                        field: None,
+                    } if source == local => {
+                        return Ok(self.types.len() - distance - 1);
+                    }
                     Step::LocalWrite {
                         local: dst,
-                        field: None,
+                        field,
                         value,
-                    } if dst == local => return Ok(value),
-                    _ if stm_ir::containers::written_locals(std::slice::from_ref(step))
-                        .contains(&local) =>
+                    } if dst == local => {
+                        if field.is_none() {
+                            return Ok(value);
+                        }
+                        break;
+                    }
+                    Step::If { .. }
+                    | Step::Repeat { .. }
+                    | Step::Match { .. }
+                    | Step::OrElse { .. }
+                        if stm_ir::containers::written_locals(std::slice::from_ref(step))
+                            .contains(&local) =>
                     {
                         break;
                     }

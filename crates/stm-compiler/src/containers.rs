@@ -383,7 +383,6 @@ struct Builder<'a> {
     active: Vec<Ident>,
     constants: Vec<ConstantValue>,
     loop_depth: usize,
-    legacy_count: usize,
     can_break: bool,
     in_alternative: bool,
     fields: &'a HashMap<Ident, usize>,
@@ -417,7 +416,6 @@ impl<'a> Builder<'a> {
             active: Vec::new(),
             constants: Vec::new(),
             loop_depth: 0,
-            legacy_count: 0,
             can_break: false,
             in_alternative: false,
             store,
@@ -727,7 +725,7 @@ impl<'a> Builder<'a> {
             let block = braced!(arm in body);
             self.bounds = entry;
             let result = if self.helpers.is_some() {
-                self.shared_block(&arm, depth, control::Block::Arm, None)?
+                self.shared_block(&arm, depth, control::Block::Arm)?
                     .yield_type()
             } else {
                 self.block(&arm, depth)?

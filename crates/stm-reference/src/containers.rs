@@ -922,21 +922,6 @@ impl<'a> Model<'a> {
         regs: &mut Vec<(Ty, Value)>,
         scope: Scope,
     ) -> std::result::Result<Exit, BodyExit<Failure>> {
-        let outer = self.variables.len();
-        let result = self.execute_block(signature, code, inputs, observer, regs, scope);
-        self.variables.truncate(outer);
-        result
-    }
-
-    fn execute_block(
-        &mut self,
-        signature: &[Ty],
-        code: &[Step],
-        inputs: &[Value],
-        observer: &mut impl Observer,
-        regs: &mut Vec<(Ty, Value)>,
-        scope: Scope,
-    ) -> std::result::Result<Exit, BodyExit<Failure>> {
         if scope.depth >= MAX_EXPRESSION_DEPTH {
             return Err(Failure::Invalid.into());
         }
@@ -951,7 +936,6 @@ impl<'a> Model<'a> {
                 step,
                 Step::Param(_)
                     | Step::LocalDecl(_)
-                    | Step::LegacyInit { .. }
                     | Step::LocalInit { .. }
                     | Step::LocalRead { .. }
                     | Step::LocalWrite { .. }
@@ -982,17 +966,6 @@ impl<'a> Model<'a> {
                         observer.tick()?;
                     }
                     self.scratch = locals.iter().map(Scratch::new).collect();
-                    unit
-                }
-                Step::LegacyInit { local, value } => {
-                    let initial = reg(*value)?;
-                    if self.schema.shared_layout().is_none()
-                        || *local != self.variables.len()
-                        || initial.0 != WORD
-                    {
-                        return Err(Failure::Invalid.into());
-                    }
-                    self.variables.push(initial.clone());
                     unit
                 }
                 Step::LocalInit { local, ty, value } => {
@@ -1183,10 +1156,7 @@ impl<'a> Model<'a> {
                     }
                     unit
                 }
-                Step::Repeat { count, limit, body }
-                | Step::RepeatCarry {
-                    count, limit, body, ..
-                } => {
+                Step::Repeat { count, limit, body } => {
                     if scope.loop_depth >= stm_ir::repeat::MAX_DEPTH
                         || self.schema.shared_layout().is_none()
                         || !(1..=stm_ir::repeat::MAX_ITERATIONS).contains(limit)
@@ -1198,10 +1168,6 @@ impl<'a> Model<'a> {
                         return Err(Failure::Stm(Fault::OutOfBounds).into());
                     }
                     let base = regs.len();
-                    let mut carry = match step.carry() {
-                        Some((initial, next)) => Some((reg(initial)?.1.word()?, next)),
-                        None => None,
-                    };
                     let nested = Scope {
                         loop_depth: scope.loop_depth + 1,
                         can_break: true,
@@ -1209,14 +1175,8 @@ impl<'a> Model<'a> {
                     };
                     for i in 0..count {
                         observer.tick()?;
-                        if let Some((current, _)) = carry {
-                            regs.push((WORD, Value::U32(current)));
-                        }
                         regs.push((WORD, Value::U32(i)));
                         let exit = self.block(signature, body, inputs, observer, regs, nested)?;
-                        if let (Exit::Continue, Some((current, next))) = (&exit, &mut carry) {
-                            *current = regs.get(*next).ok_or(Failure::Invalid)?.1.word()?;
-                        }
                         regs.truncate(base);
                         match exit {
                             Exit::Continue => {}
@@ -1224,7 +1184,7 @@ impl<'a> Model<'a> {
                             _ => return Ok(exit),
                         }
                     }
-                    carry.map_or(unit, |(value, _)| (WORD, Value::U32(value)))
+                    unit
                 }
                 Step::BreakIf(condition) => {
                     if !scope.can_break {

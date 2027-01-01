@@ -74,10 +74,7 @@ fn operations_are_lexical_and_cannot_be_aliased_or_rolled_back() {
     for (statement, message) in [
         ("let q=i; i", "duplicate"),
         ("for s in 0..bounded(i,2) {q.clear();} i", "duplicate"),
-        (
-            "let mut q=i; for j in 0..bounded(i,2) {q=j;} q",
-            "duplicate",
-        ),
+        ("let q=i; q", "duplicate"),
         ("q", "cannot be used as a value"),
         ("helper(q)", "cannot be used as a value"),
         ("write(x,s); i", "cannot be used as a value"),
@@ -200,35 +197,12 @@ fn value_declarations_are_typed_and_separate_from_scratch() {
 }
 
 #[test]
-fn legacy_loop_and_local_have_identical_bounds_and_hash() {
-    let body = "for j in 0..bounded(i,4) { n=n+j; } n";
-    for scratch in [false, true] {
-        let (legacy, unified) = if scratch {
-            (
-                "local { q:Queue<u32,4> } let mut n=0;",
-                "local { q:Queue<u32,4>, n:u32=0 }",
-            )
-        } else {
-            ("let mut n=0;", "local { n:u32=0 }")
-        };
-        let check = |prefix| {
-            let m = parsed(&format!("{prefix} {body}"));
-            let tx = &m.transactions[0];
-            assert!(
-                tx.code
-                    .iter()
-                    .any(|s| matches!(s, stm_ir::containers::Step::Repeat { .. }))
-            );
-            let b = tx.bounds;
-            (
-                tx.program_hash(&m.store),
-                tx.local_words,
-                b.temp_words,
-                b.reads,
-                b.writes,
-                b.ticks,
-            )
-        };
-        assert_eq!(check(legacy), check(unified));
-    }
+fn diagnose_old_mutable_bindings_and_non_local_assignment() {
+    reject(
+        "let mut a=0; for j in 0..bounded(i,4){a=a+j;} a",
+        "local { name: Type = value }",
+    );
+    reject("let a=0; a=i; a", "only a local value");
+    reject("local {a:u32=0} a.n=0; a", "expected a struct");
+    parsed("local {a:u32=i} a=2; let saved=a; a=3; a=saved; a");
 }

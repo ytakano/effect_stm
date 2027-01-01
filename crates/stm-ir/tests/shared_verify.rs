@@ -521,73 +521,75 @@ fn retained_loops_confine_the_index_and_reject_invalid_operands() {
 }
 
 #[test]
-fn repeated_carries_verify_the_initial_value_back_edge_and_break_target() {
+fn nested_repeats_use_lexical_indices_and_preserve_outer_local_types() {
     let s = store();
-    let carry = |initial, next, body| RepeatCarry {
+    let repeat = |body| Repeat {
         count: 0,
         limit: 3,
-        initial,
-        next,
         body,
     };
-    let verify =
-        |step, result| s.verify_shared(&[U, B], U, &[Param(0), Param(1), step, Return(result)]);
-    // Outer carry and index are 2,3. Inner carry and index are 4,5.
-    let nested = |limit| {
-        carry(
-            0,
-            4,
-            vec![RepeatCarry {
-                count: 2,
-                limit,
-                initial: 3,
-                next: 7,
-                body: vec![
-                    BreakIf(1),
-                    call(3, Method::Read, &[]),
-                    call(3, Method::Write, &[7]),
-                ],
-            }],
+    let verify = |step, result| {
+        s.verify_shared(
+            &[U, B],
+            U,
+            &[
+                Param(0),
+                Param(1),
+                LocalInit {
+                    local: 0,
+                    ty: U,
+                    value: 0,
+                },
+                step,
+                LocalRead {
+                    local: 0,
+                    field: None,
+                },
+                Return(result),
+            ],
         )
     };
-    let bound = verify(nested(2), 2).unwrap();
+    // Outer and inner indices are registers 3 and 4.
+    let nested = |limit| {
+        repeat(vec![Repeat {
+            count: 3,
+            limit,
+            body: vec![
+                BreakIf(1),
+                call(3, Method::Read, &[]),
+                LocalWrite {
+                    local: 0,
+                    field: None,
+                    value: 6,
+                },
+                call(3, Method::Write, &[6]),
+            ],
+        }])
+    };
+    let bound = verify(nested(2), 4).unwrap();
     assert_eq!((bound.ticks, bound.reads, bound.writes), (44, 6, 6));
     assert_eq!(
         bound.temp_words,
-        verify(nested(32768), 2).unwrap().temp_words
+        verify(nested(32768), 4).unwrap().temp_words
     );
     for invalid in [
         BreakIf(1),
-        carry(1, 2, vec![]),
-        carry(2, 2, vec![]),
-        carry(0, 1, vec![]),
-        carry(0, usize::MAX, vec![]),
-        carry(0, 4, vec![BreakIf(1)]),
-        carry(0, 4, vec![index(0, 3), call(0, Method::Read, &[4])]),
-        carry(0, 2, vec![BreakIf(2)]),
-        carry(0, 2, vec![BreakIf(4)]),
-        carry(
-            0,
-            2,
-            vec![Inline {
-                body: vec![BreakIf(1), Return(2)],
-                output: U,
-            }],
-        ),
-        carry(
-            0,
-            2,
-            vec![OrElse {
-                left: vec![BreakIf(1), Yield(2)],
-                right: vec![Retry],
-                output: Some(U),
-            }],
-        ),
-        carry(0, 2, vec![nested(2)]),
+        repeat(vec![BreakIf(3)]),
+        repeat(vec![BreakIf(4)]),
+        repeat(vec![Inline {
+            body: vec![BreakIf(1), Return(3)],
+            output: U,
+        }]),
+        repeat(vec![OrElse {
+            left: vec![BreakIf(1), Yield(3)],
+            right: vec![Retry],
+            output: Some(U),
+        }]),
+        repeat(vec![nested(2)]),
     ] {
         assert!(verify(invalid, 0).is_none());
     }
-    for leaked in 3..=7 {
+    for leaked in [3, 5, 6, 7] {
         assert!(verify(nested(1), leaked).is_none());
     }
 }
@@ -597,13 +599,11 @@ fn a_break_reaches_the_suffix_even_if_the_back_edge_is_unreachable() {
     let code = [
         Param(0),
         Param(1),
-        RepeatCarry {
+        Repeat {
             count: 0,
             limit: 32768,
-            initial: 0,
-            next: 6,
             body: vec![
-                call(3, Method::Write, &[2]),
+                call(3, Method::Write, &[0]),
                 BreakIf(1),
                 Inline {
                     body: vec![Retry],
@@ -611,8 +611,8 @@ fn a_break_reaches_the_suffix_even_if_the_back_edge_is_unreachable() {
                 },
             ],
         },
-        call(3, Method::Write, &[2]),
-        Return(2),
+        call(3, Method::Write, &[0]),
+        Return(0),
     ];
     let cost = store().verify_shared(&[U, B], U, &code).unwrap();
     assert_eq!((cost.ticks, cost.writes), (8, 2));

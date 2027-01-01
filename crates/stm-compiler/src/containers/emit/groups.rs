@@ -220,26 +220,16 @@ impl Analysis {
                     }
                     Ty::Unit
                 }
-                Step::Repeat { ref body, .. } | Step::RepeatCarry { ref body, .. } => {
-                    // The carry need not equal its initializer or its value
-                    // at loop exit. Neither it nor the index is constant.
-                    let outer = self.types.len();
-                    let carried = step.carry().is_some();
-                    for _ in 0..=usize::from(carried) {
-                        let fresh = self.fresh();
-                        self.numbers.push(fresh);
-                        self.types.push(Ty::Value(Type::U32));
-                        self.constants.push(ConstantValue::Unknown);
-                    }
+                Step::Repeat { ref body, .. } => {
+                    let index = self.fresh();
+                    self.numbers.push(index);
+                    self.types.push(Ty::Value(Type::U32));
+                    self.constants.push(ConstantValue::Unknown);
                     self.isolated(store, body);
-                    self.numbers.truncate(outer);
-                    self.types.truncate(outer);
-                    self.constants.truncate(outer);
-                    if carried {
-                        Ty::Value(Type::U32)
-                    } else {
-                        Ty::Unit
-                    }
+                    self.numbers.pop();
+                    self.types.pop();
+                    self.constants.pop();
+                    Ty::Unit
                 }
                 Step::Inline { ref body, output } => {
                     // The helper's prefix always runs. Its suffix need
@@ -319,7 +309,6 @@ impl Analysis {
                 | Step::Index { .. }
                 | Step::Return(_)
                 | Step::LocalDecl(_)
-                | Step::LegacyInit { .. }
                 | Step::LocalInit { .. }
                 | Step::LocalRead { .. }
                 | Step::LocalWrite { .. }

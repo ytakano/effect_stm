@@ -50,15 +50,6 @@ impl ContainerHash {
                 self.write_str(", ")?;
             }
             match step {
-                // Identical u32 bindings at the same position execute alike.
-                Step::LegacyInit { local, value } => {
-                    let init = Step::LocalInit {
-                        local: *local,
-                        ty: Ty::Value(Type::U32),
-                        value: *value,
-                    };
-                    write!(self, "v2/{init:?}")?;
-                }
                 // Version only the new instructions, including nested ones.
                 Step::LocalInit { .. }
                 | Step::LocalRead { .. }
@@ -83,20 +74,6 @@ impl ContainerHash {
                 }
                 Step::Repeat { count, limit, body } => {
                     write!(self, "Repeat {{ count: {count}, limit: {limit}, body: ")?;
-                    self.steps(body)?;
-                    self.write_str(" }")?;
-                }
-                Step::RepeatCarry {
-                    count,
-                    limit,
-                    initial,
-                    next,
-                    body,
-                } => {
-                    write!(
-                        self,
-                        "RepeatCarry {{ count: {count}, limit: {limit}, initial: {initial}, next: {next}, body: "
-                    )?;
                     self.steps(body)?;
                     self.write_str(" }")?;
                 }

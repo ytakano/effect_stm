@@ -482,14 +482,33 @@ fn bounded_loop_charges_each_index_and_rejects_forged_nesting() {
         Param(0),
         Param(1),
         word(9),
-        Step::RepeatCarry {
+        Step::LocalInit {
+            local: 0,
+            ty: WORD,
+            value: 2,
+        },
+        Step::Repeat {
             count: 0,
             limit: 3,
-            initial: 2,
-            next: 6,
-            body: vec![Step::BreakIf(1), Step::Binary(Binary::Add, 3, 4)],
+            body: vec![
+                Step::BreakIf(1),
+                Step::LocalRead {
+                    local: 0,
+                    field: None,
+                },
+                Step::Binary(Binary::Add, 6, 4),
+                Step::LocalWrite {
+                    local: 0,
+                    field: None,
+                    value: 7,
+                },
+            ],
         },
-        Return(3),
+        Step::LocalRead {
+            local: 0,
+            field: None,
+        },
+        Return(5),
     ];
     for (n, stop, expected, ticks) in [(0, false, 9, 3), (3, true, 9, 5), (3, false, 12, 12)] {
         let mut meter = Meter(0);

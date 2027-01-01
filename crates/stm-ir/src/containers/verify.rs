@@ -53,10 +53,7 @@ impl ConstantValue {
             && !body.iter().any(|s| {
                 matches!(
                     s,
-                    Step::If { .. }
-                        | Step::Match { .. }
-                        | Step::Repeat { .. }
-                        | Step::RepeatCarry { .. }
+                    Step::If { .. } | Step::Match { .. } | Step::Repeat { .. }
                 )
             })
         {
@@ -211,7 +208,7 @@ enum Scope {
     Function,
     Branch,
     Arm(Option<Ty>),
-    Iteration(Option<usize>),
+    Iteration,
 }
 
 enum Flow {
@@ -344,7 +341,6 @@ impl Verifier<'_> {
         // The source and every later immutable snapshot are charged separately.
         let storage = match *step {
             Step::LocalInit { ty, .. } => ty,
-            Step::LegacyInit { .. } => WORD,
             _ => ty,
         };
         let words = storage.words(&self.store.definitions)?;
@@ -455,7 +451,6 @@ impl Verifier<'_> {
         &mut self,
         body: &[Step],
         limit: u32,
-        next: Option<usize>,
         mut entry: Path,
         frame: &mut Frame,
         depth: usize,
@@ -482,7 +477,7 @@ impl Verifier<'_> {
             ..Bounds::default()
         }));
         let Flow::Continue(mut normal) =
-            self.block(body, start, &mut iteration, Scope::Iteration(next), depth)?
+            self.block(body, start, &mut iteration, Scope::Iteration, depth)?
         else {
             return None;
         };
@@ -531,7 +526,6 @@ impl Verifier<'_> {
         }
         self.instructions += code.len();
         let base = self.types.len();
-        let local_base = self.value_locals.len();
         let mut indices = vec![];
         let mut flow = None;
         let mut prefix = matches!(scope, Scope::Function);
@@ -554,7 +548,6 @@ impl Verifier<'_> {
                 step,
                 Step::Call(..)
                     | Step::LocalInit { .. }
-                    | Step::LegacyInit { .. }
                     | Step::LocalRead { .. }
                     | Step::LocalWrite { .. }
             ) {
@@ -566,15 +559,6 @@ impl Verifier<'_> {
             let mut inline = None;
             let ty = match *step {
                 Step::Param(_) | Step::LocalDecl(_) => return None,
-                Step::LegacyInit { local, value } => {
-                    self.store.shared_layout()?;
-                    if local != self.value_locals.len() {
-                        return None;
-                    }
-                    self.expect(value, WORD)?;
-                    self.value_locals.push(WORD);
-                    Ty::Unit
-                }
                 Step::LocalInit { local, ty, value } => {
                     self.store.shared_layout()?;
                     if !prefix || local != self.value_locals.len() {
@@ -670,31 +654,15 @@ impl Verifier<'_> {
                     count,
                     limit,
                     ref body,
-                }
-                | Step::RepeatCarry {
-                    count,
-                    limit,
-                    ref body,
-                    ..
                 } => {
                     self.expect(count, WORD)?;
                     let base = self.types.len();
-                    let next = if let Some((initial, next)) = step.carry() {
-                        self.expect(initial, WORD)?;
-                        // The result slot, charged below, also holds the
-                        // current carry. It is not a constant in the body.
-                        self.types.push(WORD);
-                        self.constants.push(ConstantValue::Unknown);
-                        Some(next)
-                    } else {
-                        None
-                    };
                     // Model the implicit index as a single, nonconstant word.
                     self.push(step, WORD, None)?;
-                    path = self.repeat(body, limit, next, path, frame, depth + 1)?;
+                    path = self.repeat(body, limit, path, frame, depth + 1)?;
                     self.types.truncate(base);
                     self.constants.truncate(base);
-                    if next.is_some() { WORD } else { Ty::Unit }
+                    Ty::Unit
                 }
                 Step::BreakIf(condition) => {
                     self.expect(condition, BOOL)?;
@@ -815,15 +783,11 @@ impl Verifier<'_> {
         if matches!(scope, Scope::Function) {
             frame.constant = ConstantValue::returned(code, &self.constants);
         }
-        if let Scope::Iteration(Some(next)) = scope {
-            self.expect(next, WORD)?;
-        }
         self.types.truncate(base);
         self.constants.truncate(base);
-        self.value_locals.truncate(local_base);
         match (flow, scope) {
             (Some(flow), _) => Some(flow),
-            (None, Scope::Branch | Scope::Iteration(_)) => Some(Flow::Continue(path)),
+            (None, Scope::Branch | Scope::Iteration) => Some(Flow::Continue(path)),
             _ => None,
         }
     }

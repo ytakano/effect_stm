@@ -23,9 +23,7 @@ pub fn written_locals(code: &[Step]) -> std::collections::BTreeSet<usize> {
                 Step::LocalWrite { local, .. } => {
                     written.insert(*local);
                 }
-                Step::If { body, .. }
-                | Step::Repeat { body, .. }
-                | Step::RepeatCarry { body, .. } => pending.push(body),
+                Step::If { body, .. } | Step::Repeat { body, .. } => pending.push(body),
                 Step::OrElse { left, right, .. } => {
                     pending.push(left);
                     pending.push(right);
@@ -507,11 +505,6 @@ pub enum Step {
         ty: Ty,
         value: usize,
     },
-    /// Compatibility binding for a u32 carry evaluated at loop entry.
-    LegacyInit {
-        local: usize,
-        value: usize,
-    },
     /// Snapshot a value into an immutable SSA result.
     LocalRead {
         local: usize,
@@ -562,16 +555,6 @@ pub enum Step {
         limit: u32,
         body: Vec<Step>,
     },
-    /// Extend the outer registers with the current u32 carry, then the
-    /// u32 index. Read initial outside the loop, next at body fallthrough.
-    /// The result reuses the carry register, even for zero iterations.
-    RepeatCarry {
-        count: usize,
-        limit: u32,
-        initial: usize,
-        next: usize,
-        body: Vec<Step>,
-    },
     /// Leave the innermost loop without taking its back edge.
     BreakIf(usize),
     /// End a conditional block and exit the innermost bounded loop.
@@ -603,14 +586,4 @@ pub enum Step {
     Abort(usize),
     Retry,
     Return(usize),
-}
-
-impl Step {
-    /// Source registers of the initial and next values of a retained carry.
-    pub fn carry(&self) -> Option<(usize, usize)> {
-        match *self {
-            Self::RepeatCarry { initial, next, .. } => Some((initial, next)),
-            _ => None,
-        }
-    }
 }
