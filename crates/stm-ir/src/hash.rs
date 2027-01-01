@@ -50,6 +50,18 @@ impl ContainerHash {
                 self.write_str(", ")?;
             }
             match step {
+                // Version only the new instructions, including nested ones.
+                Step::LocalDecl(locals) if locals.iter().any(|local| local.is_typed()) => {
+                    write!(self, "v2/{step:?}")?;
+                }
+                Step::LocalFill { .. }
+                | Step::LocalInit { .. }
+                | Step::LocalTransfer { .. }
+                | Step::LocalRead { .. }
+                | Step::LocalWrite { .. }
+                | Step::Break => {
+                    write!(self, "v2/{step:?}")?;
+                }
                 Step::Literal(Value::F32Bits(bits)) => {
                     self.write_str("Literal(F32Bits(")?;
                     self.0 = bits.to_le_bytes().into_iter().fold(self.0, append);
@@ -67,20 +79,6 @@ impl ContainerHash {
                 }
                 Step::Repeat { count, limit, body } => {
                     write!(self, "Repeat {{ count: {count}, limit: {limit}, body: ")?;
-                    self.steps(body)?;
-                    self.write_str(" }")?;
-                }
-                Step::RepeatCarry {
-                    count,
-                    limit,
-                    initial,
-                    next,
-                    body,
-                } => {
-                    write!(
-                        self,
-                        "RepeatCarry {{ count: {count}, limit: {limit}, initial: {initial}, next: {next}, body: "
-                    )?;
                     self.steps(body)?;
                     self.write_str(" }")?;
                 }

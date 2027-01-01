@@ -24,7 +24,7 @@ fixture! {
             sites: [u32; 18] = [0, 0, 0, 0, 0, 0, 7, 0, 0, 1, 7, 0, 7, 2, 7, 0, 0, 0],
         }
         pub transaction find_ancestor(end: u32, distance: u32) -> u32 {
-            let mut cursor = end;
+            local { cursor: u32 = end }
             for i in 0..bounded(distance, 32768) {
                 if cursor == 0 { break; }
                 cursor = read(prev[cursor]);
@@ -32,8 +32,8 @@ fixture! {
             cursor
         }
         pub transaction walk(end: u32, n: u32, stop: u32, early: u32, cancel: bool) -> u32 {
+            local { cursor: u32 = end }
             write(visits, end);
-            let mut cursor = end;
             for i in 0..bounded(n, 4) {
                 write(trace[i], cursor);
                 if i == stop { break; }
@@ -49,10 +49,10 @@ fixture! {
             read(degree[row])
         }
         pub transaction neighbors(end: u32, needle: u32) -> u32 {
-            let mut cursor = end;
+            local { cursor: u32 = end, pos: u32 = end }
             for i in 0..bounded(4, 4) {
                 let base = cursor * 3;
-                let mut pos = base;
+                pos = base;
                 for j in 0..bounded(count(cursor), 3) {
                     if read(sites[pos]) == needle { break; }
                     pos = base + j + 1;
@@ -67,7 +67,7 @@ fixture! {
             read(trace[i])
         }
         fn scan(start: u32, stop: u32) -> u32 {
-            let mut v = start;
+            local { v: u32 = start }
             for j in 0..bounded(2, 2) {
                 write(trace[start + j], v);
                 let saved = or_else({
@@ -81,8 +81,8 @@ fixture! {
             v
         }
         pub transaction restore(stop: u32, accept: bool) -> u32 {
+            local { total: u32 = 0 }
             or_else({
-                let mut total = 0;
                 for i in 0..bounded(2, 2) {
                     total = total + scan(i * 2, stop);
                 }
@@ -91,18 +91,18 @@ fixture! {
             }, { read(trace[0]) })
         }
         pub transaction mixed(n: u32) -> u32 {
-            let mut x = 0;
+            local { x: u32 = 0, y: u32 = 0, z: u32 = 0, w: u32 = 0 }
             for i in 0..2 {
-                let mut y = x;
+                y = x;
                 for j in 0..bounded(n, 2) {
                     if j == i { break; }
                     y = y + 1;
                 }
                 x = y;
             }
-            let mut z = x;
+            z = x;
             for k in 0..bounded(n, 2) {
-                let mut w = z;
+                w = z;
                 for l in 0..2 { w = w + k + l; }
                 if k == 1 { break; }
                 z = w;
@@ -110,7 +110,7 @@ fixture! {
             z
         }
         pub transaction sum(end: u32) -> u32 {
-            let mut cursor = end;
+            local { cursor: u32 = end }
             for i in 0..bounded(4, 4) {
                 if cursor == 0 { break; }
                 write(visits, read(visits) + cursor);
@@ -288,7 +288,7 @@ fn break_keeps_a_prefix_return_skips_the_suffix_and_abort_discards_both() {
 }
 
 #[test]
-fn neighbor_search_restarts_the_inner_index_carry_and_count_on_each_node() {
+fn neighbor_search_restarts_the_inner_index_local_and_count_on_each_node() {
     use chain::*;
     // Per node, count, degree and predecessor cost three reads, plus
     // three sites. The helper and the trace each write one word.
@@ -391,7 +391,7 @@ fn fixed_and_bounded_loops_nest_in_either_order() {
 }
 
 #[test]
-fn conflicts_restart_the_carry_and_discard_the_running_sum() {
+fn conflicts_restart_the_cursor_and_discard_the_running_sum() {
     use chain::*;
     use probe::{Event, Probe, TRACE};
     // Each fresh worker fails begin, the second write of the first body

@@ -649,6 +649,7 @@ struct Scope {
     depth: usize,
     loop_depth: usize,
     can_break: bool,
+    in_if: bool,
     in_helper: bool,
 }
 
@@ -667,6 +668,7 @@ pub struct Model<'a> {
     fields: Vec<Field>,
     // Only the unpublished copy holds local state.
     scratch: Vec<Scratch>,
+    variables: Vec<(Ty, Value)>,
     symbols: u64,
     published: u32,
 }
@@ -694,6 +696,7 @@ impl<'a> Model<'a> {
             fields,
             symbols: 0,
             scratch: Vec::new(),
+            variables: Vec::new(),
             published: schema
                 .shared_layout()
                 .map_or(0, |layout| layout.initial_segments),
@@ -903,6 +906,9 @@ impl<'a> Model<'a> {
         else {
             return Err(Failure::Invalid.into());
         };
+        if pending.scratch.iter().any(Scratch::unfilled) {
+            return Err(Failure::Invalid.into());
+        }
         if pending.scratch.iter().any(Scratch::pending) {
             return Err(Failure::Limit.into());
         }
@@ -924,11 +930,21 @@ impl<'a> Model<'a> {
         }
         let nested = Scope {
             depth: scope.depth + 1,
+            in_if: false,
             ..scope
         };
         let defs = self.schema.definitions();
-        for step in code {
-            if !matches!(step, Step::Param(_) | Step::LocalDecl(_)) {
+        for (pc, step) in code.iter().enumerate() {
+            if !matches!(
+                step,
+                Step::Param(_)
+                    | Step::LocalDecl(_)
+                    | Step::LocalFill { .. }
+                    | Step::LocalInit { .. }
+                    | Step::LocalTransfer { .. }
+                    | Step::LocalRead { .. }
+                    | Step::LocalWrite { .. }
+            ) {
                 observer.tick()?;
             }
             let reg = |i: usize| regs.get(i).ok_or(Failure::Invalid);
@@ -949,12 +965,64 @@ impl<'a> Model<'a> {
                     {
                         return Err(Failure::Invalid.into());
                     }
-                    let layout =
-                        stm_ir::containers::LocalLayout::checked(locals).ok_or(Failure::Invalid)?;
+                    let layout = stm_ir::containers::LocalLayout::checked(locals, defs)
+                        .ok_or(Failure::Invalid)?;
                     for _ in 0..layout.ticks {
                         observer.tick()?;
                     }
                     self.scratch = locals.iter().map(Scratch::new).collect();
+                    unit
+                }
+                Step::LocalFill { local, value } => {
+                    if scope.depth != 0
+                        || self.scratch.iter().position(Scratch::unfilled) != Some(*local)
+                    {
+                        return Err(Failure::Invalid.into());
+                    }
+                    self.scratch[*local].fill(reg(*value)?)?;
+                    unit
+                }
+                Step::LocalInit { local, ty, value } => {
+                    let initial = reg(*value)?;
+                    if self.schema.shared_layout().is_none()
+                        || *local != self.variables.len()
+                        || ty.local_target(None, defs).is_none()
+                        || initial.0 != *ty
+                    {
+                        return Err(Failure::Invalid.into());
+                    }
+                    local::transfer(*ty, defs, observer)?;
+                    self.variables.push(initial.clone());
+                    unit
+                }
+                Step::LocalTransfer { ty, value } => {
+                    if self.schema.shared_layout().is_none()
+                        || ty.local_target(None, defs).is_none()
+                        || ty.words(defs).is_none_or(|n| n <= 1)
+                        || reg(*value)?.0 != *ty
+                    {
+                        return Err(Failure::Invalid.into());
+                    }
+                    local::transfer(*ty, defs, observer)?;
+                    unit
+                }
+                Step::LocalRead { local, field } => {
+                    let (ty, value) = self.target(*local, *field)?;
+                    local::transfer(ty, defs, observer)?;
+                    (ty, value.clone())
+                }
+                Step::LocalWrite {
+                    local,
+                    field,
+                    value,
+                } => {
+                    let (ty, target) = self.target(*local, *field)?;
+                    let (source_ty, source) = reg(*value)?;
+                    if ty != *source_ty {
+                        return Err(Failure::Invalid.into());
+                    }
+                    local::transfer(ty, defs, observer)?;
+                    target.clone_from(source);
                     unit
                 }
                 Step::LocalSet {
@@ -965,10 +1033,12 @@ impl<'a> Model<'a> {
                     if scope.in_helper {
                         return Err(Failure::Invalid.into());
                     }
-                    self.scratch
-                        .get_mut(*local)
-                        .ok_or(Failure::Invalid)?
-                        .set(reg(*index)?.1.word()?, reg(*value)?.1.word()?)?;
+                    self.scratch.get_mut(*local).ok_or(Failure::Invalid)?.set(
+                        reg(*index)?.1.word()?,
+                        reg(*value)?,
+                        defs,
+                        observer,
+                    )?;
                     unit
                 }
                 Step::LocalOp {
@@ -979,11 +1049,11 @@ impl<'a> Model<'a> {
                     if scope.in_helper {
                         return Err(Failure::Invalid.into());
                     }
-                    let arg = operand.map(|i| reg(i)?.1.word()).transpose()?;
+                    let arg = operand.map(reg).transpose()?;
                     self.scratch
                         .get_mut(*local)
                         .ok_or(Failure::Invalid)?
-                        .apply(*method, arg)?
+                        .apply(*method, arg, defs, observer)?
                 }
                 Step::Literal(lit) => match *lit {
                     Literal::Constant(n) => (WORD, Value::U32(n)),
@@ -1101,6 +1171,10 @@ impl<'a> Model<'a> {
                 Step::If { condition, body } => {
                     if reg(*condition)?.1.boolean()? {
                         let base = regs.len();
+                        let nested = Scope {
+                            in_if: true,
+                            ..nested
+                        };
                         let exit = self.block(signature, body, inputs, observer, regs, nested)?;
                         regs.truncate(base);
                         if !matches!(exit, Exit::Continue) {
@@ -1109,10 +1183,7 @@ impl<'a> Model<'a> {
                     }
                     unit
                 }
-                Step::Repeat { count, limit, body }
-                | Step::RepeatCarry {
-                    count, limit, body, ..
-                } => {
+                Step::Repeat { count, limit, body } => {
                     if scope.loop_depth >= stm_ir::repeat::MAX_DEPTH
                         || self.schema.shared_layout().is_none()
                         || !(1..=stm_ir::repeat::MAX_ITERATIONS).contains(limit)
@@ -1124,10 +1195,6 @@ impl<'a> Model<'a> {
                         return Err(Failure::Stm(Fault::OutOfBounds).into());
                     }
                     let base = regs.len();
-                    let mut carry = match step.carry() {
-                        Some((initial, next)) => Some((reg(initial)?.1.word()?, next)),
-                        None => None,
-                    };
                     let nested = Scope {
                         loop_depth: scope.loop_depth + 1,
                         can_break: true,
@@ -1135,14 +1202,8 @@ impl<'a> Model<'a> {
                     };
                     for i in 0..count {
                         observer.tick()?;
-                        if let Some((current, _)) = carry {
-                            regs.push((WORD, Value::U32(current)));
-                        }
                         regs.push((WORD, Value::U32(i)));
                         let exit = self.block(signature, body, inputs, observer, regs, nested)?;
-                        if let (Exit::Continue, Some((current, next))) = (&exit, &mut carry) {
-                            *current = regs.get(*next).ok_or(Failure::Invalid)?.1.word()?;
-                        }
                         regs.truncate(base);
                         match exit {
                             Exit::Continue => {}
@@ -1150,7 +1211,7 @@ impl<'a> Model<'a> {
                             _ => return Ok(exit),
                         }
                     }
-                    carry.map_or(unit, |(value, _)| (WORD, Value::U32(value)))
+                    unit
                 }
                 Step::BreakIf(condition) => {
                     if !scope.can_break {
@@ -1161,6 +1222,12 @@ impl<'a> Model<'a> {
                     }
                     unit
                 }
+                Step::Break => {
+                    if !scope.can_break || !scope.in_if || pc + 1 != code.len() {
+                        return Err(Failure::Invalid.into());
+                    }
+                    return Ok(Exit::Break);
+                }
                 Step::Inline { body, output } => {
                     let base = regs.len();
                     let nested = Scope {
@@ -1168,9 +1235,11 @@ impl<'a> Model<'a> {
                         can_break: false,
                         ..nested
                     };
-                    let exit = self.block(signature, body, inputs, observer, regs, nested)?;
+                    let caller = std::mem::take(&mut self.variables);
+                    let exit = self.block(signature, body, inputs, observer, regs, nested);
+                    self.variables = caller;
                     regs.truncate(base);
-                    match exit {
+                    match exit? {
                         Exit::Return(ty, value) if ty == *output => (ty, value),
                         _ => return Err(Failure::Invalid.into()),
                     }
@@ -1184,6 +1253,7 @@ impl<'a> Model<'a> {
                         return Err(Failure::Invalid.into());
                     }
                     let base = regs.len();
+                    let saved = self.save_variables(left, right, observer)?;
                     let entry = self.fields.clone();
                     let nested = Scope {
                         can_break: false,
@@ -1194,6 +1264,7 @@ impl<'a> Model<'a> {
                     regs.truncate(base);
                     let selected = if matches!(result, Err(BodyExit::Retry)) {
                         self.fields.clone_from(&entry);
+                        self.restore_variables(&saved);
                         observer.branch(BranchEvent::RestoreLeft);
                         result = self.block(signature, right, inputs, observer, regs, nested);
                         regs.truncate(base);
@@ -1208,6 +1279,7 @@ impl<'a> Model<'a> {
                         }
                         Err(BodyExit::Retry) => {
                             self.fields = entry;
+                            self.restore_variables(&saved);
                             observer.branch(BranchEvent::RestoreRight);
                             return Err(BodyExit::Retry);
                         }

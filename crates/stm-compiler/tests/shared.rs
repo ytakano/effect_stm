@@ -171,8 +171,8 @@ fn helpers_and_branches_contribute_only_their_reachable_path_costs() {
         pub shared { a:[u64;4], b:[u32;6] }
         fn look(j:u32)->u32 { if j<3 {return cast::<u32>(read(a[j]));} read(b[j]) }
         pub transaction choose(p:bool,j:u32)->u32 {
+            local { n:u32=0 }
             if p { write(a[j],1u64); return look(j); }
-            let mut n=0;
             for k in 0..3 { n=n+read(b[k]); }
             n
         }
@@ -333,7 +333,7 @@ fn bounded_loops_are_retained_and_hash_their_limits_and_bodies() {
 }
 
 #[test]
-fn bounded_carries_are_lexical_and_require_one_final_assignment() {
+fn bounded_loops_and_mutable_values_respect_lexical_boundaries() {
     for body in [
         "if true { break; } i",
         "break; i",
@@ -342,17 +342,12 @@ fn bounded_carries_are_lexical_and_require_one_final_assignment() {
         "for j in 0..bounded(i,4) {if i {break;}} i",
         "for j in 0..bounded(i,4) {for k in 0..2 {if true {break;}}} i",
         "for j in 0..bounded(i,4) {or_else({if true {break;} 1}, {2});} i",
-        "let mut x=true; for j in 0..bounded(i,4) {x=false;} i",
-        "let mut x=0; for j in 0..bounded(i,4) {x=true;} i",
-        "let mut x=0; for j in 0..bounded(i,4) {i=j;} x",
-        "let mut x=0; for j in 0..bounded(i,4) {if true {x=j;}} x",
-        "let mut x=0; for j in 0..bounded(i,4) {if true {break;}} x",
-        "let mut x=0; for j in 0..bounded(i,4) {x=i; x=j;} x",
-        "let mut x=0; for j in 0..bounded(i,4) {x=i; write(a,j);} x",
-        "let mut x=0; for j in 0..bounded(i,4) {x=i;} x=i; x",
-        "let mut x=0; for j in 0..bounded(i,4) {for k in 0..bounded(i,2) {x=k;} x=j;} x",
-        "let mut x=0; for j in 0..bounded(i,4) {let mut y=x; for k in 0..bounded(i,2) {y=k;} x=k;} x",
-        "for j in 0..bounded(i,4) {let mut y=i; for k in 0..bounded(i,2) {y=k;}} y",
+        "local {x:u32=0} for j in 0..bounded(i,4) {x=true;} i",
+        "local {x:u32=0} for j in 0..bounded(i,4) {i=j;} x",
+        "local {x:u32=0} for j in 0..bounded(i,4) {j=x;} x",
+        "local {x:u32=0} for j in 0..bounded(i,4) {if true {x=j;break;x=0;}} x",
+        "local {x:u32=0} for j in 0..bounded(i,4) {for k in 0..bounded(i,2) {x=k;} x=k;} x",
+        "for j in 0..bounded(i,4) {local {y:u32=i} y=j;} i",
         "for j in 0..bounded(i,4) {for k in 0..bounded(i,2) {for l in 0..bounded(i,2) {}}} i",
         "for j in 0..bounded(i,32768) {for k in 0..bounded(i,32768) {write(a,i+j);}} i",
     ] {
@@ -361,10 +356,10 @@ fn bounded_carries_are_lexical_and_require_one_final_assignment() {
 }
 
 #[test]
-fn retained_carry_storage_and_generated_body_do_not_scale_with_the_limit() {
+fn local_storage_and_generated_body_do_not_scale_with_the_limit() {
     let source = module(
         "a:[u32;4]",
-        "let mut x=i; for j in 0..bounded(i,1) {
+        "local { x:u32=i } for j in 0..bounded(i,1) {
         if x==0 {break;} x=read(a[x]); } x",
     );
     let build = |source: &str| {

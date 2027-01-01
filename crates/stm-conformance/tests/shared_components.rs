@@ -109,3 +109,30 @@ fn shortest_paths_and_component_labels_include_isolates_and_full_capacity() {
     #[cfg(feature = "version-groups")]
     compare::<stm_backends::GroupedSsStm<search::__VersionGroups>>();
 }
+
+#[test]
+fn typed_frontier_distances_agree_with_all_pairs_shortest_paths() {
+    use stm_workloads::wide_search::*;
+    assert_eq!(LOCAL_WORDS, 2 + 3 * 8 + 1 + 2 * 8);
+    let mut cx = Context::<stm_backends::SsStm>::new();
+    for links in [
+        Initial::default().links,
+        [0; 8],
+        [255; 8],
+        [2, 4, 8, 16, 32, 64, 128, 0],
+    ] {
+        let db = Stm::with_initial(Initial { links }).unwrap();
+        for (start, ds) in shortest_paths(links).into_iter().enumerate() {
+            let reached = ds.into_iter().filter(|&x| x != u32::MAX);
+            let n = reached.clone().count() as u32;
+            let expected = reached.map(u64::from).sum::<u64>();
+            let run = |limit| sum::bind(&db, start as u32, limit).unwrap();
+            assert_eq!(
+                run(n - 1).run(&mut cx, policy()).result,
+                Err(Failure::Limit)
+            );
+            assert_eq!(run(n).run_metered(&mut cx, policy()).result, Ok(expected));
+            assert_eq!(run(8).run(&mut cx, policy()).result, Ok(expected));
+        }
+    }
+}

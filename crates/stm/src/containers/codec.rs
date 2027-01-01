@@ -47,11 +47,13 @@ macro_rules! integer {
     ($t:ty,$words:literal) => {
         impl Codec for $t {
             const WORDS: usize = $words;
+            #[inline]
             fn encode(self, out: &mut [u32]) {
                 for (i, w) in out.iter_mut().enumerate() {
                     *w = ((self as u64) >> (32 * i)) as u32;
                 }
             }
+            #[inline]
             fn decode(input: &[u32]) -> Result<Self> {
                 if input.len() != Self::WORDS {
                     return Err(Failure::Invalid);

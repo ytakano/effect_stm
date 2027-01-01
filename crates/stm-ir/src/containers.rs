@@ -10,6 +10,32 @@ pub use crate::hash::container_program_hash as program_hash;
 pub use shared::{Shared, SharedLayout};
 pub use verify::{BRANCH_FRAME_WORDS, ConstantValue, Emission};
 
+/// Values this block may change, including field writes and nested branches.
+/// Inlined functions have a separate namespace and cannot mutate caller locals.
+pub fn written_locals(code: &[Step]) -> std::collections::BTreeSet<usize> {
+    // An alternative needs its snapshot before either arm is verified.
+    // Even a malformed, deeply nested input must not recurse on the host stack.
+    let mut written = std::collections::BTreeSet::new();
+    let mut pending = vec![code];
+    while let Some(code) = pending.pop() {
+        for step in code {
+            match step {
+                Step::LocalWrite { local, .. } => {
+                    written.insert(*local);
+                }
+                Step::If { body, .. } | Step::Repeat { body, .. } => pending.push(body),
+                Step::OrElse { left, right, .. } => {
+                    pending.push(left);
+                    pending.push(right);
+                }
+                Step::Match { arms, .. } => pending.extend(arms.iter().map(Vec::as_slice)),
+                _ => {}
+            }
+        }
+    }
+    written
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ty {
     Value(Type),
@@ -28,6 +54,22 @@ pub fn scalar_words(t: Type) -> u32 {
 }
 
 impl Ty {
+    /// Type of a whole mutable value or one of its structure fields.
+    /// Excludes container-specific types and all internal reference types.
+    pub fn local_target(self, field: Option<usize>, defs: &Definitions) -> Option<Ty> {
+        if !defs.is_valid() || !matches!(self, Self::Value(_)) {
+            return None;
+        }
+        self.words(defs)?;
+        match (self, field) {
+            (ty, None) => Some(ty),
+            (Self::Value(Type::Struct(id)), Some(i)) => {
+                Some(Self::Value(defs.structure(id)?.fields.get(i)?.1))
+            }
+            _ => None,
+        }
+    }
+
     pub fn comparison(self, defs: &Definitions) -> Comparison {
         match self {
             Self::Value(t) => defs.comparison(t),
@@ -456,6 +498,34 @@ pub enum Step {
     Param(usize),
     /// The only legal position is immediately after all transaction parameters.
     LocalDecl(Vec<Local>),
+    /// Initialize an explicitly filled array from one evaluated element.
+    LocalFill {
+        local: usize,
+        value: usize,
+    },
+    /// Declare and initialize the next value in this function's pure prefix.
+    /// Value ordinals are independent of scratch and SSA register numbers.
+    LocalInit {
+        local: usize,
+        ty: Ty,
+        value: usize,
+    },
+    /// Transfer cost of a wide local already represented by an SSA value.
+    LocalTransfer {
+        ty: Ty,
+        value: usize,
+    },
+    /// Snapshot a value into an immutable SSA result.
+    LocalRead {
+        local: usize,
+        field: Option<usize>,
+    },
+    /// Replace a whole value or one field after evaluating the source.
+    LocalWrite {
+        local: usize,
+        field: Option<usize>,
+        value: usize,
+    },
     /// Local identifiers are declaration ordinals, independent of SSA registers.
     LocalOp {
         local: usize,
@@ -495,18 +565,10 @@ pub enum Step {
         limit: u32,
         body: Vec<Step>,
     },
-    /// Extend the outer registers with the current u32 carry, then the
-    /// u32 index. Read initial outside the loop, next at body fallthrough.
-    /// The result reuses the carry register, even for zero iterations.
-    RepeatCarry {
-        count: usize,
-        limit: u32,
-        initial: usize,
-        next: usize,
-        body: Vec<Step>,
-    },
     /// Leave the innermost loop without taking its back edge.
     BreakIf(usize),
+    /// End a conditional block and exit the innermost bounded loop.
+    Break,
     Inline {
         body: Vec<Step>,
         output: Ty,
@@ -534,14 +596,4 @@ pub enum Step {
     Abort(usize),
     Retry,
     Return(usize),
-}
-
-impl Step {
-    /// Source registers of the initial and next values of a retained carry.
-    pub fn carry(&self) -> Option<(usize, usize)> {
-        match *self {
-            Self::RepeatCarry { initial, next, .. } => Some((initial, next)),
-            _ => None,
-        }
-    }
 }

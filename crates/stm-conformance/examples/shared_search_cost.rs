@@ -15,10 +15,10 @@ macro_rules! graph {
             pub mod $name {
                 pub shared { edges: [u32; 4] = [10, 5, 10, 5] }
                 pub transaction traverse(start: u32) -> u32 {
-                    local { queue: Queue<u32, $n>, seen: BitSet<$n> }
+                    local { queue: Queue<u32, $n>, seen: BitSet<$n>, reached: u32 = start }
                     seen.insert(start);
                     queue.push_back(start);
-                    let mut reached = 0;
+                    reached = 0;
                     for i in 0..bounded(4, 4) {
                         if queue.is_empty() { break; }
                         let row = read(edges[queue.pop_front()]);

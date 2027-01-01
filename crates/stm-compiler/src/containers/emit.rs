@@ -471,6 +471,7 @@ fn call(store: &Store, op: Operation, operands: &[usize], access: WordAccess) ->
 struct Targets<'a> {
     helper: Option<&'a syn::Lifetime>,
     retry: Option<&'a syn::Lifetime>,
+    variables: &'a [Ty],
     level: usize,
 }
 
@@ -488,6 +489,7 @@ struct Metadata<'a> {
     access: WordAccess,
     arithmetic: std::vec::IntoIter<Ty>,
     branch_writes: std::slice::Iter<'a, u32>,
+    scratch: &'a [stm_ir::containers::Local],
 }
 
 fn step(
@@ -512,7 +514,47 @@ fn step(
             let a = arg(i);
             return quote!(let #dst=self.#a;);
         }
-        Step::LocalDecl(ref locals) => return local::declare(locals),
+        Step::LocalDecl(ref locals) => return local::declare(locals, store.definitions()),
+        Step::LocalFill { local, value } => {
+            let name = local::view(local);
+            let value = reg(value);
+            let item = ty(metadata.scratch[local].element(), store.definitions());
+            return quote! {
+                #[allow(unused_mut, reason="a DSL array may only be read")]
+                let mut #name = __c::TypedLocalArray::<#item>::filled(#name, #value)?;
+            };
+        }
+        Step::LocalInit {
+            local,
+            ty: item,
+            value,
+        } => {
+            let name = local::variable(local);
+            let value = reg(value);
+            let t = ty(item, store.definitions());
+            let charge = local::transfer(item, store.definitions());
+            return quote! {
+                #charge
+                #[allow(unused_mut, reason="a DSL variable may only be read")]
+                let mut #name: #t = #value;
+            };
+        }
+        Step::LocalTransfer { ty, .. } => return local::transfer(ty, store.definitions()),
+        Step::LocalRead { local, field } => {
+            let (place, charge) =
+                local::target(local, field, targets.variables, store.definitions());
+            return quote!(#charge let #dst = #place;);
+        }
+        Step::LocalWrite {
+            local,
+            field,
+            value,
+        } => {
+            let (place, charge) =
+                local::target(local, field, targets.variables, store.definitions());
+            let value = reg(value);
+            return quote!(#charge #place = #value;);
+        }
         Step::LocalSet {
             local,
             index,
@@ -521,13 +563,23 @@ fn step(
             let name = local::view(local);
             let index = reg(index);
             let value = reg(value);
-            quote!(#name.set(#index, #value)?)
+            let ticks = metadata.scratch[local]
+                .element()
+                .words(store.definitions())
+                .expect("verified element width");
+            return quote!(tx.ticks(#ticks)?; #name.set(#index, #value)?;);
         }
         Step::LocalOp {
             local,
             method,
             operand,
-        } => local::operation(local, method, operand),
+        } => {
+            let ticks = metadata.scratch[local]
+                .ticks(method, store.definitions())
+                .expect("verified local operation");
+            let op = local::operation(local, method, operand);
+            return quote!(tx.ticks(#ticks)?; let #dst = #op;);
+        }
         Step::Literal(v) => crate::generate::literal(v, quote!(__p)),
         Step::Call(op, ref operands) => {
             let ordinary = call(store, op, operands, WordAccess::Ordinary);
@@ -607,43 +659,20 @@ fn step(
             count,
             limit,
             ref body,
-        }
-        | Step::RepeatCarry {
-            count,
-            limit,
-            ref body,
-            ..
         } => {
             let end = reg(count);
-            let carry = s.carry();
-            let index_pc = pc + usize::from(carry.is_some());
-            let index = reg(index_pc);
-            let (init, update) = match carry {
-                Some((initial, next)) => {
-                    let initial = reg(initial);
-                    if next == pc {
-                        (quote!(let #dst = #initial;), TokenStream::new())
-                    } else {
-                        let next = reg(next);
-                        (quote!(let mut #dst = #initial;), quote!(#dst = #next;))
-                    }
-                }
-                None => Default::default(),
-            };
             let inner = body
                 .iter()
                 .enumerate()
-                .map(|(i, s)| step(store, index_pc + 1 + i, s, rt, targets, metadata));
+                .map(|(i, s)| step(store, pc + 1 + i, s, rt, targets, metadata));
             return quote! {
                 tx.tick()?;
                 if #end > #limit {
                     return __r::Err(__exit::Failure(__c::Failure::Stm(#rt::Fault::OutOfBounds)));
                 }
-                #init
-                for #index in 0..#end {
+                for #dst in 0..#end {
                     tx.tick()?;
                     #(#inner)*
-                    #update
                 }
             };
         }
@@ -651,11 +680,14 @@ fn step(
             let test = reg(condition);
             return quote!(tx.tick()?; if #test { break; });
         }
+        Step::Break => return quote!(tx.tick()?; break;),
         Step::Inline { ref body, output } => {
             let label = syn::Lifetime::new(&format!("'_helper{level}"), Span::call_site());
             let t = ty(output, store.definitions());
+            let variables = local::value_types(body);
             let inner_targets = Targets {
                 helper: Some(&label),
+                variables: &variables,
                 level: level + 1,
                 ..targets
             };
@@ -671,6 +703,8 @@ fn step(
             output,
         } => {
             let size = *metadata.branch_writes.next().expect("verified or_else") as usize;
+            let (save, restore) =
+                local::snapshot(left, right, targets.variables, store.definitions());
             let selected = syn::Lifetime::new(&format!("'_selected{level}"), Span::call_site());
             let retry = syn::Lifetime::new(&format!("'_retry{level}"), Span::call_site());
             let inner = Targets {
@@ -689,12 +723,13 @@ fn step(
                         step(store, pc + i, s, rt, inner, metadata)
                     }
                 });
-                quote!(#retry: { #(#code)* } tx.restore_branch(&__branch)?;)
+                quote!(#retry: { #(#code)* } tx.restore_branch(&__branch)?; #restore)
             };
             let left = arm(left);
             let right = arm(right);
             let propagate = targets.retry();
             let body = quote! {
+                #save
                 let mut __saved=[0u32;#size];
                 let __branch=tx.save_branch(&mut __saved)?;
                 #left
@@ -834,10 +869,9 @@ fn direct_words(store: &Store, op: Operation) -> Option<core::ops::Range<usize>>
 
 fn unique_write(store: &Store, code: &[Step], slot: &mut Option<usize>) -> bool {
     code.iter().all(|step| match step {
-        Step::If { body, .. }
-        | Step::Repeat { body, .. }
-        | Step::RepeatCarry { body, .. }
-        | Step::Inline { body, .. } => unique_write(store, body, slot),
+        Step::If { body, .. } | Step::Repeat { body, .. } | Step::Inline { body, .. } => {
+            unique_write(store, body, slot)
+        }
         Step::OrElse { left, right, .. } => {
             unique_write(store, left, slot) && unique_write(store, right, slot)
         }
@@ -1005,12 +1039,21 @@ fn transaction(
         access: word_access(tx, store, shared),
         arithmetic: arithmetic.into_iter(),
         branch_writes: tx.branch_writes.iter(),
+        scratch: match tx.code.get(tx.args.len()) {
+            Some(Step::LocalDecl(locals)) => locals,
+            _ => &[],
+        },
+    };
+    let variables = local::value_types(&tx.code);
+    let targets = Targets {
+        variables: &variables,
+        ..Targets::default()
     };
     let body = tx
         .code
         .iter()
         .enumerate()
-        .map(|(i, s)| step(store, i, s, rt, Targets::default(), &mut metadata))
+        .map(|(i, s)| step(store, i, s, rt, targets, &mut metadata))
         .collect::<TokenStream>();
     debug_assert!(metadata.arithmetic.next().is_none());
     debug_assert!(metadata.branch_writes.next().is_none());
@@ -1054,7 +1097,7 @@ fn transaction(
     let local_bound = local_context.then(|| quote!(pub const LOCAL_WORDS:__p::usize=#local_words;));
     let parts = local_context.then(|| quote!(let super::Context { __cx: cx, __words } = cx;));
     let words = (local_words != 0).then(|| quote!(, __words: &mut [__p::u32]));
-    let invoke = local::invoke(tx);
+    let invoke = local::invoke(metadata.scratch, store.definitions());
     let context = quote!(super::Context<<S::Storage as __c::Storage>::Backend,R,W>);
     let report = quote!(__c::Report<#output>);
     let attempt = quote!(<S::Storage as __c::Storage>::Tx<'t, R, W>);

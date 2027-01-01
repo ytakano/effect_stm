@@ -141,7 +141,7 @@ macro_rules! vacation_transactions {
                 }
 
                 pub transaction update(count:u32,q:Updates)->u32 {
-                    let mut changes = 0;
+                    local { changes: u32 = 0 }
                     for i in 0..bounded(count,4) {
                         let token=operation(q,i);
                         let changed=update_item(token & 2097151,token >> 21);

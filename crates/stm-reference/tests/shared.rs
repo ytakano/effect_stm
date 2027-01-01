@@ -356,15 +356,162 @@ fn partial_end_blocks_can_use_a_list_node_freed_in_the_same_attempt() {
     assert_eq!(model.used_nodes(), 61);
 }
 
+struct Meter(u32);
+impl stm_reference::containers::Observer for Meter {
+    fn tick(&mut self) -> Result<(), Failure> {
+        self.0 += 1;
+        Ok(())
+    }
+}
+
+#[test]
+fn local_reads_snapshot_the_value_and_charge_only_the_requested_width() {
+    let defs = Definitions::from(vec![StructDef {
+        name: "Entry".into(),
+        fields: vec![("id".into(), Type::U32), ("balance".into(), Type::I64)],
+    }]);
+    let store = Store::shared(defs, &[field(Kind::Value(WORD, None), 1, None)]).unwrap();
+    let mut model = Model::new(&store).with_initial(vec![vec![U32(0)]]).unwrap();
+    let entry = Ty::Value(Type::Struct(0));
+    let value = Value::Struct {
+        id: 0,
+        fields: vec![U32(1), I64(2)],
+    };
+    let read = |field| Step::LocalRead { local: 0, field };
+    let mut program = [
+        Param(0),
+        Param(1),
+        Step::LocalInit {
+            local: 0,
+            ty: entry,
+            value: 0,
+        },
+        read(None),
+        Step::LocalWrite {
+            local: 0,
+            field: Some(1),
+            value: 1,
+        },
+        read(Some(1)),
+        read(Some(0)),
+        Return(3),
+    ];
+    let args = [value.clone(), I64(-9)];
+    let mut meter = Meter(0);
+    assert_eq!(
+        model.run_observed(&[entry, WIDE], &program, &args, &mut meter),
+        Ok(value)
+    );
+    assert_eq!(meter.0, 2 + 2 + 1 + 1 + 1);
+    program[7] = Return(5);
+    assert_eq!(model.run(&[entry, WIDE], &program, &args), Ok(I64(-9)));
+    for invalid in [
+        read(Some(2)),
+        Step::LocalWrite {
+            local: 0,
+            field: Some(0),
+            value: 1,
+        },
+    ] {
+        program[4] = invalid;
+        assert_eq!(
+            model.run(&[entry, WIDE], &program, &args),
+            Err(Failure::Invalid)
+        );
+    }
+    assert_eq!(
+        model.run(&[], &[read(None), Return(0)], &[]),
+        Err(Failure::Invalid)
+    );
+}
+
+#[test]
+fn typed_scratch_charges_transfers_and_resets_after_failed_operations() {
+    use stm_ir::containers::{Local::*, LocalMethod as Op};
+    let store = Store::shared(
+        Definitions::default(),
+        &[field(Kind::Value(WORD, None), 1, None)],
+    )
+    .unwrap();
+    let mut model = Model::new(&store).with_initial(vec![vec![U32(0)]]).unwrap();
+    let args = [I64(17), I64(1 << 40)];
+    let signature = [WIDE, WIDE];
+    let op = |local, method, operand| Step::LocalOp {
+        local,
+        method,
+        operand,
+    };
+    let prefix = || {
+        vec![
+            Param(0),
+            Param(1),
+            Step::LocalDecl(vec![
+                Filled(WIDE, 2),
+                TypedQueue(WIDE, 2),
+                TypedStack(WIDE, 1),
+                TypedVec(WIDE, 1),
+            ]),
+            Step::LocalFill { local: 0, value: 0 },
+            word(1),
+        ]
+    };
+    for (operation, error, ticks) in [
+        (op(1, Op::PopFront, None), Failure::Empty, 13),
+        (op(2, Op::Push, Some(0)), Failure::Limit, 14),
+        (
+            op(3, Op::Get, Some(4)),
+            Failure::Stm(Fault::OutOfBounds),
+            13,
+        ),
+    ] {
+        let mut failed = prefix();
+        failed.extend([operation, Return(0)]);
+        let mut meter = Meter(0);
+        assert_eq!(
+            model.run_observed(&signature, &failed, &args, &mut meter),
+            Err(error)
+        );
+        assert_eq!(meter.0, ticks);
+    }
+    let mut program = prefix();
+    program.extend([
+        op(0, Op::Get, Some(4)),
+        Step::LocalSet {
+            local: 0,
+            index: 4,
+            value: 1,
+        },
+        op(0, Op::Get, Some(4)),
+        op(1, Op::PushBack, Some(5)),
+        op(1, Op::PushBack, Some(7)),
+        op(1, Op::PopFront, None),
+        op(1, Op::PushBack, Some(10)),
+        op(1, Op::PopFront, None),
+        op(2, Op::Push, Some(12)),
+        op(2, Op::Pop, None),
+        op(3, Op::Push, Some(14)),
+        op(1, Op::PopFront, None),
+        op(3, Op::Pop, None),
+        Step::Binary(Binary::Sub, 16, 17),
+        Return(18),
+    ]);
+    let mut meter = Meter(0);
+    assert_eq!(
+        model.run_observed(&signature, &program, &args, &mut meter),
+        Ok(I64(17 - (1 << 40)))
+    );
+    assert_eq!(meter.0, 10 + 1 + 13 * 2 + 2);
+    assert_eq!(
+        store
+            .verify_shared(&signature, WIDE, &program)
+            .unwrap()
+            .ticks,
+        meter.0
+    );
+}
+
 #[test]
 fn bounded_loop_charges_each_index_and_rejects_forged_nesting() {
-    struct Meter(u32);
-    impl stm_reference::containers::Observer for Meter {
-        fn tick(&mut self) -> Result<(), Failure> {
-            self.0 += 1;
-            Ok(())
-        }
-    }
     let store = Store::shared(
         Definitions::default(),
         &[field(Kind::Value(WORD, None), 1, None)],
@@ -394,18 +541,59 @@ fn bounded_loop_charges_each_index_and_rejects_forged_nesting() {
         model.run(&[WORD], &nested, &[U32(1)]),
         Err(Failure::Invalid)
     );
+    let condition = |body| Step::If { condition: 1, body };
+    let with_break = |body| [Param(0), Param(1), repeat(body), Return(0)];
+    let mut meter = Meter(0);
+    assert_eq!(
+        model.run_observed(
+            &[WORD, BOOL],
+            &with_break(vec![condition(vec![Step::Break])]),
+            &[U32(3), Bool(true)],
+            &mut meter
+        ),
+        Ok(U32(3))
+    );
+    assert_eq!(meter.0, 5);
+    for body in [
+        vec![Step::Break],
+        vec![condition(vec![Step::Break, word(1)])],
+    ] {
+        assert_eq!(
+            model.run(&[WORD, BOOL], &with_break(body), &[U32(1), Bool(true)]),
+            Err(Failure::Invalid)
+        );
+    }
     let program = [
         Param(0),
         Param(1),
         word(9),
-        Step::RepeatCarry {
+        Step::LocalInit {
+            local: 0,
+            ty: WORD,
+            value: 2,
+        },
+        Step::Repeat {
             count: 0,
             limit: 3,
-            initial: 2,
-            next: 6,
-            body: vec![Step::BreakIf(1), Step::Binary(Binary::Add, 3, 4)],
+            body: vec![
+                Step::BreakIf(1),
+                Step::LocalRead {
+                    local: 0,
+                    field: None,
+                },
+                Step::Binary(Binary::Add, 6, 4),
+                Step::LocalWrite {
+                    local: 0,
+                    field: None,
+                    value: 7,
+                },
+            ],
         },
-        Return(3),
+        Step::LocalRead {
+            local: 0,
+            field: None,
+        },
+        Return(5),
     ];
     for (n, stop, expected, ticks) in [(0, false, 9, 3), (3, true, 9, 5), (3, false, 12, 12)] {
         let mut meter = Meter(0);

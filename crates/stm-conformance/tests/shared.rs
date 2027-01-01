@@ -255,7 +255,7 @@ stm::stm_module! {
         }
         pub transaction code(i:u32)->u64 { status(i) }
         pub transaction fold()->u64 {
-            let mut total=0u64;
+            local { total: u64 = 0u64 }
             for k in 0..2 {
                 total=total+cast::<u64>(read(rows[k].id));
             }

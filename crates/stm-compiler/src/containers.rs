@@ -385,8 +385,15 @@ struct Builder<'a> {
     loop_depth: usize,
     can_break: bool,
     in_alternative: bool,
+    in_initializer: bool,
     fields: &'a HashMap<Ident, usize>,
     locals: HashMap<Ident, usize>,
+    mutable: HashMap<Ident, (usize, Ty)>,
+    unrolled: Option<Vec<usize>>,
+    promote: bool,
+    linear: bool,
+    saw_fixed: bool,
+    limit_hit: bool,
     scratch: HashMap<Ident, (usize, stm_ir::containers::Local)>,
     bindings: Vec<Ident>,
     types: Vec<Ty>,
@@ -417,9 +424,16 @@ impl<'a> Builder<'a> {
             loop_depth: 0,
             can_break: false,
             in_alternative: false,
+            in_initializer: false,
             store,
             fields,
             locals: HashMap::new(),
+            mutable: HashMap::new(),
+            unrolled: None,
+            promote: false,
+            linear: false,
+            saw_fixed: false,
+            limit_hit: false,
             scratch: HashMap::new(),
             bindings: Vec::new(),
             types: vec![],
@@ -522,6 +536,7 @@ impl<'a> Builder<'a> {
                     || stm_ir::reserved_type(&id.to_string())))
             || self.fields.contains_key(&id)
             || (self.active.len() == 1 && self.scratch.contains_key(&id))
+            || self.mutable.contains_key(&id)
             || self.locals.insert(id.clone(), r).is_some()
         {
             return Err(Error::new(id.span(), "duplicate or reserved binding"));
@@ -533,10 +548,15 @@ impl<'a> Builder<'a> {
     fn push(&mut self, step: Step, t: Ty, span: Span) -> Result<usize> {
         let r = self.types.len();
         if self.instructions == MAX_INSTRUCTIONS {
+            self.limit_hit = true;
             return Err(Error::new(span, "too many container instructions"));
         }
         self.instructions += 1;
-        self.components += match t {
+        let storage = match step {
+            Step::LocalInit { ty, .. } => ty,
+            _ => t,
+        };
+        self.components += match storage {
             _ if self.helpers.is_some() && matches!(step, Step::Literal(_)) => 0,
             Ty::Value(t) => self.values.width(t).expect("verified type"),
             Ty::FixedStr(_) | Ty::SymbolId => 1,
@@ -546,6 +566,7 @@ impl<'a> Builder<'a> {
             return Err(Error::new(span, "too many input components"));
         }
         if self.components > MAX_REGISTERS {
+            self.limit_hit = true;
             return Err(Error::new(span, "too many register components"));
         }
         if self.helpers.is_none() {
@@ -718,7 +739,7 @@ impl<'a> Builder<'a> {
             let block = braced!(arm in body);
             self.bounds = entry;
             let result = if self.helpers.is_some() {
-                self.shared_block(&arm, depth, control::Block::Arm, None)?
+                self.shared_block(&arm, depth, control::Block::Arm)?
                     .yield_type()
             } else {
                 self.block(&arm, depth)?
@@ -882,6 +903,9 @@ impl<'a> Builder<'a> {
         }
         if let Some(&r) = self.locals.get(&id) {
             return Ok(r);
+        }
+        if let Some(&(local, ty)) = self.mutable.get(&id) {
+            return self.read_local(input, local, ty, span);
         }
         if self.active.len() == 1 && self.scratch.contains_key(&id) {
             return self.local_op(id, input, depth);

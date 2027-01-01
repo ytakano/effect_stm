@@ -53,10 +53,7 @@ impl ConstantValue {
             && !body.iter().any(|s| {
                 matches!(
                     s,
-                    Step::If { .. }
-                        | Step::Match { .. }
-                        | Step::Repeat { .. }
-                        | Step::RepeatCarry { .. }
+                    Step::If { .. } | Step::Match { .. } | Step::Repeat { .. }
                 )
             })
         {
@@ -146,11 +143,13 @@ pub struct Emission {
 struct Savepoint {
     parent: Option<usize>,
     writes: Option<u32>,
+    local_words: u32,
 }
 
 struct Verifier<'a> {
     store: &'a Store,
     locals: &'a [Local],
+    value_locals: Vec<Ty>,
     values: Values,
     types: Vec<Ty>,
     constants: Vec<ConstantValue>,
@@ -173,6 +172,13 @@ struct Verifier<'a> {
 struct Path(Option<Bounds>);
 
 impl Path {
+    fn transfer(&mut self, ty: Ty, defs: &Definitions) -> Option<()> {
+        self.append(Bounds {
+            ticks: ty.words(defs)?.checked_sub(1)?,
+            ..Bounds::default()
+        })
+    }
+
     fn append(&mut self, cost: Bounds) -> Option<()> {
         if let Some(bounds) = &mut self.0 {
             bounds.append(cost)?;
@@ -202,7 +208,7 @@ enum Scope {
     Function,
     Branch,
     Arm(Option<Ty>),
-    Iteration(Option<usize>),
+    Iteration,
 }
 
 enum Flow {
@@ -246,6 +252,7 @@ impl Store {
         let mut v = Verifier {
             store: self,
             locals: &[],
+            value_locals: Vec::new(),
             values: Values {
                 definitions: self.definitions.clone(),
                 ..Values::default()
@@ -277,7 +284,7 @@ impl Store {
         let mut local = LocalLayout::default();
         if let Some((Step::LocalDecl(declarations), rest)) = body.split_first() {
             self.shared_layout()?;
-            local = LocalLayout::checked(declarations)?;
+            local = LocalLayout::checked(declarations, self.definitions())?;
             v.locals = declarations;
             v.instructions += 1;
             v.push(&body[0], Ty::Unit, None)?;
@@ -289,7 +296,7 @@ impl Store {
             ..Bounds::default()
         }));
         let mut paths = v.function(body, output, start, 0)?.returns;
-        // Branch rollback cannot restore local state, even across an inlined call.
+        // Scratch containers cannot be rolled back, even across an inlined call.
         if !v.locals.is_empty() && !v.savepoints.is_empty() {
             return None;
         }
@@ -303,7 +310,10 @@ impl Store {
             branch_writes.push(frame.writes.unwrap_or(0));
             let outer = frame.parent.map_or(0, |i| saved[i]);
             saved.push(match frame.writes {
-                Some(writes) => outer.checked_add(BRANCH_FRAME_WORDS)?.checked_add(writes)?,
+                Some(writes) => outer
+                    .checked_add(BRANCH_FRAME_WORDS)?
+                    .checked_add(writes)?
+                    .checked_add(frame.local_words)?,
                 None => 0,
             });
         }
@@ -327,10 +337,16 @@ fn integer(ty: Ty) -> bool {
 
 impl Verifier<'_> {
     fn push(&mut self, step: &Step, ty: Ty, inline: Option<ConstantValue>) -> Option<()> {
-        let words = ty.words(&self.store.definitions)?;
+        // An initializer occupies mutable storage but has no SSA result.
+        // The source and every later immutable snapshot are charged separately.
+        let storage = match *step {
+            Step::LocalInit { ty, .. } => ty,
+            _ => ty,
+        };
+        let words = storage.words(&self.store.definitions)?;
         self.register_words = self.register_words.checked_add(words)?;
         if self.store.shared_layout().is_none() || !matches!(step, Step::Literal(_)) {
-            self.components += match ty {
+            self.components += match storage {
                 Ty::Value(t) => self.values.width(t)?,
                 Ty::FixedStr(_) | Ty::SymbolId => 1,
                 Ty::Unit => 0,
@@ -378,13 +394,33 @@ impl Verifier<'_> {
         left: &[Step],
         right: &[Step],
         output: Option<Ty>,
-        entry: Path,
+        mut entry: Path,
         depth: usize,
     ) -> Option<Flow> {
         self.store.shared_layout()?;
+        // Save whole values once, including those changed only on the right.
+        // Reserve both possible restorations before entering either arm.
+        let mut local_words = 0u32;
+        if !self.value_locals.is_empty() {
+            let mut modified = written_locals(left);
+            modified.extend(written_locals(right));
+            for id in modified {
+                if let Some(ty) = self.value_locals.get(id) {
+                    local_words = local_words.checked_add(ty.words(self.store.definitions())?)?;
+                }
+            }
+            entry.append(Bounds {
+                ticks: local_words.checked_mul(3)?,
+                ..Bounds::default()
+            })?;
+        }
         let parent = self.active.replace(self.savepoints.len());
         let writes = entry.0.map(|b| b.writes.min(self.cells));
-        self.savepoints.push(Savepoint { parent, writes });
+        self.savepoints.push(Savepoint {
+            parent,
+            writes,
+            local_words,
+        });
 
         // A helper installs its own return frame but keeps the retry target.
         // Only the left branch gets a new retry target. The right branch
@@ -415,7 +451,6 @@ impl Verifier<'_> {
         &mut self,
         body: &[Step],
         limit: u32,
-        next: Option<usize>,
         mut entry: Path,
         frame: &mut Frame,
         depth: usize,
@@ -442,7 +477,7 @@ impl Verifier<'_> {
             ..Bounds::default()
         }));
         let Flow::Continue(mut normal) =
-            self.block(body, start, &mut iteration, Scope::Iteration(next), depth)?
+            self.block(body, start, &mut iteration, Scope::Iteration, depth)?
         else {
             return None;
         };
@@ -493,11 +528,51 @@ impl Verifier<'_> {
         let base = self.types.len();
         let mut indices = vec![];
         let mut flow = None;
+        let mut prefix = matches!(scope, Scope::Function);
+        // The entire scratch block belongs to the transaction entry. No
+        // control flow or scratch access may run before its last array fill.
+        let scratch = if depth == 0 { self.locals } else { &[] };
+        let mut fills = scratch
+            .iter()
+            .enumerate()
+            .filter_map(|(i, decl)| {
+                if let Local::Filled(ty, _) = decl {
+                    Some((i, *ty))
+                } else {
+                    None
+                }
+            })
+            .peekable();
         for step in code {
             if flow.is_some() {
                 return None;
             }
-            if !matches!(step, Step::Call(..)) {
+            prefix &= matches!(
+                step,
+                Step::Literal(_)
+                    | Step::Construct { .. }
+                    | Step::Project(..)
+                    | Step::Binary(..)
+                    | Step::Not(_)
+                    | Step::Neg(_)
+                    | Step::Cast(..)
+                    | Step::LocalInit { .. }
+                    | Step::LocalTransfer { .. }
+                    | Step::LocalFill { .. }
+            );
+            if !prefix && fills.peek().is_some() {
+                return None;
+            }
+            if !matches!(
+                step,
+                Step::Call(..)
+                    | Step::LocalOp { .. }
+                    | Step::LocalFill { .. }
+                    | Step::LocalInit { .. }
+                    | Step::LocalTransfer { .. }
+                    | Step::LocalRead { .. }
+                    | Step::LocalWrite { .. }
+            ) {
                 path.append(Bounds {
                     ticks: 1,
                     ..Bounds::default()
@@ -506,6 +581,47 @@ impl Verifier<'_> {
             let mut inline = None;
             let ty = match *step {
                 Step::Param(_) | Step::LocalDecl(_) => return None,
+                Step::LocalFill { local, value } => {
+                    let (expected, ty) = fills.next()?;
+                    if local != expected {
+                        return None;
+                    }
+                    self.expect(value, ty)?;
+                    // LocalDecl reserved the cost of all encoded array words.
+                    Ty::Unit
+                }
+                Step::LocalInit { local, ty, value } => {
+                    self.store.shared_layout()?;
+                    if !prefix || local != self.value_locals.len() {
+                        return None;
+                    }
+                    let defs = self.store.definitions();
+                    self.expect(value, ty.local_target(None, defs)?)?;
+                    self.value_locals.push(ty);
+                    path.transfer(ty, defs)?;
+                    Ty::Unit
+                }
+                Step::LocalTransfer { ty, value } => {
+                    self.store.shared_layout()?;
+                    let defs = self.store.definitions();
+                    self.expect(value, ty.local_target(None, defs)?)?;
+                    if ty.words(defs)? <= 1 {
+                        return None;
+                    }
+                    path.transfer(ty, defs)?;
+                    Ty::Unit
+                }
+                Step::LocalRead { local, field } | Step::LocalWrite { local, field, .. } => {
+                    let defs = self.store.definitions();
+                    let ty = self.value_locals.get(local)?.local_target(field, defs)?;
+                    path.transfer(ty, defs)?;
+                    if let Step::LocalWrite { value, .. } = *step {
+                        self.expect(value, ty)?;
+                        Ty::Unit
+                    } else {
+                        ty
+                    }
+                }
                 Step::LocalOp {
                     local,
                     method,
@@ -515,16 +631,24 @@ impl Verifier<'_> {
                         Some(i) => Some(self.reg(i)?),
                         None => None,
                     };
-                    self.locals.get(local)?.verify(method, ty)?
+                    let decl = self.locals.get(local)?;
+                    let output = decl.verify(method, ty)?;
+                    path.append(Bounds {
+                        ticks: decl.ticks(method, self.store.definitions())?,
+                        ..Bounds::default()
+                    })?;
+                    output
                 }
                 Step::LocalSet {
                     local,
                     index,
                     value,
                 } => {
+                    let decl = self.locals.get(local)?;
                     self.expect(index, WORD)?;
-                    self.expect(value, WORD)?;
-                    self.locals.get(local)?.indexed().then_some(Ty::Unit)?
+                    self.expect(value, decl.element())?;
+                    path.transfer(decl.element(), self.store.definitions())?;
+                    decl.indexed().then_some(Ty::Unit)?
                 }
                 Step::Index { field, index } => {
                     self.expect(index, WORD)?;
@@ -579,40 +703,34 @@ impl Verifier<'_> {
                     count,
                     limit,
                     ref body,
-                }
-                | Step::RepeatCarry {
-                    count,
-                    limit,
-                    ref body,
-                    ..
                 } => {
                     self.expect(count, WORD)?;
                     let base = self.types.len();
-                    let next = if let Some((initial, next)) = step.carry() {
-                        self.expect(initial, WORD)?;
-                        // The result slot, charged below, also holds the
-                        // current carry. It is not a constant in the body.
-                        self.types.push(WORD);
-                        self.constants.push(ConstantValue::Unknown);
-                        Some(next)
-                    } else {
-                        None
-                    };
                     // Model the implicit index as a single, nonconstant word.
                     self.push(step, WORD, None)?;
-                    path = self.repeat(body, limit, next, path, frame, depth + 1)?;
+                    path = self.repeat(body, limit, path, frame, depth + 1)?;
                     self.types.truncate(base);
                     self.constants.truncate(base);
-                    if next.is_some() { WORD } else { Ty::Unit }
+                    Ty::Unit
                 }
                 Step::BreakIf(condition) => {
                     self.expect(condition, BOOL)?;
                     frame.breaks.as_mut()?.include_path(path);
                     Ty::Unit
                 }
+                Step::Break => {
+                    if !matches!(scope, Scope::Branch) {
+                        return None;
+                    }
+                    frame.breaks.as_mut()?.include_path(path);
+                    flow = Some(Flow::Exit);
+                    Ty::Unit
+                }
                 Step::Inline { ref body, output } => {
                     let outer = std::mem::take(&mut self.locals);
+                    let values = std::mem::take(&mut self.value_locals);
                     let helper = self.function(body, output, path, depth + 1)?;
+                    self.value_locals = values;
                     self.locals = outer;
                     path = helper.returns;
                     inline = Some(helper.constant);
@@ -714,14 +832,11 @@ impl Verifier<'_> {
         if matches!(scope, Scope::Function) {
             frame.constant = ConstantValue::returned(code, &self.constants);
         }
-        if let Scope::Iteration(Some(next)) = scope {
-            self.expect(next, WORD)?;
-        }
         self.types.truncate(base);
         self.constants.truncate(base);
         match (flow, scope) {
             (Some(flow), _) => Some(flow),
-            (None, Scope::Branch | Scope::Iteration(_)) => Some(Flow::Continue(path)),
+            (None, Scope::Branch | Scope::Iteration) => Some(Flow::Continue(path)),
             _ => None,
         }
     }
