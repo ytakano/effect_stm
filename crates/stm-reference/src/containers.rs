@@ -649,6 +649,7 @@ struct Scope {
     depth: usize,
     loop_depth: usize,
     can_break: bool,
+    in_if: bool,
     in_helper: bool,
 }
 
@@ -926,10 +927,11 @@ impl<'a> Model<'a> {
         }
         let nested = Scope {
             depth: scope.depth + 1,
+            in_if: false,
             ..scope
         };
         let defs = self.schema.definitions();
-        for step in code {
+        for (pc, step) in code.iter().enumerate() {
             if !matches!(
                 step,
                 Step::Param(_)
@@ -1142,6 +1144,10 @@ impl<'a> Model<'a> {
                 Step::If { condition, body } => {
                     if reg(*condition)?.1.boolean()? {
                         let base = regs.len();
+                        let nested = Scope {
+                            in_if: true,
+                            ..nested
+                        };
                         let exit = self.block(signature, body, inputs, observer, regs, nested)?;
                         regs.truncate(base);
                         if !matches!(exit, Exit::Continue) {
@@ -1201,6 +1207,12 @@ impl<'a> Model<'a> {
                         return Ok(Exit::Break);
                     }
                     unit
+                }
+                Step::Break => {
+                    if !scope.can_break || !scope.in_if || pc + 1 != code.len() {
+                        return Err(Failure::Invalid.into());
+                    }
+                    return Ok(Exit::Break);
                 }
                 Step::Inline { body, output } => {
                     let base = regs.len();

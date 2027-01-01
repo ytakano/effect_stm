@@ -51,7 +51,10 @@ impl ContainerHash {
             }
             match step {
                 // Version only the new instructions, including nested ones.
-                Step::LocalInit { .. } | Step::LocalRead { .. } | Step::LocalWrite { .. } => {
+                Step::LocalInit { .. }
+                | Step::LocalRead { .. }
+                | Step::LocalWrite { .. }
+                | Step::Break => {
                     write!(self, "v2/{step:?}")?;
                 }
                 Step::Literal(Value::F32Bits(bits)) => {

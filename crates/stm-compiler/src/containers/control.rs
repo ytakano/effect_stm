@@ -39,6 +39,7 @@ pub(super) enum Block {
     Function,
     Arm,
     Statements,
+    Conditional,
 }
 pub(super) enum Flow {
     Exit,
@@ -150,7 +151,18 @@ impl<'a> Builder<'a> {
             } else if input.peek(Token![for]) {
                 self.for_loop(input, depth, None)?;
             } else if input.peek(Token![break]) {
-                return Err(input.error("expected if condition { break; } inside a bounded loop"));
+                if block != Block::Conditional || !self.can_break {
+                    return Err(
+                        input.error("expected if condition { break; } inside a bounded loop")
+                    );
+                }
+                input.parse::<Token![break]>()?;
+                input.parse::<Token![;]>()?;
+                if !input.is_empty() {
+                    return Err(input.error("unreachable instruction after break"));
+                }
+                self.push(Step::Break, Ty::Unit, span)?;
+                return Ok(Flow::Exit);
             } else if self.starts_assignment(input)? {
                 self.assign_local(input, depth)?;
             } else if input.peek(Ident) && input.peek2(Token![=]) && !input.peek2(Token![==]) {
@@ -187,7 +199,7 @@ impl<'a> Builder<'a> {
                 let scope = self.bindings.len();
                 let base = self.types.len();
                 let outer = std::mem::take(&mut self.code);
-                self.shared_block(&branch, depth + 1, Block::Statements, None)?;
+                self.shared_block(&branch, depth + 1, Block::Conditional, None)?;
                 self.leave_scope(scope);
                 self.types.truncate(base);
                 self.constants.truncate(base);
@@ -225,7 +237,7 @@ impl<'a> Builder<'a> {
                 } else if input.peek(Token![;]) {
                     input.parse::<Token![;]>()?;
                     continue;
-                } else if block == Block::Statements {
+                } else if matches!(block, Block::Statements | Block::Conditional) {
                     return Err(input.error("expected a semicolon after statement"));
                 }
                 if !input.is_empty() {
@@ -249,7 +261,7 @@ impl<'a> Builder<'a> {
         if carry.is_some() {
             return Err(input.error("missing loop carry assignment"));
         }
-        if block != Block::Statements {
+        if !matches!(block, Block::Statements | Block::Conditional) {
             return Err(input.error("missing transaction or arm result"));
         }
         Ok(Flow::Continue)

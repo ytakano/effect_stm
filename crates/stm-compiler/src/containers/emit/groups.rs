@@ -291,6 +291,7 @@ impl Analysis {
                 Step::Guard(..)
                 | Step::Check(_)
                 | Step::BreakIf(_)
+                | Step::Break
                 | Step::Retry
                 | Step::Abort(_)
                 | Step::Yield(_) => {

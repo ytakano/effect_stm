@@ -617,3 +617,42 @@ fn a_break_reaches_the_suffix_even_if_the_back_edge_is_unreachable() {
     let cost = store().verify_shared(&[U, B], U, &code).unwrap();
     assert_eq!((cost.ticks, cost.writes), (8, 2));
 }
+
+#[test]
+fn conditional_break_charges_its_prefix_once_and_skips_the_iteration_suffix() {
+    let s = store();
+    let condition = |body| If { condition: 1, body };
+    let repeat = |body| Repeat {
+        count: 0,
+        limit: 3,
+        body,
+    };
+    let verify = |step| s.verify_shared(&[U, B], U, &[Param(0), Param(1), step, Return(0)]);
+    let branch = || condition(vec![call(2, Method::Read, &[]), Break]);
+    let loop_body = vec![branch(), call(3, Method::Write, &[0])];
+    let bound = verify(repeat(loop_body)).unwrap();
+    // Two normal iterations (index, if, write), then index, if, read, break.
+    assert_eq!(
+        (bound.ticks, bound.reads, bound.writes),
+        (1 + 2 * 4 + 6 + 1, 2, 3)
+    );
+    let nested = verify(repeat(vec![repeat(vec![branch()])])).unwrap();
+    assert_eq!(nested.reads, 6);
+    for invalid in [
+        Break,
+        branch(),
+        repeat(vec![Break]),
+        repeat(vec![condition(vec![Break, lit(1)])]),
+        repeat(vec![Inline {
+            body: vec![branch(), Return(0)],
+            output: U,
+        }]),
+        repeat(vec![OrElse {
+            left: vec![branch(), Yield(0)],
+            right: vec![Retry],
+            output: Some(U),
+        }]),
+    ] {
+        assert!(verify(invalid).is_none());
+    }
+}

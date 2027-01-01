@@ -356,15 +356,77 @@ fn partial_end_blocks_can_use_a_list_node_freed_in_the_same_attempt() {
     assert_eq!(model.used_nodes(), 61);
 }
 
+struct Meter(u32);
+impl stm_reference::containers::Observer for Meter {
+    fn tick(&mut self) -> Result<(), Failure> {
+        self.0 += 1;
+        Ok(())
+    }
+}
+
+#[test]
+fn local_reads_snapshot_the_value_and_charge_only_the_requested_width() {
+    let defs = Definitions::from(vec![StructDef {
+        name: "Entry".into(),
+        fields: vec![("id".into(), Type::U32), ("balance".into(), Type::I64)],
+    }]);
+    let store = Store::shared(defs, &[field(Kind::Value(WORD, None), 1, None)]).unwrap();
+    let mut model = Model::new(&store).with_initial(vec![vec![U32(0)]]).unwrap();
+    let entry = Ty::Value(Type::Struct(0));
+    let value = Value::Struct {
+        id: 0,
+        fields: vec![U32(1), I64(2)],
+    };
+    let read = |field| Step::LocalRead { local: 0, field };
+    let mut program = [
+        Param(0),
+        Param(1),
+        Step::LocalInit {
+            local: 0,
+            ty: entry,
+            value: 0,
+        },
+        read(None),
+        Step::LocalWrite {
+            local: 0,
+            field: Some(1),
+            value: 1,
+        },
+        read(Some(1)),
+        read(Some(0)),
+        Return(3),
+    ];
+    let args = [value.clone(), I64(-9)];
+    let mut meter = Meter(0);
+    assert_eq!(
+        model.run_observed(&[entry, WIDE], &program, &args, &mut meter),
+        Ok(value)
+    );
+    assert_eq!(meter.0, 2 + 2 + 1 + 1 + 1);
+    program[7] = Return(5);
+    assert_eq!(model.run(&[entry, WIDE], &program, &args), Ok(I64(-9)));
+    for invalid in [
+        read(Some(2)),
+        Step::LocalWrite {
+            local: 0,
+            field: Some(0),
+            value: 1,
+        },
+    ] {
+        program[4] = invalid;
+        assert_eq!(
+            model.run(&[entry, WIDE], &program, &args),
+            Err(Failure::Invalid)
+        );
+    }
+    assert_eq!(
+        model.run(&[], &[read(None), Return(0)], &[]),
+        Err(Failure::Invalid)
+    );
+}
+
 #[test]
 fn bounded_loop_charges_each_index_and_rejects_forged_nesting() {
-    struct Meter(u32);
-    impl stm_reference::containers::Observer for Meter {
-        fn tick(&mut self) -> Result<(), Failure> {
-            self.0 += 1;
-            Ok(())
-        }
-    }
     let store = Store::shared(
         Definitions::default(),
         &[field(Kind::Value(WORD, None), 1, None)],
@@ -394,6 +456,28 @@ fn bounded_loop_charges_each_index_and_rejects_forged_nesting() {
         model.run(&[WORD], &nested, &[U32(1)]),
         Err(Failure::Invalid)
     );
+    let condition = |body| Step::If { condition: 1, body };
+    let with_break = |body| [Param(0), Param(1), repeat(body), Return(0)];
+    let mut meter = Meter(0);
+    assert_eq!(
+        model.run_observed(
+            &[WORD, BOOL],
+            &with_break(vec![condition(vec![Step::Break])]),
+            &[U32(3), Bool(true)],
+            &mut meter
+        ),
+        Ok(U32(3))
+    );
+    assert_eq!(meter.0, 5);
+    for body in [
+        vec![Step::Break],
+        vec![condition(vec![Step::Break, word(1)])],
+    ] {
+        assert_eq!(
+            model.run(&[WORD, BOOL], &with_break(body), &[U32(1), Bool(true)]),
+            Err(Failure::Invalid)
+        );
+    }
     let program = [
         Param(0),
         Param(1),

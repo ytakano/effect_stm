@@ -571,6 +571,8 @@ pub enum Step {
     },
     /// Leave the innermost loop without taking its back edge.
     BreakIf(usize),
+    /// End a conditional block and exit the innermost bounded loop.
+    Break,
     Inline {
         body: Vec<Step>,
         output: Ty,

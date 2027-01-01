@@ -159,8 +159,11 @@ macro_rules! check_integer {
                     pub transaction add(n:u32, x:$ty, step:$ty) -> $ty {
                         local { current:$ty=x }
                         for i in 0..bounded(n, 4) {
+                            for j in 0..bounded(1,1) {
+                                if i == 2 { current = x; break; }
+                                current = current + step;
+                            }
                             if i == 2 { break; }
-                            current = current + step;
                         }
                         current
                     }
@@ -180,7 +183,7 @@ macro_rules! check_integer {
                     let expected = if n > 4 {
                         Err(Fault::OutOfBounds)
                     } else {
-                        Ok(3 + n.min(2) as $ty)
+                        Ok(if n > 2 { 3 } else { 3 + n as $ty })
                     };
                     let call = add::bind(&db, n, 3, 1).unwrap();
                     assert_eq!(
@@ -351,6 +354,58 @@ mod records {
                     .map(f64::to_bits),
                 Ok(expected)
             );
+        }
+    }
+}
+
+mod control {
+    use super::*;
+    fixture! {
+        pub mod nested {
+            pub shared { cell:u32 = 0 }
+            pub transaction visit(n:u32, stop:u32) -> u32 {
+                local { left:u32=n, total:u32=0, pos:u32=0 }
+                for i in 0..bounded(left,4) {
+                    left = 0;
+                    pos = i;
+                    for j in 0..bounded(i,3) {
+                        if j == 1 {
+                            pos = pos + 10;
+                            write(cell, pos);
+                            break;
+                        }
+                        pos = pos + 1;
+                    }
+                    total = total + pos;
+                    if i == stop {return total;}
+                }
+                total
+            }
+        }
+    }
+    #[test]
+    fn count_is_frozen_and_break_keeps_prior_updates() {
+        use nested::*;
+        let m = stm_compiler::containers::compile(SOURCE.parse().unwrap()).unwrap();
+        let tx = &m.transactions[0];
+        let mut cx = Context::<SsStm>::new();
+        for (n, stop, total, cell) in [(0, 5, 0, 0), (1, 5, 0, 0), (4, 2, 15, 13), (4, 5, 29, 14)] {
+            let mut model = Model::new(&m.store)
+                .with_initial(vec![vec![U32(0)]])
+                .unwrap();
+            assert_eq!(
+                model.run(&tx.args, &tx.code, &[U32(n), U32(stop)]),
+                Ok(U32(total))
+            );
+            let db = Stm::<SsStm>::new().unwrap();
+            assert_eq!(
+                visit::bind(&db, n, stop)
+                    .unwrap()
+                    .run_metered(&mut cx, policy(visit::K))
+                    .result,
+                Ok(total)
+            );
+            assert_eq!(db.into_values().cell, cell);
         }
     }
 }

@@ -682,6 +682,7 @@ fn step(
             let test = reg(condition);
             return quote!(tx.tick()?; if #test { break; });
         }
+        Step::Break => return quote!(tx.tick()?; break;),
         Step::Inline { ref body, output } => {
             let label = syn::Lifetime::new(&format!("'_helper{level}"), Span::call_site());
             let t = ty(output, store.definitions());

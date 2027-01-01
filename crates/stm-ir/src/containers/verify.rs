@@ -665,6 +665,14 @@ impl Verifier<'_> {
                     frame.breaks.as_mut()?.include_path(path);
                     Ty::Unit
                 }
+                Step::Break => {
+                    if !matches!(scope, Scope::Branch) {
+                        return None;
+                    }
+                    frame.breaks.as_mut()?.include_path(path);
+                    flow = Some(Flow::Exit);
+                    Ty::Unit
+                }
                 Step::Inline { ref body, output } => {
                     let outer = std::mem::take(&mut self.locals);
                     let values = std::mem::take(&mut self.value_locals);
