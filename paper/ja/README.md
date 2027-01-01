@@ -38,8 +38,8 @@
 
 ## 結果の読み方
 
-第4節「評価」では、4.1節でワークロードと計測方法を説明し、4.2節で取引時間とタスク完了時間を比較する。
-4.3節「静的解析による最適化の効果」では、自動版共有と取引コードの特殊化を調べる。
+第4節「評価」では、[4.1節](method.tex#L348)で共通のワークロードと計測方法を説明し、
+4.2〜4.5節で実験ごとに結果を示す。5.1節では実験1と実験2で方式の順位が一致するかを調べる。
 
 HX90 で STAMP の最大入力を全8アプリに与え、[論文の404条件](#データの区分)のそれぞれに予熱3周、本測定36周を割り当てた。
 7ワーカーで SS-STM が Mutex より短かったのは、取引時間の中央値で1本、p99.9で8本、
@@ -50,14 +50,14 @@ HX90 で STAMP の最大入力を全8アプリに与え、[論文の404条件](#
 Multiverse の29周と NOrec の2周が再投入上限に達した。
 完走した取引計測8,321周の77,052,358,886要求とタスク計測6,192周を集計した。
 
-| 比較 | 図と表 |
-|---|---|
-| 7並列の全9方式 | [図1](figures/figure1.pdf)、表5〜7、詳細数値 [前半](tables/engines1.tex)・[後半](tables/engines2.tex) |
-| 1・3・5・7並列の完了時間 | [図2](figures/figure2.pdf)、[表8](tables/completion.tex) |
-| SS-STM と TL2 の自動版共有 | [図3](figures/figure3.pdf)、[表9](tables/versions.tex) |
-| K-means のセル別・RLAR・VG | [表10](tables/vgtimes.tex)、[表11](tables/vgpairs.tex)、[表12](tables/vgcosts.tex) |
-| 取引コードの特殊化と別実行での診断 | [図4](figures/figure6.pdf)・[図5](figures/figure7.pdf)、[表13](tables/work.tex) |
-| 7並列での取引時間とタスク完了時間の順位 | [図6](figures/ordering.pdf) |
+| 実験 | 掲載節 | 比較 | 図と表 |
+|---|---|---|---|
+| 1 | [4.2](performance.tex#L1) | 7並列での全9方式の取引時間 | [図1](figures/figure1.pdf)、表5〜7、詳細数値 [前半](tables/engines1.tex)・[後半](tables/engines2.tex) |
+| 2 | [4.3](performance.tex#L61) | 1・3・5・7並列のタスク完了時間 | [図2](figures/figure2.pdf)、[表8](tables/completion.tex) |
+| 3 | [4.4.1](optimizations.tex#L4) | SS-STM と TL2 の自動版共有 | [図3](figures/figure3.pdf)、[表9](tables/versions.tex) |
+| 3 | [4.4.2](optimizations.tex#L46) | K-means のセル別・RLAR・VG | [表10](tables/vgtimes.tex)、[表11](tables/vgpairs.tex)、[表12](tables/vgcosts.tex) |
+| 4 | [4.5](optimizations.tex#L127) | 取引コードの特殊化と別実行での診断 | [図4](figures/figure6.pdf)・[図5](figures/figure7.pdf)、[表13](tables/work.tex) |
+| 1・2 | [5.1](discussion.tex#L3) | 7並列での取引時間とタスク完了時間の順位 | [図6](figures/ordering.pdf) |
 
 [適応的な要求委譲の評価](../../bench/paper/delegation.md)は別資料にまとめた。図1〜5のファイル名には測定時の識別番号を使っている。
 
@@ -105,7 +105,7 @@ SS-STM と Mutex が処理した仕事量を比較できる。
 1並列では競合による中止がなく、完了時間の中央値はそれぞれ3.82%、4.77%短縮した。
 [1並列の診断](data/kmeans/diagnostic/diagnostics.csv)では、両方式ともロック取得の CAS 試行が
 1周あたり16,256,588回減った。1点の加算4,063,232回と集計の消去915回で、毎回4個のロックを省いた計算と合う。
-[4.3.2節](optimizations.tex#L92)では、表1から求めた SS-STM の再検証件数も1周分の `rechecked_versions` と照合した。
+[4.4.2節](optimizations.tex#L92)では、表1から求めた SS-STM の再検証件数も1周分の `rechecked_versions` と照合した。
 セル別、RLAR、VG の順に2,279,607,072件、60,952,200件、4,063,232件で、3構成とも一致した。
 TL2 ではいずれも139,504,340件だった。[検算手順](../../bench/paper/review.md#再検証件数の検算)に各取引の内訳を示す。
 7並列の診断で中止数の差が最も大きかったのは両方式とも読取り中だった。

@@ -3,12 +3,12 @@
 \subsection{Does Lower Latency Predict Earlier Task Completion?}
 
 Fig.~\ref{fig:ordering} compares SS-STM separately with Mutex, TL2, DCTL, and DCOTL at seven workers.
-For each pair of implementations, it shows which had the lower value for each of three latency statistics and for task completion time.
+For each pair, it shows which implementation had lower latency by each of three measures and which completed the task sooner.
 
 \figdata{6}{ordering}{Pairwise comparisons with seven workers.
 A circle indicates a lower value for SS-STM, a square a lower value for the implementation named above the group, and an equals sign a tie.
-The first three columns of each group show median (p50), mean, and 99th-percentile (p99) transaction latency in Experiment~1.
-The shaded Task column shows median task completion time in Experiment~2.
+The first three columns of each group show median (p50), mean, and 99th-percentile (p99) transaction latency (Section~\ref{sec:tx}).
+The shaded Task column shows median task completion time (Section~\ref{sec:scaling}).
 Outlines highlight the three examples discussed in the text.}
 
 Compare each of the first three symbols in a group with the symbol in its Task column.
@@ -44,14 +44,14 @@ For example, in Labyrinth, grid copies account for over 99\% of the requests.
 The application expands the search frontier and traces the path back from the destination outside transactions.
 
 Even with a fixed input, commit order can change the amount of work.
-In all 36 pairs on Yada with seven workers in Experiment~2, SS-STM finished sooner than Mutex.
+In all 36 pairs of task completion runs on Yada with seven workers, SS-STM finished sooner than Mutex.
 In every pair, SS-STM also discarded more candidate regions because it failed to acquire or replace them.
 These results illustrate why we check request counts and result quality and measure task completion time separately from transaction latency.
 
 \subsection{Applying VG to Object-Level Versioning}
 \label{sec:objectvg}
 
-We evaluated VG on cells (Section~\ref{sec:optimizations}).
+We evaluated VG on cells (Section~\ref{sec:vg}).
 In K-means, one version per object would give the same granularity as VG if each object held one cluster's point count and 32 coordinate sums.
 Our implementation keeps counts and sums in separate arrays.
 The compiler infers one group per cluster from the writes in \code{contribute} and \code{clear}.

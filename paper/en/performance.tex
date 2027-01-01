@@ -1,7 +1,7 @@
-\subsection{Transaction Latency and Task Completion Time}
-\label{sec:time}
+\subsection{Transaction Latency with Seven Workers (Experiment~1)}
+\label{sec:tx}
 
-\subsubsection{Work performed and application results}
+\subsubsection{Requests and application-level successes}
 Table~\ref{tab:traits} gives each application's shared cell count and log capacities,
 along with the numbers of requests and application-level successes per run for SS-STM in Experiment~1.
 $R$ and $W$ denote the maximum numbers of entries in the read and write logs, respectively.
@@ -19,17 +19,7 @@ In Table~\ref{tab:traits}, Labyrinth routed 511--512 paths per run and issued mo
 Each path search begins with 7,168 transactions that copy the 57,344 words of the grid eight words at a time.
 Across all nine implementations in Experiment~1, these copies accounted for 99.28\% of Labyrinth requests.
 
-We compared application results across completed runs in all experiments.
-Bayes accepted 107 edits in 108 rounds and achieved a final score of $-65{,}016.682$.
-Genome reconstructed the original sequence from 16,321 distinct fragments, and Intruder found dictionary matches in 29,395 flows.
-K-means converged after 62 cluster updates. Its sum of squared errors was 304,321.720 after converting quantized coordinates back to standardized units.
-SSCA2 produced 22,362,277 complementary edges.
-These results were identical across implementations and worker counts.
-The number of paths routed by Labyrinth ranged from 509 to 512, and the number of mesh refinements in Yada ranged from 419,944 to 423,310.
-The minimum angle in Yada exceeded $15^\circ$ in every completed run.
-
-\subsubsection{Transaction latency with seven workers}
-\label{sec:tx}
+\subsubsection{Latency distributions and retries}
 
 Fig.~\ref{fig:latency} shows the distributions of transaction latency for the eight STMs and Mutex with seven workers.
 For each application and implementation, we estimated the box and whisker positions from the pooled histogram of all completed runs.
@@ -83,10 +73,10 @@ The box plots in Fig.~\ref{fig:latency} do not show how requests above the upper
 For example, on K-means with 2PLSF, the upper whisker reached 2.81\,$\mu$s, p99 reached 3.27\,ms, and the mean was 135.43\,$\mu$s.
 Across the 36 completed runs, 1.30\% of requests reached \code{RetryLimit}.
 
-\subsubsection{Task completion time as the worker count varies}
+\subsection{Task Completion Time by Worker Count (Experiment~2)}
 \label{sec:scaling}
 
-Experiment~2 compares the five implementations both at a common worker count and at the best measured worker count for each implementation.
+We compare SS-STM, TL2, DCTL, DCOTL, and Mutex both at a common worker count and at the best measured worker count for each implementation.
 For each implementation, let $T_p$ denote the median task completion time with $p$ workers.
 Using the same implementation with one worker as the baseline, we define speedup as $S_p=T_1/T_p$
 and parallel efficiency as $E_p=S_p/p$.
@@ -101,12 +91,12 @@ Individual transaction timing was disabled.}
 
 With one worker, Mutex had a lower median completion time than SS-STM on all eight applications in Fig.~\ref{fig:scaling}.
 With seven workers, SS-STM finished sooner in all 36 pairs on each of the six applications other than K-means and Labyrinth.
-These were exactly the six applications on which SS-STM had a lower mean transaction latency than Mutex in Experiment~1.
+These were exactly the six applications on which SS-STM had a lower mean transaction latency than Mutex (Section~\ref{sec:tx}).
 
 Table~\ref{tab:completion} gives the median task completion time $T_7$ for all five implementations.
 We selected TL2, DCTL, and DCOTL to join SS-STM and Mutex based on transaction latency across all eight applications.
-Although 2PLSF had the lowest median latency among the eight STMs on Vacation in Experiment~1,
-we did not measure its completion time in Experiment~2.
+Although 2PLSF had the lowest median latency among the eight STMs on Vacation (Section~\ref{sec:tx}),
+we did not measure its task completion time.
 
 \columnresulttable{completion}{Median task completion time (ms) with seven workers. The lowest median in each row is in bold.}{3pt}
 

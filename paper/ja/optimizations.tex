@@ -1,8 +1,8 @@
 \clearpage
-\subsection{静的解析による最適化の効果}
-\label{sec:optimizations}
-\subsubsection{自動版共有}
-実験3では，SS-STM と TL2 のそれぞれで，セルごとに版を持つ構成（セル別）と VG を比べる．
+\subsection{自動版共有の効果（実験3）}
+\label{sec:vg}
+\subsubsection{版を共有するセルの範囲と取引時間}
+SS-STM と TL2 のそれぞれで，セルごとに版を持つ構成（セル別）と VG を比べる．
 
 表\ref{tab:versions}は，版を共有するセル数，版語の予約量と使用量，7並列での取引時間の統合中央値の比をアプリごとに示す．
 
@@ -124,8 +124,10 @@ RLAR から VG に変えると，ロック取得のための CAS 試行数は SS
 TL2 では読取り中の中止が5.627回から3.985回へ減り，書込み時の中止は0.160回から0.136回に減った．
 診断版と表\ref{tab:vgpairs}の通常版は別々に実行したため，診断時の中止数と通常版の各反復は対応付けられない．
 
-\subsubsection{特殊化による取引時間の変化}
-図\ref{fig:specialization}は，実験4で測った7並列の取引時間の統合中央値が特殊化によってどれだけ変わったかを示す．
+\subsection{取引コードの特殊化の効果（実験4）}
+\label{sec:specialization}
+\subsubsection{1並列と7並列での取引時間}
+図\ref{fig:specialization}は，7並列の取引時間の統合中央値が特殊化によってどれだけ変わったかを示す．
 
 \figdata{6}{specialization}{7並列の取引時間（ns）．Base 列は36周の統合中央値，他の列は同じ方式の Base の統合中央値から各構成の統合中央値を引いた値．
 正は短縮，負は延長．All は PF，RO，RW の併用．}

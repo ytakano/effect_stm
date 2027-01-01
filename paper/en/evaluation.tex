@@ -1,11 +1,17 @@
 \section{Evaluation}
 \label{sec:evaluation}
 
-Experiment~1 compares transaction latency across nine implementations.
-Eight STMs execute transactions written in the same DSL, and a handwritten implementation uses a mutex (Mutex).
-Experiment~2 compares task completion time for four of the STMs and Mutex as the number of workers varies.
-Experiments~3 and~4 examine how version assignment and combinations of transaction code specializations, respectively,
-affect operation counts and execution time.
+We evaluate SS-STM and EffectSTM's compile-time optimizations on eight STAMP applications.
+Transactions can overlap, and workers also compute outside transactions.
+Lower transaction latency need not imply earlier task completion.
+We measure the two times in separate runs and compare how they rank the implementations.
+
+Section~\ref{sec:method} describes the workloads and measurement methods common to all four experiments.
+Experiment~1 (Section~\ref{sec:tx}) compares transaction latency with seven workers across nine implementations.
+Eight STMs execute the same DSL transactions, and a handwritten implementation uses a mutex (Mutex).
+Experiment~2 (Section~\ref{sec:scaling}) compares task completion time for four of the STMs and Mutex as the worker count varies.
+We then measure how two optimizations affect operation counts and execution time in SS-STM and TL2.
+Experiment~3 (Section~\ref{sec:vg}) evaluates automatic version grouping, and Experiment~4 (Section~\ref{sec:specialization}) evaluates code specialization.
 
 \subsection{Workloads and Measurement Methodology}
 \label{sec:method}
@@ -124,7 +130,7 @@ The conflict abort count includes all attempts aborted because of conflicts, inc
 The conflict rate is the fraction of all attempts that end in a conflict abort.
 The \code{RetryLimit} rate is the fraction of all requests that reach this limit at least once.
 
-Table~\ref{tab:matrix} summarizes the timing mode, worker counts, configurations, and planned number of measured runs for each experiment.
+Table~\ref{tab:matrix} lists the section reporting each experiment's results, the timing mode, worker counts, configurations, and planned number of measured runs.
 We conducted one pilot run for each of the 404 conditions and set separate timeouts per application for each timing mode.
 We scheduled three warm-up runs and 36 measured runs per condition, initializing the state in a fresh process for every run.
 Within each experiment, we ran the configurations for each application consecutively using the same input and executable.
@@ -133,21 +139,22 @@ When multiple experiments used the same configuration, we measured it independen
 
 \begin{table*}[tbh]
 \centering\footnotesize
-\caption{Experimental conditions and planned measured runs. Experiment~3 uses different version assignments for K-means and the other applications.}
+\caption{Results sections, experimental conditions, and planned runs.
+Experiment~3 uses different version assignments for K-means and the other applications.}
 \label{tab:matrix}
 \setlength{\tabcolsep}{4pt}
-\begin{tabularx}{\textwidth}{@{}clcYrr@{}}
+\begin{tabularx}{\textwidth}{@{}cclcYrr@{}}
 \toprule
-Exp. & Timing mode & Workers & Comparison & Conditions & Runs \\
+Exp. & Section & Timing mode & Workers & Comparison & Conditions & Runs \\
 \midrule
-1 & Transaction & 7 & Eight STMs and handwritten Mutex & 72 & 2,592 \\
-2 & Task & 1, 3, 5, 7 & SS-STM, TL2, DCTL, DCOTL, and Mutex & 160 & 5,760 \\
-3 & Transaction & 7 & SS-STM and TL2 with per-cell versions and VG on all seven applications other than K-means & 28 & 1,008 \\
-  & Transaction and task & 1, 7 & Both STMs with per-cell versions, RLAR, and VG on K-means & 24 & 864 \\
-4 & Transaction & 7 & Specializations (six configurations for SS-STM and four for TL2) & 80 & 2,880 \\
-  & Transaction & 1 & Specializations (three configurations for SS-STM and two for TL2) & 40 & 1,440 \\
+1 & \ref{sec:tx} & Transaction & 7 & Eight STMs and handwritten Mutex & 72 & 2,592 \\
+2 & \ref{sec:scaling} & Task & 1, 3, 5, 7 & SS-STM, TL2, DCTL, DCOTL, and Mutex & 160 & 5,760 \\
+3 & \ref{sec:vg} & Transaction & 7 & SS-STM and TL2 with per-cell versions and VG on all seven applications other than K-means & 28 & 1,008 \\
+  & & Transaction and task & 1, 7 & Both STMs with per-cell versions, RLAR, and VG on K-means & 24 & 864 \\
+4 & \ref{sec:specialization} & Transaction & 7 & Specializations (six configurations for SS-STM and four for TL2) & 80 & 2,880 \\
+  & & Transaction & 1 & Specializations (three configurations for SS-STM and two for TL2) & 40 & 1,440 \\
 \midrule
-\multicolumn{4}{@{}l}{Total} & 404 & 14,544 \\
+\multicolumn{5}{@{}l}{Total} & 404 & 14,544 \\
 \bottomrule
 \end{tabularx}
 \end{table*}
@@ -209,3 +216,12 @@ We allocated memory in advance for the input buffers, the shared store, each wor
 We touched every page and verified that the call to \code{mlockall(MCL_CURRENT)} had locked the pages in memory before timing began.
 In preliminary checks with smaller inputs, we monitored memory allocations and deallocations and traced system calls.
 These checks confirmed that recording measurements required no dynamic memory management or file I/O during the timed interval.
+
+We compared each application's results across all completed runs of the four experiments.
+Bayes accepted 107 edits in 108 rounds and achieved a final score of $-65{,}016.682$.
+Genome reconstructed the original sequence from 16,321 distinct fragments, and Intruder found dictionary matches in 29,395 flows.
+K-means converged after 62 cluster updates. Its sum of squared errors was 304,321.720 after converting quantized coordinates back to standardized units.
+SSCA2 produced 22,362,277 complementary edges.
+These results were identical across implementations and worker counts.
+The number of paths routed by Labyrinth ranged from 509 to 512, and the number of mesh refinements in Yada ranged from 419,944 to 423,310.
+The minimum angle in Yada exceeded $15^\circ$ in every completed run.

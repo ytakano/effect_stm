@@ -1,9 +1,9 @@
-\subsection{Effects of Optimizations Based on Static Analysis}
-\label{sec:optimizations}
+\subsection{Automatic Version Grouping (Experiment~3)}
+\label{sec:vg}
 
-\subsubsection{Automatic version grouping}
+\subsubsection{Coverage and transaction latency}
 
-Experiment~3 compares per-cell versions with VG for SS-STM and TL2.
+We compare per-cell versions with VG for SS-STM and TL2.
 Table~\ref{tab:versions} reports the number of cells that share versions and the bytes reserved and used for 64-bit version words in each application.
 The store reserves the same space with and without VG.
 The percentage reduction is the fraction of reserved version words that VG leaves unused.
@@ -144,9 +144,12 @@ For both STMs, aborts during reads were the most frequent and showed the largest
 For TL2, aborts during reads fell from 5.627 to 3.985 and aborts during write-lock acquisition fell from 0.160 to 0.136.
 We ran the diagnostic and standard builds separately, so the diagnostic abort counts cannot be paired with individual repetitions in Table~\ref{tab:vgpairs}.
 
-\subsubsection{Changes in transaction latency with specialization}
+\subsection{Code Specialization (Experiment~4)}
+\label{sec:specialization}
 
-Fig.~\ref{fig:specialization} shows how specialization changed the pooled median transaction latency with seven workers in Experiment~4.
+\subsubsection{Transaction latency with one and seven workers}
+
+Fig.~\ref{fig:specialization} shows how specialization changed the pooled median transaction latency with seven workers.
 
 \figdata{4}{specialization}{Transaction latency (ns) with seven workers.
 The Base column gives the pooled median across 36 runs.
