@@ -124,3 +124,207 @@ fn verifier_rechecks_the_declaration_prefix_methods_and_visibility() {
         assert!(store.verify_shared(&[], WORD, &code).is_none(), "{code:?}");
     }
 }
+
+fn value_store() -> Store {
+    Store::shared(
+        vec![stm_ir::StructDef {
+            name: "Totals".into(),
+            fields: vec![("left".into(), Type::U64), ("right".into(), Type::U64)],
+        }]
+        .into(),
+        &[Shared {
+            kind: Kind::Value(WORD, Some(4)),
+            capacity: 4,
+            initial: None,
+        }],
+    )
+    .unwrap()
+}
+
+fn init(local: usize, ty: Ty, value: usize) -> Step {
+    Step::LocalInit { local, ty, value }
+}
+
+fn read(local: usize, field: Option<usize>) -> Step {
+    Step::LocalRead { local, field }
+}
+
+fn write(local: usize, field: Option<usize>, value: usize) -> Step {
+    Step::LocalWrite {
+        local,
+        field,
+        value,
+    }
+}
+
+#[test]
+fn transfers_charge_only_the_selected_width_and_keep_the_scratch_layout() {
+    use stm_ir::containers::program_hash;
+
+    let store = value_store();
+    let pair = Ty::Value(Type::Struct(0));
+    let program = |field| {
+        [
+            Step::Param(0),
+            Step::LocalDecl(vec![Local::BitSet(1); 32]),
+            init(0, pair, 0),
+            read(0, Some(0)),
+            write(0, Some(field), 3),
+            read(0, None),
+            write(0, None, 5),
+            Step::Return(5),
+        ]
+    };
+    let code = program(1);
+    let checked = store.verify_for_emission(&[pair], pair, &code).unwrap();
+    assert_eq!(checked.local_words, 32);
+    let b = checked.bounds;
+    assert_eq!((b.reads, b.writes), (0, 0));
+    assert_eq!(b.ticks, 32 + 3 + 1 + 1 + 3 + 3 + 1);
+    assert_eq!(b.temp_words, 32 * 6 + 4 + 4 + 2 + 4);
+    let hash = |field| program_hash(&store, &[pair], pair, &program(field));
+    assert_ne!(hash(1), hash(0));
+    assert_eq!(hash(1), program_hash(&store, &[pair], pair, &code));
+}
+
+#[test]
+fn mutable_values_require_a_unique_pure_initializer_in_their_own_function() {
+    use stm_ir::containers::{Method, Operation};
+    let store = value_store();
+    let shared_read = || {
+        Step::Call(
+            Operation {
+                field: 0,
+                method: Method::Read,
+                limit: None,
+            },
+            vec![1],
+        )
+    };
+    let index = || Step::Index { field: 0, index: 0 };
+    let first = || init(0, WORD, 0);
+    let literal = || Step::Literal(Value::Constant(1));
+    for body in [
+        vec![read(0, None)],
+        vec![write(0, None, 0)],
+        vec![first(), first()],
+        vec![init(1, WORD, 0)],
+        vec![init(0, WORD, 1)],
+        vec![init(0, Ty::Value(Type::U64), 0)],
+        vec![first(), read(1, None)],
+        vec![first(), read(0, Some(0))],
+        vec![first(), write(0, Some(0), 0)],
+        vec![first(), Step::Literal(Value::U64(0)), write(0, None, 2)],
+        vec![first(), read(0, None), init(1, WORD, 2)],
+        vec![index(), shared_read(), init(0, WORD, 2)],
+        vec![
+            first(),
+            Step::Index { field: 0, index: 0 },
+            write(0, None, 2),
+            Step::Call(
+                Operation {
+                    field: 0,
+                    method: Method::Read,
+                    limit: None,
+                },
+                vec![2],
+            ),
+        ],
+        vec![
+            Step::Literal(Value::Bool(true)),
+            Step::If {
+                condition: 1,
+                body: vec![first()],
+            },
+        ],
+        vec![Step::Repeat {
+            count: 0,
+            limit: 1,
+            body: vec![first()],
+        }],
+        vec![
+            first(),
+            Step::Inline {
+                body: vec![read(0, None), Step::Return(2)],
+                output: WORD,
+            },
+        ],
+        vec![
+            Step::Inline {
+                body: vec![Step::Return(0)],
+                output: WORD,
+            },
+            init(0, WORD, 1),
+        ],
+    ] {
+        let mut code = vec![literal()];
+        code.extend(body);
+        code.push(Step::Return(0));
+        assert!(store.verify_shared(&[], WORD, &code).is_none(), "{code:?}");
+    }
+    let explicit = Store::new(Definitions::default(), &[Kind::Var], 0).unwrap();
+    let code = [literal(), first(), read(0, None), Step::Return(2)];
+    assert!(store.verify_shared(&[], WORD, &code).is_some());
+    assert!(explicit.verify_for_emission(&[], WORD, &code).is_none());
+
+    let defs = store.definitions();
+    for ty in [
+        Ty::Unit,
+        Ty::SymbolId,
+        Ty::FixedStr(4),
+        Ty::Value(Type::Enum(0)),
+        Ty::Value(Type::Ref(0)),
+        Ty::Value(Type::NodeRef(0)),
+        Ty::Value(Type::Struct(1)),
+    ] {
+        assert_eq!(ty.local_target(None, defs), None);
+    }
+    assert_eq!(Ty::Value(Type::Struct(0)).local_target(Some(2), defs), None);
+    let nodes = vec![stm_ir::StructDef {
+        name: "Link".into(),
+        fields: vec![("next".into(), Type::NodeRef(0))],
+    }]
+    .into();
+    assert_eq!(Ty::Value(Type::Struct(0)).local_target(None, &nodes), None);
+}
+
+#[test]
+fn mutable_slots_count_toward_the_register_limit_even_for_literal_initializers() {
+    let store = value_store();
+    let mut code = vec![Step::Literal(Value::Constant(0))];
+    code.extend((0..stm_ir::MAX_REGISTERS).map(|local| init(local, WORD, 0)));
+    code.push(Step::Return(0));
+    assert!(store.verify_shared(&[], WORD, &code).is_some());
+    code.insert(code.len() - 1, read(0, None));
+    assert!(store.verify_shared(&[], WORD, &code).is_none());
+}
+
+#[test]
+fn nested_writes_exclude_callee_locals_and_deduplicate_field_updates() {
+    use stm_ir::containers::written_locals;
+    let code = [Step::Repeat {
+        count: 0,
+        limit: 4,
+        body: vec![
+            Step::If {
+                condition: 1,
+                body: vec![write(2, Some(0), 1)],
+            },
+            Step::OrElse {
+                left: vec![write(2, Some(1), 1)],
+                right: vec![Step::Match {
+                    subject: 0,
+                    id: 0,
+                    arms: vec![vec![write(1, None, 0)]],
+                    output: None,
+                }],
+                output: None,
+            },
+            Step::Inline {
+                body: vec![write(0, None, 0)],
+                output: WORD,
+            },
+        ],
+    }];
+    assert_eq!(written_locals(&code), [1, 2].into());
+}

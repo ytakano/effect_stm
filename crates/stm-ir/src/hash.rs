@@ -50,6 +50,10 @@ impl ContainerHash {
                 self.write_str(", ")?;
             }
             match step {
+                // Version only the new instructions, including nested ones.
+                Step::LocalInit { .. } | Step::LocalRead { .. } | Step::LocalWrite { .. } => {
+                    write!(self, "v2/{step:?}")?;
+                }
                 Step::Literal(Value::F32Bits(bits)) => {
                     self.write_str("Literal(F32Bits(")?;
                     self.0 = bits.to_le_bytes().into_iter().fold(self.0, append);

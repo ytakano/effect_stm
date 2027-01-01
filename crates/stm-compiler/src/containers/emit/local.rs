@@ -1,6 +1,49 @@
-//! Borrow disjoint worker slices for exactly one call to the attempt body.
+//! Emit typed attempt variables and borrow disjoint worker slices for scratch.
 use super::*;
 use stm_ir::containers::{Local, LocalLayout, LocalMethod};
+
+pub(super) fn value_types(code: &[Step]) -> Vec<Ty> {
+    code.iter()
+        .filter_map(|step| match step {
+            Step::LocalInit { ty, .. } => Some(*ty),
+            _ => None,
+        })
+        .collect()
+}
+
+pub(super) fn variable(index: usize) -> Ident {
+    format_ident!("__value{index}")
+}
+
+pub(super) fn transfer(item: Ty, defs: &Definitions) -> TokenStream {
+    match item.words(defs).expect("verified transfer width") - 1 {
+        0 => TokenStream::new(),
+        ticks => quote!(tx.ticks(#ticks)?;),
+    }
+}
+
+pub(super) fn target(
+    index: usize,
+    field: Option<usize>,
+    types: &[Ty],
+    defs: &Definitions,
+) -> (TokenStream, TokenStream) {
+    let name = variable(index);
+    let item = types[index];
+    let place = if let Some(field) = field {
+        let Ty::Value(Type::Struct(id)) = item else {
+            unreachable!("verified local projection")
+        };
+        let field = ident(&defs.structure(id).unwrap().fields[field].0);
+        quote!(#name.#field)
+    } else {
+        quote!(#name)
+    };
+    let target = item
+        .local_target(field, defs)
+        .expect("verified local target");
+    (place, transfer(target, defs))
+}
 
 // Define the backing array inside the generated module. Only its transaction
 // submodules may borrow the words, even when a caller owns the context.

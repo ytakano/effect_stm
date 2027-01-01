@@ -162,3 +162,39 @@ fn mixed_layout_charges_resets_and_preserves_operand_order() {
     };
     assert_ne!(hash("i,n"), hash("n,i"));
 }
+
+#[test]
+fn value_declarations_are_typed_and_separate_from_scratch() {
+    let body = "local {a:u32=i, q:Queue<u32,4>, b:u32=1} q.push_back(a); b=q.pop_front()+b; b";
+    let module = parsed(body);
+    let tx = &module.transactions[0];
+    assert_eq!(tx.local_words, 6);
+    assert_eq!((tx.bounds.reads, tx.bounds.writes), (0, 0));
+    let renamed = parsed(&body.replace("a:", "n:").replace("(a)", "(n)"));
+    assert_eq!(
+        tx.program_hash(&module.store),
+        renamed.transactions[0].program_hash(&renamed.store)
+    );
+    let slots = (0..32)
+        .map(|i| format!("q{i}: BitSet<1>,"))
+        .collect::<String>();
+    assert_eq!(
+        parsed(&format!("local {{ {slots} a:u32=i }} a")).transactions[0].local_words,
+        32
+    );
+    for (body, message) in [
+        ("local {a:u32=i,b:u32=a} b", "pure"),
+        ("local {a:u32=a} a", "pure"),
+        ("local {a:u32=helper(i)} a", "pure"),
+        ("local {a:u32=read(x)} a", "pure"),
+        ("local {a:u32=1,a:u32=2} a", "duplicate"),
+        ("local {a:u32=1,q:Queue<u32,1>,a:BitSet<2>} a", "duplicate"),
+        ("local {a:u32=i} let a=1; a", "duplicate"),
+        ("local {a:u32=i} for a in 0..1 {} a", "duplicate"),
+        ("local {a:u32=true} a", "type mismatch"),
+        ("local {a:u32=i} a=false; a", "type mismatch"),
+        ("local {a:u32=} a", "missing local initializer"),
+    ] {
+        reject(body, message);
+    }
+}

@@ -67,6 +67,28 @@ fn records(extra: TokenStream) -> Module {
 }
 
 #[test]
+fn changing_a_local_index_cannot_group_different_rows() {
+    let m = compile(quote! {
+        pub mod m {
+            pub shared { a: [u32; 2], b: [u32; 2] }
+            pub transaction update(i: u32, n: u32) -> u32 {
+                local { row: u32 = i }
+                write(a[row], 1);
+                for k in 0..bounded(n, 2) {
+                    if k == 0 { row = 1 - row; }
+                }
+                write(b[row], 2);
+                row
+            }
+        }
+    })
+    .unwrap();
+    for mode in [Mode::Legacy, Mode::Writers, Mode::Rlar] {
+        check_plan(&m, infer_with(&m, mode), &[0, 1, 2, 3]);
+    }
+}
+
+#[test]
 fn fixed_iterations_and_affine_spans_match_even_across_local_returns() {
     let m = records(quote! {
         pub transaction sample(i: u32) -> u32 { read(pixels[i].x) }

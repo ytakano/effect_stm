@@ -387,6 +387,7 @@ struct Builder<'a> {
     in_alternative: bool,
     fields: &'a HashMap<Ident, usize>,
     locals: HashMap<Ident, usize>,
+    mutable: HashMap<Ident, (usize, Ty)>,
     scratch: HashMap<Ident, (usize, stm_ir::containers::Local)>,
     bindings: Vec<Ident>,
     types: Vec<Ty>,
@@ -420,6 +421,7 @@ impl<'a> Builder<'a> {
             store,
             fields,
             locals: HashMap::new(),
+            mutable: HashMap::new(),
             scratch: HashMap::new(),
             bindings: Vec::new(),
             types: vec![],
@@ -522,6 +524,7 @@ impl<'a> Builder<'a> {
                     || stm_ir::reserved_type(&id.to_string())))
             || self.fields.contains_key(&id)
             || (self.active.len() == 1 && self.scratch.contains_key(&id))
+            || self.mutable.contains_key(&id)
             || self.locals.insert(id.clone(), r).is_some()
         {
             return Err(Error::new(id.span(), "duplicate or reserved binding"));
@@ -536,7 +539,11 @@ impl<'a> Builder<'a> {
             return Err(Error::new(span, "too many container instructions"));
         }
         self.instructions += 1;
-        self.components += match t {
+        let storage = match step {
+            Step::LocalInit { ty, .. } => ty,
+            _ => t,
+        };
+        self.components += match storage {
             _ if self.helpers.is_some() && matches!(step, Step::Literal(_)) => 0,
             Ty::Value(t) => self.values.width(t).expect("verified type"),
             Ty::FixedStr(_) | Ty::SymbolId => 1,
@@ -882,6 +889,9 @@ impl<'a> Builder<'a> {
         }
         if let Some(&r) = self.locals.get(&id) {
             return Ok(r);
+        }
+        if let Some(&(local, ty)) = self.mutable.get(&id) {
+            return self.read_local(input, local, ty, span);
         }
         if self.active.len() == 1 && self.scratch.contains_key(&id) {
             return self.local_op(id, input, depth);

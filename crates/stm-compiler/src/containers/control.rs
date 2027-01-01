@@ -151,6 +151,8 @@ impl<'a> Builder<'a> {
                 self.for_loop(input, depth, None)?;
             } else if input.peek(Token![break]) {
                 return Err(input.error("expected if condition { break; } inside a bounded loop"));
+            } else if self.starts_assignment(input)? {
+                self.assign_local(input, depth)?;
             } else if input.peek(Ident) && input.peek2(Token![=]) && !input.peek2(Token![==]) {
                 let id = name(input)?;
                 if carry.take() != Some(&id) {
@@ -261,7 +263,7 @@ impl<'a> Builder<'a> {
     ) -> Result<usize> {
         let args;
         parenthesized!(args in input);
-        if !self.scratch.is_empty() {
+        if !self.scratch.is_empty() || !self.mutable.is_empty() {
             return Err(Error::new(
                 span,
                 "or_else cannot be combined with a local block",
@@ -462,6 +464,7 @@ impl<'a> Builder<'a> {
         self.active.push(id.clone());
         let outer = std::mem::take(&mut self.code);
         let params = std::mem::take(&mut self.locals);
+        let mutable = std::mem::take(&mut self.mutable);
         let scope = self.bindings.len();
         let base = self.types.len();
         let output = std::mem::replace(&mut self.output, f.result);
@@ -481,6 +484,7 @@ impl<'a> Builder<'a> {
         self.constants.truncate(base);
         self.bindings.truncate(scope);
         self.locals = params;
+        self.mutable = mutable;
         self.active.pop();
         let register = self.push(
             Step::Inline {

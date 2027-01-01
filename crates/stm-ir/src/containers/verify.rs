@@ -151,6 +151,7 @@ struct Savepoint {
 struct Verifier<'a> {
     store: &'a Store,
     locals: &'a [Local],
+    value_locals: Vec<Ty>,
     values: Values,
     types: Vec<Ty>,
     constants: Vec<ConstantValue>,
@@ -173,6 +174,13 @@ struct Verifier<'a> {
 struct Path(Option<Bounds>);
 
 impl Path {
+    fn transfer(&mut self, ty: Ty, defs: &Definitions) -> Option<()> {
+        self.append(Bounds {
+            ticks: ty.words(defs)?.checked_sub(1)?,
+            ..Bounds::default()
+        })
+    }
+
     fn append(&mut self, cost: Bounds) -> Option<()> {
         if let Some(bounds) = &mut self.0 {
             bounds.append(cost)?;
@@ -246,6 +254,7 @@ impl Store {
         let mut v = Verifier {
             store: self,
             locals: &[],
+            value_locals: Vec::new(),
             values: Values {
                 definitions: self.definitions.clone(),
                 ..Values::default()
@@ -290,7 +299,7 @@ impl Store {
         }));
         let mut paths = v.function(body, output, start, 0)?.returns;
         // Branch rollback cannot restore local state, even across an inlined call.
-        if !v.locals.is_empty() && !v.savepoints.is_empty() {
+        if (!v.locals.is_empty() || !v.value_locals.is_empty()) && !v.savepoints.is_empty() {
             return None;
         }
         paths.include_path(v.stops);
@@ -327,10 +336,16 @@ fn integer(ty: Ty) -> bool {
 
 impl Verifier<'_> {
     fn push(&mut self, step: &Step, ty: Ty, inline: Option<ConstantValue>) -> Option<()> {
-        let words = ty.words(&self.store.definitions)?;
+        // An initializer occupies mutable storage but has no SSA result.
+        // The source and every later immutable snapshot are charged separately.
+        let storage = match *step {
+            Step::LocalInit { ty, .. } => ty,
+            _ => ty,
+        };
+        let words = storage.words(&self.store.definitions)?;
         self.register_words = self.register_words.checked_add(words)?;
         if self.store.shared_layout().is_none() || !matches!(step, Step::Literal(_)) {
-            self.components += match ty {
+            self.components += match storage {
                 Ty::Value(t) => self.values.width(t)?,
                 Ty::FixedStr(_) | Ty::SymbolId => 1,
                 Ty::Unit => 0,
@@ -493,11 +508,29 @@ impl Verifier<'_> {
         let base = self.types.len();
         let mut indices = vec![];
         let mut flow = None;
+        let mut prefix = matches!(scope, Scope::Function) && depth == 0;
         for step in code {
             if flow.is_some() {
                 return None;
             }
-            if !matches!(step, Step::Call(..)) {
+            prefix &= matches!(
+                step,
+                Step::Literal(_)
+                    | Step::Construct { .. }
+                    | Step::Project(..)
+                    | Step::Binary(..)
+                    | Step::Not(_)
+                    | Step::Neg(_)
+                    | Step::Cast(..)
+                    | Step::LocalInit { .. }
+            );
+            if !matches!(
+                step,
+                Step::Call(..)
+                    | Step::LocalInit { .. }
+                    | Step::LocalRead { .. }
+                    | Step::LocalWrite { .. }
+            ) {
                 path.append(Bounds {
                     ticks: 1,
                     ..Bounds::default()
@@ -506,6 +539,28 @@ impl Verifier<'_> {
             let mut inline = None;
             let ty = match *step {
                 Step::Param(_) | Step::LocalDecl(_) => return None,
+                Step::LocalInit { local, ty, value } => {
+                    self.store.shared_layout()?;
+                    if !prefix || local != self.value_locals.len() {
+                        return None;
+                    }
+                    let defs = self.store.definitions();
+                    self.expect(value, ty.local_target(None, defs)?)?;
+                    self.value_locals.push(ty);
+                    path.transfer(ty, defs)?;
+                    Ty::Unit
+                }
+                Step::LocalRead { local, field } | Step::LocalWrite { local, field, .. } => {
+                    let defs = self.store.definitions();
+                    let ty = self.value_locals.get(local)?.local_target(field, defs)?;
+                    path.transfer(ty, defs)?;
+                    if let Step::LocalWrite { value, .. } = *step {
+                        self.expect(value, ty)?;
+                        Ty::Unit
+                    } else {
+                        ty
+                    }
+                }
                 Step::LocalOp {
                     local,
                     method,
@@ -612,7 +667,9 @@ impl Verifier<'_> {
                 }
                 Step::Inline { ref body, output } => {
                     let outer = std::mem::take(&mut self.locals);
+                    let values = std::mem::take(&mut self.value_locals);
                     let helper = self.function(body, output, path, depth + 1)?;
+                    self.value_locals = values;
                     self.locals = outer;
                     path = helper.returns;
                     inline = Some(helper.constant);

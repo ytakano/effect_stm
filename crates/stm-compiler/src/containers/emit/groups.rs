@@ -312,10 +312,15 @@ impl Analysis {
                 },
                 // A return is terminal in its verified block. Its caller
                 // separates all continuations except a straight-line join.
+                // A mutable local read gets a fresh value number. Its initial
+                // value may have changed on any path reaching this step.
                 Step::Param(_)
                 | Step::Index { .. }
                 | Step::Return(_)
                 | Step::LocalDecl(_)
+                | Step::LocalInit { .. }
+                | Step::LocalRead { .. }
+                | Step::LocalWrite { .. }
                 | Step::LocalSet { .. }
                 | Step::LocalOp { .. } => Ty::Unit,
             };

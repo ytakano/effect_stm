@@ -3,6 +3,37 @@ use super::*;
 use std::collections::BTreeSet;
 use stm_ir::containers::{Local, LocalMethod};
 
+pub(super) fn transfer(ty: Ty, defs: &Definitions, observer: &mut impl Observer) -> Result<()> {
+    let words = ty.words(defs).ok_or(Failure::Invalid)?;
+    for _ in 1..words {
+        observer.tick()?;
+    }
+    Ok(())
+}
+
+impl Model<'_> {
+    pub(super) fn target(
+        &mut self,
+        local: usize,
+        field: Option<usize>,
+    ) -> Result<(Ty, &mut Value)> {
+        let (ty, value) = self.variables.get_mut(local).ok_or(Failure::Invalid)?;
+        let target = ty
+            .local_target(field, self.schema.definitions())
+            .ok_or(Failure::Invalid)?;
+        let value = match field {
+            None => value,
+            Some(index) => {
+                let Value::Struct { fields, .. } = value else {
+                    return Err(Failure::Invalid);
+                };
+                fields.get_mut(index).ok_or(Failure::Invalid)?
+            }
+        };
+        Ok((target, value))
+    }
+}
+
 #[derive(Clone)]
 pub(super) enum Scratch {
     Queue(u32, VecDeque<u32>),

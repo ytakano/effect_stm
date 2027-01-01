@@ -74,14 +74,9 @@ impl Builder<'_> {
             return Err(Error::new(span, "expected at least one local declaration"));
         }
         let mut locals = Vec::new();
+        let mut initializers = Vec::new();
         while !declarations.is_empty() {
             let id = name(&declarations)?;
-            if locals.len() == MAX_CELLS {
-                return Err(Error::new(
-                    id.span(),
-                    "too many local declarations (maximum 32)",
-                ));
-            }
             let text = id.to_string();
             if crate::builtin(&id)
                 || shared::reserved(&text)
@@ -93,6 +88,7 @@ impl Builder<'_> {
                 )
                 || self.locals.contains_key(&id)
                 || self.scratch.contains_key(&id)
+                || self.mutable.contains_key(&id)
                 || self.fields.contains_key(&id)
                 || self.store.definitions().type_id(&text).is_some()
                 || self
@@ -103,14 +99,39 @@ impl Builder<'_> {
                 return Err(Error::new(id.span(), "duplicate or reserved local name"));
             }
             declarations.parse::<Token![:]>()?;
-            let local = shape(&declarations)?;
-            self.scratch.insert(id, (locals.len(), local));
-            locals.push(local);
+            if declarations.peek(syn::token::Bracket) || declarations.peek2(Token![<]) {
+                if locals.len() == MAX_CELLS {
+                    return Err(Error::new(
+                        id.span(),
+                        "too many local declarations (maximum 32)",
+                    ));
+                }
+                let local = shape(&declarations)?;
+                self.scratch.insert(id, (locals.len(), local));
+                locals.push(local);
+            } else {
+                let t = ty(&declarations, self.store.definitions())?;
+                if t != WORD {
+                    return Err(Error::new(id.span(), "expected a u32 local value"));
+                }
+                declarations.parse::<Token![=]>()?;
+                // Delay expressions until all scratch declarations occupy their single prefix.
+                let mut tokens = TokenStream::new();
+                while !declarations.is_empty() && !declarations.peek(Token![,]) {
+                    tokens.extend([declarations.parse::<TokenTree>()?]);
+                }
+                if tokens.is_empty() {
+                    return Err(declarations.error("missing local initializer"));
+                }
+                let local = self.mutable.len();
+                self.mutable.insert(id.clone(), (local, t));
+                initializers.push((id.span(), local, t, tokens));
+            }
             if !declarations.is_empty() {
                 declarations.parse::<Token![,]>()?;
             }
         }
-        if LocalLayout::checked(&locals).is_none() {
+        if !locals.is_empty() && LocalLayout::checked(&locals).is_none() {
             // At most 32 u32 capacities, plus two header words per queue.
             let requested: u64 = locals.iter().map(|local| local.words()).sum();
             return Err(Error::new(
@@ -118,7 +139,92 @@ impl Builder<'_> {
                 format!("local storage requires {requested} words (maximum {MAX_LOCAL_WORDS})"),
             ));
         }
-        self.push(Step::LocalDecl(locals), Ty::Unit, span)?;
+        if !locals.is_empty() {
+            self.push(Step::LocalDecl(locals), Ty::Unit, span)?;
+        }
+        for (at, local, ty, tokens) in initializers {
+            let start = self.code.len();
+            let value = (|expr: ParseStream| self.value_expr(expr, 0, 0)).parse2(tokens)?;
+            if !self.code[start..].iter().all(|s| {
+                matches!(
+                    s,
+                    Step::Literal(_)
+                        | Step::Binary(..)
+                        | Step::Neg(_)
+                        | Step::Not(_)
+                        | Step::Cast(..)
+                        | Step::Construct { .. }
+                        | Step::Project(..)
+                )
+            }) {
+                return Err(Error::new(
+                    at,
+                    "local initializer must be a pure expression of parameters and constants",
+                ));
+            }
+            self.expect(value, ty, at)?;
+            self.push(Step::LocalInit { local, ty, value }, Ty::Unit, at)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn starts_assignment(&self, input: ParseStream) -> Result<bool> {
+        if !input.peek(Ident) {
+            return Ok(false);
+        }
+        let look = input.fork();
+        let id = name(&look)?;
+        if !self.mutable.contains_key(&id) {
+            return Ok(false);
+        }
+        Ok(look.peek(Token![=]) && !look.peek(Token![==]))
+    }
+
+    pub(super) fn read_local(
+        &mut self,
+        _input: ParseStream,
+        local: usize,
+        ty: Ty,
+        at: Span,
+    ) -> Result<usize> {
+        // Reuse a whole single-word write's immutable source in the same block.
+        // A branch or loop that may update this local ends the equivalence.
+        if ty.words(self.store.definitions()) == Some(1) {
+            for step in self.code.iter().rev() {
+                match *step {
+                    Step::LocalWrite {
+                        local: dst,
+                        field: None,
+                        value,
+                    } if dst == local => return Ok(value),
+                    _ if stm_ir::containers::written_locals(std::slice::from_ref(step))
+                        .contains(&local) =>
+                    {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.push(Step::LocalRead { local, field: None }, ty, at)
+    }
+
+    pub(super) fn assign_local(&mut self, input: ParseStream, depth: usize) -> Result<()> {
+        let id = name(input)?;
+        let (local, ty) = self.mutable[&id];
+        input.parse::<Token![=]>()?;
+        let value = self.value_expr(input, 0, depth)?;
+        self.expect(value, ty, id.span())?;
+        input.parse::<Token![;]>()?;
+        self.push(
+            Step::LocalWrite {
+                local,
+                field: None,
+                value,
+            },
+            Ty::Unit,
+            id.span(),
+        )?;
         Ok(())
     }
 

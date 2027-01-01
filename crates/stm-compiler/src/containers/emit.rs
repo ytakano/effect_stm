@@ -471,6 +471,7 @@ fn call(store: &Store, op: Operation, operands: &[usize], access: WordAccess) ->
 struct Targets<'a> {
     helper: Option<&'a syn::Lifetime>,
     retry: Option<&'a syn::Lifetime>,
+    variables: &'a [Ty],
     level: usize,
 }
 
@@ -513,6 +514,36 @@ fn step(
             return quote!(let #dst=self.#a;);
         }
         Step::LocalDecl(ref locals) => return local::declare(locals),
+        Step::LocalInit {
+            local,
+            ty: item,
+            value,
+        } => {
+            let name = local::variable(local);
+            let value = reg(value);
+            let t = ty(item, store.definitions());
+            let charge = local::transfer(item, store.definitions());
+            return quote! {
+                #charge
+                #[allow(unused_mut, reason="a DSL variable may only be read")]
+                let mut #name: #t = #value;
+            };
+        }
+        Step::LocalRead { local, field } => {
+            let (place, charge) =
+                local::target(local, field, targets.variables, store.definitions());
+            return quote!(#charge let #dst = #place;);
+        }
+        Step::LocalWrite {
+            local,
+            field,
+            value,
+        } => {
+            let (place, charge) =
+                local::target(local, field, targets.variables, store.definitions());
+            let value = reg(value);
+            return quote!(#charge #place = #value;);
+        }
         Step::LocalSet {
             local,
             index,
@@ -654,8 +685,10 @@ fn step(
         Step::Inline { ref body, output } => {
             let label = syn::Lifetime::new(&format!("'_helper{level}"), Span::call_site());
             let t = ty(output, store.definitions());
+            let variables = local::value_types(body);
             let inner_targets = Targets {
                 helper: Some(&label),
+                variables: &variables,
                 level: level + 1,
                 ..targets
             };
@@ -1006,11 +1039,16 @@ fn transaction(
         arithmetic: arithmetic.into_iter(),
         branch_writes: tx.branch_writes.iter(),
     };
+    let variables = local::value_types(&tx.code);
+    let targets = Targets {
+        variables: &variables,
+        ..Targets::default()
+    };
     let body = tx
         .code
         .iter()
         .enumerate()
-        .map(|(i, s)| step(store, i, s, rt, Targets::default(), &mut metadata))
+        .map(|(i, s)| step(store, i, s, rt, targets, &mut metadata))
         .collect::<TokenStream>();
     debug_assert!(metadata.arithmetic.next().is_none());
     debug_assert!(metadata.branch_writes.next().is_none());

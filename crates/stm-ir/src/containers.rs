@@ -10,6 +10,36 @@ pub use crate::hash::container_program_hash as program_hash;
 pub use shared::{Shared, SharedLayout};
 pub use verify::{BRANCH_FRAME_WORDS, ConstantValue, Emission};
 
+/// Values this block may change, including field writes and nested branches.
+/// Inlined functions have a separate namespace and cannot mutate caller locals.
+pub fn written_locals(code: &[Step]) -> std::collections::BTreeSet<usize> {
+    fn collect(code: &[Step], written: &mut std::collections::BTreeSet<usize>) {
+        for step in code {
+            match step {
+                Step::LocalWrite { local, .. } => {
+                    written.insert(*local);
+                }
+                Step::If { body, .. }
+                | Step::Repeat { body, .. }
+                | Step::RepeatCarry { body, .. } => collect(body, written),
+                Step::OrElse { left, right, .. } => {
+                    collect(left, written);
+                    collect(right, written);
+                }
+                Step::Match { arms, .. } => {
+                    for arm in arms {
+                        collect(arm, written);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut written = std::collections::BTreeSet::new();
+    collect(code, &mut written);
+    written
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ty {
     Value(Type),
@@ -28,6 +58,22 @@ pub fn scalar_words(t: Type) -> u32 {
 }
 
 impl Ty {
+    /// Type of a whole mutable value or one of its structure fields.
+    /// Excludes container-specific types and all internal reference types.
+    pub fn local_target(self, field: Option<usize>, defs: &Definitions) -> Option<Ty> {
+        if !defs.is_valid() || !matches!(self, Self::Value(_)) {
+            return None;
+        }
+        self.words(defs)?;
+        match (self, field) {
+            (ty, None) => Some(ty),
+            (Self::Value(Type::Struct(id)), Some(i)) => {
+                Some(Self::Value(defs.structure(id)?.fields.get(i)?.1))
+            }
+            _ => None,
+        }
+    }
+
     pub fn comparison(self, defs: &Definitions) -> Comparison {
         match self {
             Self::Value(t) => defs.comparison(t),
@@ -456,6 +502,24 @@ pub enum Step {
     Param(usize),
     /// The only legal position is immediately after all transaction parameters.
     LocalDecl(Vec<Local>),
+    /// Declare and initialize the next value in this function's pure prefix.
+    /// Value ordinals are independent of scratch and SSA register numbers.
+    LocalInit {
+        local: usize,
+        ty: Ty,
+        value: usize,
+    },
+    /// Snapshot a value into an immutable SSA result.
+    LocalRead {
+        local: usize,
+        field: Option<usize>,
+    },
+    /// Replace a whole value or one field after evaluating the source.
+    LocalWrite {
+        local: usize,
+        field: Option<usize>,
+        value: usize,
+    },
     /// Local identifiers are declaration ordinals, independent of SSA registers.
     LocalOp {
         local: usize,

@@ -667,6 +667,7 @@ pub struct Model<'a> {
     fields: Vec<Field>,
     // Only the unpublished copy holds local state.
     scratch: Vec<Scratch>,
+    variables: Vec<(Ty, Value)>,
     symbols: u64,
     published: u32,
 }
@@ -694,6 +695,7 @@ impl<'a> Model<'a> {
             fields,
             symbols: 0,
             scratch: Vec::new(),
+            variables: Vec::new(),
             published: schema
                 .shared_layout()
                 .map_or(0, |layout| layout.initial_segments),
@@ -928,7 +930,14 @@ impl<'a> Model<'a> {
         };
         let defs = self.schema.definitions();
         for step in code {
-            if !matches!(step, Step::Param(_) | Step::LocalDecl(_)) {
+            if !matches!(
+                step,
+                Step::Param(_)
+                    | Step::LocalDecl(_)
+                    | Step::LocalInit { .. }
+                    | Step::LocalRead { .. }
+                    | Step::LocalWrite { .. }
+            ) {
                 observer.tick()?;
             }
             let reg = |i: usize| regs.get(i).ok_or(Failure::Invalid);
@@ -955,6 +964,38 @@ impl<'a> Model<'a> {
                         observer.tick()?;
                     }
                     self.scratch = locals.iter().map(Scratch::new).collect();
+                    unit
+                }
+                Step::LocalInit { local, ty, value } => {
+                    let initial = reg(*value)?;
+                    if self.schema.shared_layout().is_none()
+                        || *local != self.variables.len()
+                        || ty.local_target(None, defs).is_none()
+                        || initial.0 != *ty
+                    {
+                        return Err(Failure::Invalid.into());
+                    }
+                    local::transfer(*ty, defs, observer)?;
+                    self.variables.push(initial.clone());
+                    unit
+                }
+                Step::LocalRead { local, field } => {
+                    let (ty, value) = self.target(*local, *field)?;
+                    local::transfer(ty, defs, observer)?;
+                    (ty, value.clone())
+                }
+                Step::LocalWrite {
+                    local,
+                    field,
+                    value,
+                } => {
+                    let (ty, target) = self.target(*local, *field)?;
+                    let (source_ty, source) = reg(*value)?;
+                    if ty != *source_ty {
+                        return Err(Failure::Invalid.into());
+                    }
+                    local::transfer(ty, defs, observer)?;
+                    target.clone_from(source);
                     unit
                 }
                 Step::LocalSet {
@@ -1168,9 +1209,11 @@ impl<'a> Model<'a> {
                         can_break: false,
                         ..nested
                     };
-                    let exit = self.block(signature, body, inputs, observer, regs, nested)?;
+                    let caller = std::mem::take(&mut self.variables);
+                    let exit = self.block(signature, body, inputs, observer, regs, nested);
+                    self.variables = caller;
                     regs.truncate(base);
-                    match exit {
+                    match exit? {
                         Exit::Return(ty, value) if ty == *output => (ty, value),
                         _ => return Err(Failure::Invalid.into()),
                     }
