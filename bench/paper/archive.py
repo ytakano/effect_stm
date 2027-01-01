@@ -286,8 +286,10 @@ def resume(root, binary, manifest):
 def _inspect(root, binary, m, complete, retain, pending):
     require(not (root/"seal.gz").exists(), "finalized series, use the published tables")
     require("kmeans" not in m or m["kmeans"] is True, "invalid K-means series marker")
+    require("scaling" not in m or m["scaling"] is True, "invalid scaling series marker")
     kmeans = m.get("kmeans", False)
-    plan = schedule(m["stage"], kmeans=kmeans)
+    scaling = m.get("scaling", False)
+    plan = schedule(m["stage"], kmeans=kmeans, scaling=scaling)
     require(m["plan"] == plan, "different schedule")
     series = sha(packed(m))
     hashes = dict(m["inputs"])
@@ -344,8 +346,9 @@ def _inspect(root, binary, m, complete, retain, pending):
             restore_round(root, rec)
         require(type(rec["attempt"]) is int and rec["attempt"] == len(invalid[index])+1 <= 4,
                 "retake bound")
-        validate(row, specification(item, m), m["stage"] == "diagnostic", kmeans=kmeans,
-                 initial_series=not kmeans and m.get("build", {}).get("binary") ==
+        validate(row, specification(item, m), m["stage"] == "diagnostic",
+                 kmeans=kmeans, scaling=scaling,
+                 initial_series=not (kmeans or scaling) and m.get("build", {}).get("binary") ==
                  "e5c8899f905dba8b3f495f748120a1582ad78b60333736f6c4cb2ff062bc8a67")
         remember(hashes, row)
         if path == pending:

@@ -19,6 +19,9 @@ FIGURES = {
     6: variants("ss-base ss-pf ss-ro ss-rw ss-both ss-all tl2-base tl2-ro tl2-rw tl2-both"),
     7: variants("ss-base ss-both ss-all tl2-base tl2-both", 1),
 }
+SCALING_FIGURES = {
+    2: [(engine, p) for engine in ("ss", "mutex", "tl2", "dctl", "dcotl") for p in (1, 3, 5, 7)],
+}
 VG_ENGINES = "ss-all ss-legacy ss-rlar ss tl2-both tl2-legacy tl2-rlar tl2"
 VG_FIGURES = (3, 8, 9, 10)
 KMEANS_FIGURES = {
@@ -100,8 +103,14 @@ def balanced_vg(rng, items):
     return orders
 
 
-def schedule(stage, *, kmeans=False):
+def check_series(diagnostic, *, kmeans=False, scaling=False):
+    if scaling and (diagnostic or kmeans):
+        raise ValueError("scaling is incompatible with diagnostic and kmeans")
+
+
+def schedule(stage, *, kmeans=False, scaling=False):
     """Each measurement ID belongs to one figure only. No shared samples."""
+    check_series(stage == "diagnostic", kmeans=kmeans, scaling=scaling)
     if stage not in ("pilot", "study", "diagnostic", "smoke"):
         raise ValueError(stage)
     rng = Random(101 if stage == "pilot" else 42)
@@ -116,7 +125,7 @@ def schedule(stage, *, kmeans=False):
                                  app=app, workers=workers, engine=engine, rep=rep, position=position))
 
     apps = ("kmeans",) if kmeans else APPS
-    figures = KMEANS_FIGURES if kmeans else FIGURES
+    figures = SCALING_FIGURES if scaling else KMEANS_FIGURES if kmeans else FIGURES
     for f, items in figures.items():
         if stage == "diagnostic" and f not in ((9, 10) if kmeans else (6, 7)):
             continue

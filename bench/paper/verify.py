@@ -3,7 +3,20 @@ import re
 from collections import Counter
 
 from . import kmeans_checks
+from .schedule import SCALING_FIGURES, check_series
 from .stats import histogram, require
+
+# The full-size input fingerprints in paper/ja/data/study/decision.json.
+SCALING_INPUTS = {
+    "bayes": "c6030a2f9ff207f073ff3a1abeb6ac13b47f442e4a29b639023280b1520ecf86",
+    "genome": "92f53e35216b1ce68700965c4ccd3923410ff78b864c40ec8c003650aa6dda45",
+    "intruder": "fb0d3f26a4b58da04caa7d511251f0fc0f9bdbadcdd3cab5297a748e74dd3ad2",
+    "kmeans": kmeans_checks.FULL_INPUT,
+    "labyrinth": "95b975b90ff7790bcfa46c38c6cd0bf5380407451a385016837ffbf842f1c3e7",
+    "ssca2": "6be86e77b20097debd3dadccb64cc90e167ba1910c977e3fbba8889f94fbfe7e",
+    "vacation": "9e359ce1b8e328c6441f61a2d411c1e8aa59353cdcac1c4a8ed2ae55b484d58c",
+    "yada": "e496cf5eabe9ec0f8845b39fc1a56e6013961eec706bbb7056dcbf79468ad560",
+}
 
 BACKENDS = {"gl": "global-try", "mutex": "mutex", "2plsf": "2plsf-bounded-64",
             "mv": "multiverse-bounded-64", "dctl": "dctl-bounded-64",
@@ -105,9 +118,15 @@ def configuration(row, engine, diagnostic):
     require(layout["id"] == expected, f"expected {expected}, got {layout['id']}")
 
 
-def validate(row, spec, diagnostic=False, *, initial_series=False, kmeans=False):
+def validate(row, spec, diagnostic=False, *, initial_series=False, kmeans=False, scaling=False):
     require(row["case"] == spec, "different request")
     engine = spec["engine"]
+    if scaling:
+        check_series(diagnostic, kmeans=kmeans, scaling=scaling)
+        require(not initial_series and spec["mode"] == "task" and spec["app"] in SCALING_INPUTS
+                and (engine, spec["workers"]) in SCALING_FIGURES[2], "invalid scaling case")
+        require(spec["smoke"] or row["input_sha256"] == SCALING_INPUTS[spec["app"]],
+                "scaling input mismatch")
     # All grouped maps for one STM must have identical specialization flags.
     base = engine
     if kmeans and kmeans_checks.VARIANTS.get(engine) in ("legacy", "rlar"):
@@ -194,6 +213,6 @@ def validate(row, spec, diagnostic=False, *, initial_series=False, kmeans=False)
         for flag, key in (("pf", "prefetches"), ("ro", "read_only"), ("rw", "single_reads"),
                           ("rw", "single_writes")):
             require(row["layout"][flag] or not d[key], f"inactive {flag} used")
-    if kmeans:
+    if kmeans or (scaling and spec["app"] == "kmeans"):
         kmeans_checks.check(row, counts)
     return counts

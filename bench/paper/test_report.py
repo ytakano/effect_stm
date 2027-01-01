@@ -76,6 +76,38 @@ class Reporting(unittest.TestCase):
         self.assertEqual(package_lines(s),
                          ["├── stm-macros (proc-macro) (crates/stm-macros) version-groups"])
 
+    def test_scaling_uses_only_complete_pairs_with_the_requested_reference(self):
+        factors = dict(ss=1, mutex=2, tl2=3, dctl=4, dcotl=5)
+        records = {}
+        for item in schedule("study", scaling=True):
+            rec = self.observation(item)
+            records[item["index"]] = rec
+            e, p = item["engine"], item["workers"]
+            rec["row"]["elapsed_ns"] = factors[e]*item["rep"]*(105//p)
+            if item["app"] == "bayes" and item["phase"] == "study" and p == 7:
+                if (e, item["rep"]) in (("ss", 1), ("dctl", 2)) or e == "dcotl":
+                    rec["row"]["status"] = "timeout"
+        out = summarize(records, {}, "study", scaling=True)
+        self.assertEqual(len(out["summary.csv"]), 160)
+        self.assertEqual(len(out["comparisons.csv"]), 288)
+        self.assertEqual(len(out["observations.csv.gz"]), 6240)
+        for r in out["comparisons.csv"]:
+            self.assertEqual((r["figure"], r["mode"]), (2, "task"))
+            e, p, ref = r["engine"], r["workers"], r["reference"]
+            if r["contrast"] == "scaling":
+                self.assertEqual((ref, r["reference_workers"]), (e, 1))
+                self.assertEqual(r["efficiency"], 1 if r["pairs"] else None)
+            else:
+                self.assertEqual((r["contrast"], e, r["reference_workers"]), (ref+"_over_ss", "ss", p))
+                self.assertEqual(r["speedup"], factors[ref] if r["pairs"] else None)
+                if r["app"] == "bayes" and p == 7:
+                    self.assertEqual(r["pairs"], {"mutex": 35, "tl2": 35, "dctl": 34, "dcotl": 0}[ref])
+        with self.assertRaisesRegex(ValueError, "condition coverage"):
+            summarize({}, {}, "pilot", scaling=True)
+        for phase, kmeans in (("diagnostic", False), ("study", True)):
+            with self.assertRaisesRegex(ValueError, "invalid scaling"):
+                summarize({}, {}, phase, scaling=True, kmeans=kmeans)
+
     def test_same_inputs_do_not_allow_a_foreign_pilot(self):
         m = dict(stage="pilot", build=dict(binary="hash"))
         hashes = {"bayes": "a"}
@@ -89,6 +121,13 @@ class Reporting(unittest.TestCase):
         check_freeze(study, m, decision, hashes)
         with self.assertRaisesRegex(ValueError, "decisions differ"):
             check_freeze(study | dict(timeouts={}), m, decision, hashes)
+        scaling = dict(m, scaling=True)
+        frozen = dict(decision, pilot=sha(packed(scaling)), schedule=sha(packed(schedule("study", scaling=True))))
+        check_freeze(scaling, scaling, frozen, hashes)
+        with self.assertRaisesRegex(ValueError, "different pilot"):
+            check_freeze(study, scaling, frozen, hashes)
+        with self.assertRaisesRegex(ValueError, "different pilot"):
+            check_freeze(scaling, m, decision, hashes)
 
     def test_csv_check(self):
         with TemporaryDirectory() as td:

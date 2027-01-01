@@ -16,7 +16,7 @@ from . import kmeans_checks
 from .archive import inspect, journal_files, packed, publish, read, sha
 from .audit import check_audit, executable
 from .inputs import digest
-from .schedule import APPS, FIGURES, KMEANS_FIGURES, VG_FIGURES, mode, schedule
+from .schedule import APPS, FIGURES, KMEANS_FIGURES, SCALING_FIGURES, VG_FIGURES, mode, schedule
 from .stats import counters, diagnostics, paired, pooled, ratio, repetition_ratios, require
 
 
@@ -39,13 +39,15 @@ def key(f, a, e, p):
     return dict(figure=f, app=a, engine=e, workers=p, mode=mode(f))
 
 
-def contrasts(f, e, p, *, kmeans=False):
+def contrasts(f, e, p, *, kmeans=False, scaling=False):
     if f == 1 and e != "ss":
         yield "ss_over_engine", "ss", p
     elif f == 2:
         yield "scaling", e, 1
         if e == "ss":
-            yield "mutex_over_ss", "mutex", p
+            for ref, workers in (SCALING_FIGURES if scaling else FIGURES)[f]:
+                if workers == p and ref != "ss":
+                    yield ref+"_over_ss", ref, p
     elif f in VG_FIGURES:
         base = e.split("-")[0]
         off = "ss-all" if base == "ss" else "tl2-both"
@@ -97,7 +99,9 @@ def paired_conflicts(reference, target):
     return out
 
 
-def summarize(records, invalid, phase, *, interrupted=False, kmeans=False):
+def summarize(records, invalid, phase, *, interrupted=False, kmeans=False, scaling=False):
+    require(not scaling or (not kmeans and phase in ("smoke", "pilot", "study")),
+            "invalid scaling series")
     eligible = defaultdict(dict)
     warm = defaultdict(dict)
     warm_errors = defaultdict(list)
@@ -158,7 +162,7 @@ def summarize(records, invalid, phase, *, interrupted=False, kmeans=False):
         require(len(detail) == (16 if kmeans else 120), "diagnostic coverage")
         return {"diagnostics.csv": detail, **tables}
     apps = ("kmeans",) if kmeans else APPS
-    figures = KMEANS_FIGURES if kmeans else FIGURES
+    figures = SCALING_FIGURES if scaling else KMEANS_FIGURES if kmeans else FIGURES
     require(set(eligible) == {(f, a, e, p) for f, cases in figures.items()
                               for a in apps for e, p in cases}, "condition coverage")
     # Use exactly the same order as the figure specification for the CSV.
@@ -197,7 +201,7 @@ def summarize(records, invalid, phase, *, interrupted=False, kmeans=False):
                         row.update({name: sum(values), name+"_min": min(values),
                                     name+"_max": max(values), name+"_median": median(values)})
                 aggregate.append(row)
-                for label, ref, count in contrasts(f, e, p, kmeans=kmeans):
+                for label, ref, count in contrasts(f, e, p, kmeans=kmeans, scaling=scaling):
                     comparison = paired(valid[f, a, ref, count], valid[k], mode(f))
                     comparison.update(repetition_ratios(medians[f, a, ref, count], medians[k]))
                     if label == "scaling":
@@ -219,8 +223,9 @@ def environment(root, m, records):
     audit = read(root.parent/("diagnostic-audit.gz" if m["stage"] == "diagnostic"
                               else "normal-audit.gz"))
     require(sha(packed(audit)) == m["audit"] and audit["build"] == m["build"], "wrong audit")
-    if m.get("kmeans"):
-        check_audit(audit, m["build"], m["stage"] == "diagnostic", kmeans=True)
+    if m.get("kmeans") or m.get("scaling"):
+        check_audit(audit, m["build"], m["stage"] == "diagnostic",
+                    kmeans=m.get("kmeans", False), scaling=m.get("scaling", False))
     settings = m["build"].copy()
     # Avoid publishing local paths, host names, and kernel session IDs.
     for key in ("features", "runtime"):
@@ -256,6 +261,8 @@ def environment(root, m, records):
     files = {"environment.json": settings, "clocks.csv": clocks}
     if m.get("kmeans"):
         settings["kmeans"] = True
+    if m.get("scaling"):
+        settings["scaling"] = True
     reviews = [read(path) for path in sorted((root/"reviews").glob("*.gz"))]
     if reviews:
         files["clock-reviews.csv"] = reviews
@@ -273,8 +280,10 @@ def environment(root, m, records):
 
 def check_freeze(m, pilot, decision, hashes):
     kmeans = m.get("kmeans", False)
-    require(pilot.get("kmeans", False) is kmeans and decision["inputs"] == hashes
-            and decision["schedule"] == sha(packed(schedule("study", kmeans=kmeans)))
+    scaling = m.get("scaling", False)
+    require(pilot.get("kmeans", False) is kmeans and pilot.get("scaling", False) is scaling
+            and decision["inputs"] == hashes
+            and decision["schedule"] == sha(packed(schedule("study", kmeans=kmeans, scaling=scaling)))
             and decision["pilot"] == sha(packed(pilot))
             and decision["build"] == pilot["build"]["binary"], "different pilot or inputs")
     if m["stage"] != "pilot":
@@ -287,16 +296,18 @@ def reconstruct(base, stage, *, feasibility=False, interrupted=False):
     if interrupted:
         require(stage == "study" and not feasibility, "only a study can be interrupted")
         require(not journal_files(root, "failure"), "unresolved terminal failure")
-    kmeans = read(root/"manifest.gz").get("kmeans", False)
-    binary = executable(stage == "diagnostic", kmeans=kmeans)
+    manifest = read(root/"manifest.gz")
+    kmeans, scaling = manifest.get("kmeans", False), manifest.get("scaling", False)
+    binary = executable(stage == "diagnostic", kmeans=kmeans, scaling=scaling)
     m, records, invalid, hashes = inspect(root, binary, complete=not interrupted)
     require(m["stage"] == stage and m.get("kmeans", False) is kmeans
-            and m["build"]["binary"] == digest(binary), "different executable")
+            and m.get("scaling", False) is scaling and m["build"]["binary"] == digest(binary),
+            "different executable")
     require(set(hashes) == ({"kmeans"} if kmeans else set(APPS)), "missing app inputs")
     if interrupted:
         require(0 < len(records) < len(m["plan"]), "expected a nonempty, incomplete study")
         require(not invalid.get(len(records)), "unresolved environmental rejection")
-    tables = summarize(records, invalid, stage, interrupted=interrupted, kmeans=kmeans)
+    tables = summarize(records, invalid, stage, interrupted=interrupted, kmeans=kmeans, scaling=scaling)
     tables.update(environment(root, m, records))
     if feasibility:
         require(stage == "pilot" and not (base/"freeze.gz").exists()
@@ -307,11 +318,11 @@ def reconstruct(base, stage, *, feasibility=False, interrupted=False):
         decision = read(base/"freeze.gz")
         pilot = m if stage == "pilot" else read(base/"pilot"/"manifest.gz")
         check_freeze(m, pilot, decision, hashes)
-        if kmeans:
+        if kmeans or scaling:
             require(m["controller"] == pilot["controller"] and m["cpu"] == pilot["cpu"]
                     and (m["build"]["revision"] == pilot["build"]["revision"]
                          if stage == "diagnostic" else m["build"] == pilot["build"]),
-                    "different K-means build or collection settings")
+                    "different build or collection settings")
         if interrupted:
             require(m["build"] == pilot["build"] and m["inputs"] == decision["inputs"],
                     "different study build or frozen inputs")
@@ -319,7 +330,7 @@ def reconstruct(base, stage, *, feasibility=False, interrupted=False):
                                               planned=len(m["plan"]))
         if stage == "pilot":
             from .runner import decide
-            for field, value in decide(records, kmeans=kmeans).items():
+            for field, value in decide(records, kmeans=kmeans, scaling=scaling).items():
                 require(decision[field] == value, f"wrong pilot {field}")
         tables["decision.json"] = decision
     return tables
@@ -355,7 +366,7 @@ def export(tables, directory, check=False):
         previous = json.loads((directory/env).read_bytes())
         require(previous.get("stage") != "interrupted", "cannot overwrite an interrupted study")
         require(env in tables and all(previous.get(k) == tables[env].get(k)
-                                      for k in ("stage", "kmeans", "manifest_sha256")),
+                                      for k in ("stage", "kmeans", "scaling", "manifest_sha256")),
                 "cannot overwrite a different measurement series")
     for name in names:
         table = tables[name]

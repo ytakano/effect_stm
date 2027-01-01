@@ -1,7 +1,7 @@
 # 論文用の STAMP 評価
 
-[測定仕様](../../plan/paper_eval.md)の8アプリ・336条件を第4系列とし、
-K-means の部分再測定と版共有の比較を第5系列として保存する。
+[測定仕様](../../plan/paper_eval.md)の8アプリ・336条件を第4系列、
+K-means の部分再測定と版共有の比較を第5系列、実験2の5方式比較を第6系列として保存する。
 変更時の[レビューと計算量の見積り](review.md)を併記した。
 短い動作確認、全条件での最大規模の予備測定、特殊化の診断、本測定の順に実行する。
 [従来の4アプリ](../stamp/README.md)の予定表、バイナリ、測定値は使わない。
@@ -48,6 +48,51 @@ python3 -B -m unittest discover -s bench
 この値は準備・検証を含む期間の推定値で、TSC の時間換算には使わない。
 実験中は他の作業と定期監視を止める。各セッションの前後でカーネルログと環境を記録する。
 終了後の復帰手順は [HX90 手順の第6節](../hx90.md#6-ubuntu-の標準設定に戻す)を参照。
+
+## 実験2の5方式比較（第6系列）
+
+8アプリすべてで SS-STM、TL2、DCTL、DCOTL、Mutex を各1・3・5・7並列で測る。
+第5系列と同じ通常版 `current-vg-normal` と第4系列と同じ8入力を使う。
+実行ファイルは第5系列の手順で用意する。診断ビルドと取引ごとの計時は使わない。
+監査、実行、再開、予備測定の確定では `--scaling` を指定する。
+再集計と最終化では保存した予定表から対象を判定する。
+
+```sh
+set -eu
+python3 -B -m bench.paper.inputs
+python3 -B bench/hx90.py check --expect-clocksource hpet
+python3 -B - <<'PY'
+import json
+from pathlib import Path
+from bench.paper.inputs import digest
+expected = json.loads(Path("paper/ja/data/kmeans/pilot/decision.json").read_bytes())["build"]
+if digest(Path("target/paper/current-vg-normal/paper")) != expected:
+    raise SystemExit("Use the same normal executable as the full K-means study.")
+PY
+mkdir -p results
+run=$(mktemp -d results/paper-scaling-XXXXXXXX)
+out="$run/publication"
+python3 -B -m bench.paper.audit "$run" --scaling
+python3 -B -m bench.paper.runner smoke "$run" --scaling --limit 11
+python3 -B -m bench.paper.runner smoke "$run" --scaling
+python3 -B -m bench.paper.report smoke "$run" "$run/smoke-report"
+python3 -B -m bench.paper.report smoke "$run" "$run/smoke-report" --check
+python3 -B -m bench.paper.runner pilot "$run" --scaling
+python3 -B -m bench.paper.runner freeze "$run" --scaling
+python3 -B -m bench.paper.report pilot "$run" "$out/pilot"
+python3 -B -m bench.paper.report pilot "$run" "$out/pilot" --check
+python3 -B -m bench.paper.runner study "$run" --scaling --progress 160
+python3 -B -m bench.paper.report study "$run" "$out/study"
+python3 -B -m bench.paper.report study "$run" "$out/study" --check
+```
+
+予備測定は最大入力の全160条件を1周ずつ実行する。本測定では同じアプリの20条件を
+続けて実行し、各条件が各位置に1回か2回現れるようにする。3周の予熱と36周の本測定で
+判定は計6,240件となる。`summary.csv` には160条件の分布を収録する。
+`comparisons.csv` の `scaling` 160件では、同じ方式の1並列を基準にする。
+`tl2_over_ss`、`dctl_over_ss`、`dcotl_over_ss`、`mutex_over_ss` は各32件で、
+同じ並列度の各方式を基準、SS-STM を対象とする。速度比が1を上回ると SS-STM の方が早い。
+予備と本測定の検算後は下記の共通の最終化手順で、段階を `smoke`、`pilot`、`study` に限る。
 
 ## 第5系列の実行
 

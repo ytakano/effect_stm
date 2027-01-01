@@ -20,7 +20,7 @@ from .archive import (check_decision, confirm_review, inspect, journal_files, pa
 from .audit import check_audit, command, executable, identity
 from .schedule import APPS, schedule
 from .stats import pooled, require
-from .verify import validate
+from .verify import SCALING_INPUTS, validate
 
 SECOND = 10**9
 
@@ -106,12 +106,13 @@ def frequencies(before, after):
     return mhz
 
 
-def decide(records, *, kmeans=False):
+def decide(records, *, kmeans=False, scaling=False):
     """Consider every valid duration for limits and only completions for layout."""
     limits, medians = {}, defaultdict(list)
     incomplete = []
-    plan = schedule("pilot", kmeans=kmeans)
+    plan = schedule("pilot", kmeans=kmeans, scaling=scaling)
     apps = ("kmeans",) if kmeans else APPS
+    modes = ("task",) if scaling else ("tx", "task")
     require(set(records) == set(range(len(plan))), "missing pilot decisions")
     for index, item in enumerate(plan):
         rec = records[index]
@@ -124,9 +125,9 @@ def decide(records, *, kmeans=False):
             incomplete.append(dict(id=item["id"], status=row["status"], elapsed_ns=row["elapsed_ns"]))
         elif item["figure"] in (1, 2):
             medians[key].append(pooled([row], item["mode"])["median"])
-    require(len(limits) == 2*len(apps) and max(limits.values()) <= 6500, "unsupported timeout")
+    require(len(limits) == len(modes)*len(apps) and max(limits.values()) <= 6500, "unsupported timeout")
     orders = {}
-    for mode in ("tx", "task"):
+    for mode in modes:
         counts = {a: len(medians[a+"-"+mode]) for a in apps}
         require(all(counts.values()), "pilot layout coverage")
         values = {a: median(medians[a+"-"+mode]) for a in apps}
@@ -136,20 +137,23 @@ def decide(records, *, kmeans=False):
     return dict(timeouts=limits, panels=orders, pilot_incomplete=incomplete)
 
 
-def freeze(base, *, kmeans=False):
+def freeze(base, *, kmeans=False, scaling=False):
+    options = dict(kmeans=kmeans, scaling=scaling)
     pilot = base/"pilot"
-    binary = executable(False, kmeans=kmeans)
+    binary = executable(False, **options)
     m, records, invalid, hashes = inspect(pilot, binary)
-    require(m.get("kmeans", False) is kmeans and m["stage"] == "pilot"
+    require(m.get("kmeans", False) is kmeans and m.get("scaling", False) is scaling
+            and m["stage"] == "pilot"
             and m["controller"] == controller(), "different pilot series")
     require(m["build"] == identity(False, binary), "pilot executable changed")
-    settings = decide(records, kmeans=kmeans)
+    require(not scaling or hashes == SCALING_INPUTS, "different scaling pilot inputs")
+    settings = decide(records, **options)
     forecast = dict(study_seconds=math.ceil(sum(r["wall_ns"] for r in records.values())*39/SECOND),
                     study_bytes=39*sum(p.stat().st_size for d in ("rounds", "histograms")
                                        for p in (pilot/d).glob("*.gz")),
                     retakes=sum(map(len, invalid.values())))
     settings.update(forecast=forecast, inputs=hashes, pilot=sha(packed(m)),
-                    build=m["build"]["binary"], schedule=sha(packed(schedule("study", kmeans=kmeans))))
+                    build=m["build"]["binary"], schedule=sha(packed(schedule("study", **options))))
     path = base/"freeze.gz"
     if path.exists():
         require(read(path) == settings, "pilot decision changed")
@@ -166,31 +170,36 @@ def controller():
     return {str(path): inputs.digest(path) for path in paths}
 
 
-def setup(base, stage, *, kmeans=False):
+def setup(base, stage, *, kmeans=False, scaling=False):
+    options = dict(kmeans=kmeans, scaling=scaling)
     diagnostic = stage == "diagnostic"
-    binary = executable(diagnostic, kmeans=kmeans)
+    binary = executable(diagnostic, **options)
     build = identity(diagnostic, binary)
     audit = read(base/("diagnostic-audit.gz" if diagnostic else "normal-audit.gz"))
-    check_audit(audit, build, diagnostic, kmeans=kmeans)
+    check_audit(audit, build, diagnostic, **options)
     inputs.verify()
     machine = check()
     m = dict(format=2, stage=stage, build=build, audit=sha(packed(audit)), cpu=machine,
              controller=controller(),
-             plan=schedule(stage, kmeans=kmeans), inputs={}, timeouts={}, python=platform.python_version(),
+             plan=schedule(stage, **options), inputs={}, timeouts={}, python=platform.python_version(),
              source=inputs.REVISION, input_files=inputs.FILES)
     if kmeans:
         m["kmeans"] = True
+    if scaling:
+        m["scaling"] = True
     if stage in ("study", "diagnostic"):
         settings = read(base/"freeze.gz")
         pilot = read(base/"pilot"/"manifest.gz")
-        if kmeans:
-            require(settings["inputs"] == {"kmeans": kmeans_checks.FULL_INPUT}
-                    and settings["timeouts"].keys() == {"kmeans-tx", "kmeans-task"}
+        if kmeans or scaling:
+            expected = SCALING_INPUTS if scaling else {"kmeans": kmeans_checks.FULL_INPUT}
+            keys = {app+"-task" for app in APPS} if scaling else {"kmeans-tx", "kmeans-task"}
+            require(settings["inputs"] == expected
+                    and settings["timeouts"].keys() == keys
                     and all(type(t) is int and 300 <= t <= 6500 for t in settings["timeouts"].values()),
-                    "invalid frozen K-means inputs or timeouts")
-        require(pilot.get("kmeans", False) is kmeans and pilot["stage"] == "pilot"
-                and pilot["plan"] == schedule("pilot", kmeans=kmeans)
-                and settings["schedule"] == sha(packed(schedule("study", kmeans=kmeans)))
+                    "invalid frozen inputs or timeouts")
+        require(pilot.get("kmeans", False) is kmeans and pilot.get("scaling", False) is scaling
+                and pilot["stage"] == "pilot" and pilot["plan"] == schedule("pilot", **options)
+                and settings["schedule"] == sha(packed(schedule("study", **options)))
                 and settings["pilot"] == sha(packed(pilot))
                 and settings["build"] == pilot["build"]["binary"]
                 and (pilot["build"]["revision"] == build["revision"]
@@ -233,7 +242,7 @@ def execute(binary, spec, session_data):
     return json.loads(p.stdout)
 
 
-def review(base, stage, ordinal, diagnosis, *, kmeans=False):
+def review(base, stage, ordinal, diagnosis, *, kmeans=False, scaling=False):
     """Record a diagnosis without starting a measurement or changing an outcome."""
     root = base/stage
     require(not (root/"seal.gz").exists() and pending_file(root) is None
@@ -241,8 +250,10 @@ def review(base, stage, ordinal, diagnosis, *, kmeans=False):
     paths = journal_files(root, "rounds")
     require(paths and paths[-1].name == f"{ordinal:06}.gz", "review only the last attempt")
     m = read(root/"manifest.gz")
-    binary = executable(stage == "diagnostic", kmeans=kmeans)
-    require(m.get("kmeans", False) is kmeans and m["plan"] == schedule(stage, kmeans=kmeans)
+    options = dict(kmeans=kmeans, scaling=scaling)
+    binary = executable(stage == "diagnostic", **options)
+    require(m.get("kmeans", False) is kmeans and m.get("scaling", False) is scaling
+            and m["plan"] == schedule(stage, **options)
             and m["stage"] == stage and m["build"] == identity(stage == "diagnostic", binary)
             and m["controller"] == controller() and m["cpu"] == check(), "different campaign")
     inputs.verify()
@@ -259,9 +270,9 @@ def review(base, stage, ordinal, diagnosis, *, kmeans=False):
     print(json.dumps(note, ensure_ascii=False))
 
 
-def run(base, stage, limit, progress, *, kmeans=False):
+def run(base, stage, limit, progress, *, kmeans=False, scaling=False):
     root = base/stage
-    binary, m, records, invalid, hashes = setup(base, stage, kmeans=kmeans)
+    binary, m, records, invalid, hashes = setup(base, stage, kmeans=kmeans, scaling=scaling)
     plan = m["plan"]
     series = sha(packed(m))
     ordinal = len(records) + sum(map(len, invalid.values()))
@@ -294,7 +305,7 @@ def run(base, stage, limit, progress, *, kmeans=False):
                         rec["after_cppc"] = feedback(spec["workers"])
                         rec["tctl_after"] = temperature()
                         rec["mhz"] = frequencies(rec["before_cppc"], rec["after_cppc"])
-                    validate(row, spec, stage == "diagnostic", kmeans=kmeans)
+                    validate(row, spec, stage == "diagnostic", kmeans=kmeans, scaling=scaling)
                     remember(hashes, row)
                     after, log = hx90.check(clocksource="hpet"), monitor.read()
                     if after != m["cpu"] or log != data["watchdog"]:
@@ -333,13 +344,19 @@ def main():
     cli = argparse.ArgumentParser()
     cli.add_argument("stage", choices=("smoke", "pilot", "study", "diagnostic", "freeze"))
     cli.add_argument("root", type=Path)
-    cli.add_argument("--kmeans", action="store_true",
-                     help="use only the K-means series, including the four VG configurations per STM")
+    series = cli.add_mutually_exclusive_group()
+    series.add_argument("--kmeans", action="store_true",
+                        help="use only the K-means series, including the four VG configurations per STM")
+    series.add_argument("--scaling", action="store_true",
+                        help="run only experiment 2 with five engines on all apps")
     cli.add_argument("--limit", type=int, help="stop after this many new decisions")
     cli.add_argument("--progress", type=int, default=10)
     cli.add_argument("--review", type=int, metavar="ORDINAL", help="record a clock diagnosis and stop")
     cli.add_argument("--diagnosis", help="reason for the rejected clock interval and recovery checks")
     opts = cli.parse_args()
+    if opts.scaling and opts.stage == "diagnostic":
+        cli.error("--scaling has no diagnostic stage")
+    options = dict(kmeans=opts.kmeans, scaling=opts.scaling)
     require((opts.limit is None or opts.limit > 0) and opts.progress > 0, "invalid limit")
     opts.root.mkdir(exist_ok=True, parents=True)
     with open("target/paper/measurement.lock", "a") as locked:
@@ -347,11 +364,11 @@ def main():
         if opts.review is not None or opts.diagnosis is not None:
             require(opts.review is not None and opts.diagnosis and opts.stage != "freeze"
                     and opts.limit is None, "supply --review and --diagnosis for a measurement stage")
-            review(opts.root, opts.stage, opts.review, opts.diagnosis, kmeans=opts.kmeans)
+            review(opts.root, opts.stage, opts.review, opts.diagnosis, **options)
         elif opts.stage == "freeze":
-            freeze(opts.root, kmeans=opts.kmeans)
+            freeze(opts.root, **options)
         else:
-            run(opts.root, opts.stage, opts.limit, opts.progress, kmeans=opts.kmeans)
+            run(opts.root, opts.stage, opts.limit, opts.progress, **options)
 
 
 if __name__ == "__main__":

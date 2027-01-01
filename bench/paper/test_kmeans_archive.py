@@ -20,7 +20,7 @@ def build(diagnostic, binary):
                 features="stm-bench v0.1.0 "+flags)
 
 
-class Campaign(unittest.TestCase):
+class MockCampaign(unittest.TestCase):
     def setUp(self):
         self.base = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(redirect_stdout(StringIO()))
@@ -32,6 +32,8 @@ class Campaign(unittest.TestCase):
             for prefix in ("current-", "current-vg-"):
                 (self.base/(prefix+kind)).mkdir()
 
+
+class Campaign(MockCampaign):
     def audit(self, diagnostic=False):
         symbols = dict(entries={"kmeans": 22}, map="map", runtime=sha(b"tree"))
 

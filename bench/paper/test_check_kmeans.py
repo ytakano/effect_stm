@@ -112,7 +112,7 @@ class CrossCheck(unittest.TestCase):
             self.enterContext(patch.object(ck, "contrasts", return_value=[
                 (9, "ss", 7, "rlar_over_vg", "ss-rlar", 7)]))
             self.enterContext(patch.object(report, "KMEANS_FIGURES", {9: variants}))
-            self.enterContext(patch.object(report, "contrasts", side_effect=lambda f, e, p, kmeans:
+            self.enterContext(patch.object(report, "contrasts", side_effect=lambda f, e, p, *, kmeans, scaling:
                               [("rlar_over_vg", "ss-rlar", p)] if e == "ss" else []))
         manifest = dict(stage=stage, plan=plan, kmeans=True, format=2)
         archive.save(base/stage/"manifest.gz", manifest)

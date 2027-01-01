@@ -13,16 +13,17 @@ from bench.stamp.audit import INSTRUCTION, LABEL, LLD, NM, _clean
 
 from .archive import evidence, packed, replay, save, sha
 from .inputs import digest
-from .schedule import APPS, schedule
+from .schedule import APPS, check_series, schedule
 from .stats import require
 from .verify import validate
 
 BUILD = Path("target/paper")
 
 
-def executable(diagnostic, *, kmeans=False):
+def executable(diagnostic, *, kmeans=False, scaling=False):
+    check_series(diagnostic, kmeans=kmeans, scaling=scaling)
     kind = "diagnostic" if diagnostic else "normal"
-    prefix = "current-vg-" if kmeans else "current-"
+    prefix = "current-vg-" if kmeans or scaling else "current-"
     return (BUILD / (prefix + kind)).resolve(strict=True) / "paper"
 
 
@@ -140,31 +141,32 @@ def inspect_symbols(binary, *, vg_comparison=False):
                 directly_called=len(targets), tsc_sequences=len(fences))
 
 
-def recording_cases(diagnostic, *, kmeans=False):
+def recording_cases(diagnostic, *, kmeans=False, scaling=False):
     cases = {}
-    for item in schedule("diagnostic" if diagnostic else "smoke", kmeans=kmeans):
+    for item in schedule("diagnostic" if diagnostic else "smoke", kmeans=kmeans, scaling=scaling):
         spec = dict(app=item["app"], engine=item["engine"], workers=item["workers"],
                     mode="task" if diagnostic else item["mode"], smoke=True, audit=True, timeout=300)
         cases[packed(spec)] = spec
-    expected = (49, 16) if kmeans else (288, 120)
+    expected = (160,) if scaling else (49, 16) if kmeans else (288, 120)
     require(len(cases) == expected[diagnostic], "missing recording cases")
     return cases
 
 
-def recording(binary, diagnostic, *, kmeans=False):
-    cases = recording_cases(diagnostic, kmeans=kmeans)
+def recording(binary, diagnostic, *, kmeans=False, scaling=False):
+    cases = recording_cases(diagnostic, kmeans=kmeans, scaling=scaling)
+    options = dict(scaling=True) if scaling else dict(kmeans=kmeans)
     return recording_windows(binary, cases,
-                             lambda row, spec: validate(row, spec, diagnostic, kmeans=kmeans))
+                             lambda row, spec: validate(row, spec, diagnostic, **options))
 
 
-def check_audit(audit, build, diagnostic, *, kmeans=False):
-    cases = recording_cases(diagnostic, kmeans=kmeans)
+def check_audit(audit, build, diagnostic, *, kmeans=False, scaling=False):
+    cases = recording_cases(diagnostic, kmeans=kmeans, scaling=scaling)
     recording = audit["recording"]
     require(audit["build"] == build and recording["lock_rejection"] is True
             and recording["windows"] == len(cases)
             and recording["cases"] == sha(b"\n".join(cases)),
             "different or missing recording audit")
-    if kmeans:
+    if kmeans or scaling:
         symbols = audit["symbols"]
         features = build["features"].splitlines()[0].split()[-1].split(",")
         require("vg-comparison" in features and ("vg-diagnostic" in features) == diagnostic
@@ -172,7 +174,10 @@ def check_audit(audit, build, diagnostic, *, kmeans=False):
                 and ("conflict-diagnostic" in build["features"]) == diagnostic
                 and symbols["entries"]["kmeans"] == 22
                 and symbols["runtime"] == sha(build["runtime"].encode())
-                and symbols["map"] == build["map"], "wrong K-means binary audit")
+                and symbols["map"] == build["map"], "wrong VG binary audit")
+        if scaling:
+            require(all(symbols["entries"].get(app) in (16, 18) for app in APPS if app != "kmeans"),
+                    "missing scaling binary audit entries")
 
 
 def recording_windows(binary, cases, check_row):
@@ -218,14 +223,15 @@ def recording_windows(binary, cases, check_row):
     return dict(windows=len(cases), cases=sha(b"\n".join(cases)), lock_rejection=True)
 
 
-def audit(root, diagnostic, *, kmeans=False):
-    binary = executable(diagnostic, kmeans=kmeans)
+def audit(root, diagnostic, *, kmeans=False, scaling=False):
+    options = dict(kmeans=kmeans, scaling=scaling)
+    binary = executable(diagnostic, **options)
     before = identity(diagnostic, binary)
-    symbols = inspect_symbols(binary, vg_comparison=kmeans)
-    windows = recording(binary, diagnostic, kmeans=kmeans)
+    symbols = inspect_symbols(binary, vg_comparison=kmeans or scaling)
+    windows = recording(binary, diagnostic, **options)
     require(identity(diagnostic, binary) == before, "binary changed during audit")
     result = dict(build=before, symbols=symbols, recording=windows)
-    check_audit(result, before, diagnostic, kmeans=kmeans)
+    check_audit(result, before, diagnostic, **options)
     save(root / ("diagnostic-audit.gz" if diagnostic else "normal-audit.gz"), result)
     print(symbols, windows)
 
@@ -234,7 +240,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("root", type=Path)
     parser.add_argument("--diagnostic", action="store_true")
-    parser.add_argument("--kmeans", action="store_true",
+    series = parser.add_mutually_exclusive_group()
+    series.add_argument("--kmeans", action="store_true",
                         help="audit the vg-comparison binary for the K-means series")
+    series.add_argument("--scaling", action="store_true",
+                        help="audit all five engines for experiment 2")
     args = parser.parse_args()
-    audit(args.root, args.diagnostic, kmeans=args.kmeans)
+    if args.scaling and args.diagnostic:
+        parser.error("--scaling has no diagnostic build")
+    audit(args.root, args.diagnostic, kmeans=args.kmeans, scaling=args.scaling)
