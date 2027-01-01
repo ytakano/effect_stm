@@ -107,19 +107,3 @@ SS-STM は3並列で845.93\,ms，Mutex は1並列で584.85\,msだった．
 この比較で最短だったのは SS-STM が3本，Mutex が4本（Genome，Intruder，K-means，Labyrinth），
 DCOTL が1本（SSCA2）である．全条件の中央値，速度向上率，並列効率と，同じ並列度での
 反復別の完了時間の比（各方式／SS-STM）の四分位数は再現用資料の \code{summary.csv} と \code{comparisons.csv} に示す．
-
-\subsubsection{確定順で変わる仕事量}
-表\ref{tab:variation}は，Labyrinth，Yada，Vacation での SS-STM と Mutex の仕事量を並列度別に示す．
-
-\resulttable{variation}{実験2で SS-STM（SS）と Mutex がともに完走した反復での仕事量の中央値．格子複製率は各周の全要求に占める
-格子の複製要求の割合であり，時間の割合とは異なる．}{3pt}
-
-表\ref{tab:variation}で Labyrinth の再探索回数を比べると，中央値は1並列で両方式とも0回，7並列で SS-STM が88回，Mutex が89回だった．
-経路点数は確定した各経路の両端を含む．
-
-Yada の棄却回数は領域候補の取得または置換に失敗した回数で，境界分割による探索のやり直しや
-STM 内の再試行は含まない．予約済みスロット数には初期1,999,998要素と，公開されなかった予約分を含む．
-7並列では SS-STM の方が棄却が約4.7万回多く，予約済みスロットも約70.5万個多かった．
-このように，Yada では早く完了する構成の方が多くの領域を消費した．
-
-Vacation では各周で成立数と取消数の差が残存予約数になるが，中央値ではこの関係が崩れ得る．
