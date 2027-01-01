@@ -148,6 +148,7 @@ HX90 で STAMP 全8アプリの最大規模の入力を最後まで処理し、�
 完了時間の中央値が8本中6本で単一の Mutex を下回りました。
 [集計データと図表の再生成](paper/ja/README.md)、[未完了と時計検査の内訳](paper/ja/data/study/README.md)、
 [移植内容と測定手順](bench/paper/README.md)を参照してください。
+別資料の[適応的な要求委譲の評価](bench/paper/delegation.md)では、7ワーカーで委譲先の選び方と競合率、完了時間の関係を調べました。
 
 従来の **[HX90 での STAMP 4アプリの評価結果](docs/stamp_version_groups.html)** も掲載しています。
 [版の自動共有](plan/ss_version_groups.md)を使った K-means と Labyrinth は、各2入力、1・3・5・7ワーカーの

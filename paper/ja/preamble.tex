@@ -30,10 +30,11 @@
 \renewcommand{\floatpagefraction}{.76}
 \renewcommand{\arraystretch}{1.18}
 \newcolumntype{Y}{>{\raggedright\arraybackslash}X}
-\newcommand{\figdata}[2]{%
+% Keep the source plot ID independent of the figure number in the article.
+\newcommand{\figdata}[3]{%
   \begin{figure}[H]\centering
     \includegraphics[width=\linewidth]{figures/figure#1.pdf}
-    \caption{#2}\label{fig:#1}
+    \caption{#3}\label{fig:#2}
   \end{figure}}
 \newcommand{\na}{\textemdash}
 \newcommand{\code}[1]{\texttt{\detokenize{#1}}}

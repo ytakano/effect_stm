@@ -5,9 +5,9 @@
 要求数は取引の発行回数で，業務の成功数とは単位が異なる．成功数は表の上から順に，採択した編集，
 異なる断片，復元したフロー，延べ点割当て，配線成功，補完辺，業務上成功した要求，細分化の数を示す．
 例えば Labyrinth では1回の経路探索を始めるたびに，格子57,344語を8語ずつ複製する
-取引を7,168回発行する．図\ref{fig:1}の9方式を合わせると，要求の99.28\%がこの複製だった．
+取引を7,168回発行する．図\ref{fig:latency}の9方式を合わせると，要求の99.28\%がこの複製だった．
 
-\resulttable{traits}{共有セル数とログ容量，7並列の SS-STM における1周の要求数と成功数の範囲（図1）．}{3pt}
+\resulttable{traits}{共有セル数とログ容量，7並列の SS-STM における1周の要求数と成功数の範囲（図\ref{fig:latency}）．}{3pt}
 
 全実験の完了周で，Bayes は108ラウンドで107回の編集を採択し，最終スコアは
 $-65{,}016.682$ だった．Genome は16,321種類の断片から原配列を復元し，Intruder は
@@ -18,18 +18,18 @@ Yada の細分化回数は419,944～423,310の範囲で変化した．いずれ�
 
 \subsubsection{7並列の取引時間}
 \label{sec:tx}
-図\ref{fig:1}は方式ごとに完了周の全要求を統合した分布，表\ref{tab:relative}は対応する反復での中央値の比を示す．
+図\ref{fig:latency}は方式ごとに完了周の全要求を統合した分布，表\ref{tab:relative}は対応する反復での中央値の比を示す．
 8種類の STM のうち SS-STM の中央値が
 最も短かったのは Intruder，K-means，SSCA2，Yada だった．Vacation では2PLSF が331\,ns，
 SS-STM が341\,nsだった．Intruder では SS-STM と Mutex の中央値はともに110\,nsだが，
 第3四分位数はそれぞれ170\,nsと341\,nsだった．2PLSF の上ひげが59.58\,$\mu$sに達するため，
 この差を読み取れるよう図では取引時間の短い範囲を拡大した．
 
-\figdata{1}{7並列の取引時間（ns）．SS は SS-STM，MV は Multiverse．縦軸はアプリ別の線形目盛．
+\figdata{1}{latency}{7並列の取引時間（ns）．SS は SS-STM，MV は Multiverse．縦軸はアプリ別の線形目盛．
 予備測定を完走した各方式の中央値を並べ，その中央値の2倍を目盛に合わせて切り上げ，表示上限とした．
 上限を超えた中央値は $\blacktriangle$ と数値で示し（16条件），箱やひげの上部を省いた箇所に $\triangle$ を付けた（30条件）．}
 
-\resulttable{relative}{図1の対応する完了反復で，SS-STM の取引時間の中央値を各列の方式の中央値で割った値．
+\resulttable{relative}{図\ref{fig:latency}の対応する完了反復で，SS-STM の取引時間の中央値を各列の方式の中央値で割った値．
 1を下回ると SS-STM の方が短い．}{4pt}
 
 Mutex と比較すると，SS-STM の中央値が短いのは Yada の50\,ns対100\,nsだけだった．
@@ -38,7 +38,7 @@ p99は Labyrinth を除く7本で，p99.9は全8本で SS-STM の方が短かっ
 Genome では，中央値で SS-STM が40\,ns長いのに対して，p99.9では約7.93\,$\mu$s短い．
 取引時間の平均値も SS-STM が121.59\,ns，Mutex が240.65\,nsと順序が逆転した．
 
-\resulttable{latency}{図1の50，99，99.9パーセンタイル（$\mu$s）と SS-STM の競合率，
+\resulttable{latency}{図\ref{fig:latency}の50，99，99.9パーセンタイル（$\mu$s）と SS-STM の競合率，
 完了要求あたりの平均試行数，100万要求あたりの \code{RetryLimit} 到達数．}{3pt}
 
 Vacation で完走した周に限っても，MV では競合率が99.25\%，平均試行数が132.77回で，
@@ -58,10 +58,10 @@ SS-STM は平均1.00002試行で，到達はなかった．本測定36周のう�
 ワーカー数を $p$，各方式の完了時間の中央値を $T_p$ とし，速度向上率 $S_p=T_1/T_p$ と
 並列効率 $E_p=S_p/p$ は同じ方式の1並列を基準とする．全160条件で36周ずつ完了した．
 
-\figdata{2}{SS-STM と Mutex のタスク完了時間．点は36周の中央値，縦棒は第1四分位数から第3四分位数までを表す．
+\figdata{2}{scaling}{SS-STM と Mutex のタスク完了時間．点は36周の中央値，縦棒は第1四分位数から第3四分位数までを表す．
 取引ごとの計時は行っていない．}
 
-図\ref{fig:2}に示すように，1並列では全8本で Mutex の方が早かった．7並列では K-means と Labyrinth を除く
+図\ref{fig:scaling}に示すように，1並列では全8本で Mutex の方が早かった．7並列では K-means と Labyrinth を除く
 6本で，いずれも36組すべてで SS-STM が先に完了した．
 この6本は，実験1で取引時間の平均値が Mutex よりも SS-STM で短かった6本と一致した．
 
@@ -94,7 +94,7 @@ DCOTL が1本（SSCA2）である．全条件の中央値，速度向上率，�
 反復別の完了時間の比（各方式／SS-STM）の四分位数は再現用資料の \code{summary.csv} と \code{comparisons.csv} に示す．
 
 \subsubsection{確定順で変わる仕事量}
-\resulttable{variation}{図2の対応する完了反復での仕事量の中央値．格子複製率は各周の全要求に占める
+\resulttable{variation}{図\ref{fig:scaling}の対応する完了反復での仕事量の中央値．格子複製率は各周の全要求に占める
 格子の複製要求の割合であり，時間の割合とは異なる．}{3pt}
 
 表\ref{tab:variation}で，Labyrinth の経路点数は確定した各経路の両端を含む．
