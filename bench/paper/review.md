@@ -138,7 +138,7 @@ CAS、ログ走査、再試行規則への追加はない。全セルの照合�
   図6の64個の差と図7の32点の横位置を確認した。
   表14の6例では診断版の各計数を試行数で割り、通常版では同じ反復番号の中央値を比べて
   短縮・同値・延長の組数を検算した。全120条件で上限到達率と特殊化の適用率も元の計数から求め直した。
-- 3.3.5節の[先読み単独の比較](../../paper/ja/optimizations.tex#L135)には、図6の `ss-base` と
+- 3.3.5節の[先読み単独の比較](../../paper/ja/optimizations.tex#L153)には、図6の `ss-base` と
   `ss-pf` を使った。7並列の[診断版各1周](../../paper/ja/data/diagnostic/diagnostics.csv)で
   `rechecked_versions / attempts` を求め、丸め前の比から Bayes の52.4%減と Intruder の45.3%減を確認した。
   [通常版各36周](../../paper/ja/data/study/observations.csv.gz)の反復別中央値で短縮・同値・延長を数えると、
@@ -172,7 +172,7 @@ CAS、ログ走査、再試行規則への追加はない。全セルの照合�
   [Intruder の `take`](../../crates/stm-bench/src/paper/intruder.rs#L41) を容量2のキューで実行すると、
   読取り時と確定時を合わせた再検証は空のとき1回から0回、要素が1個のとき5回から4回になった。
   後者では配列要素の読取り時に先頭と末尾、確定時に末尾と配列要素の版を再検証する。
-  [3.3.4節の再検証数](../../paper/ja/optimizations.tex#L135)はアプリ全体の試行あたりの平均である。
+  [3.3.4節の再検証数](../../paper/ja/optimizations.tex#L153)はアプリ全体の試行あたりの平均である。
 - 版の先読みは、[コンパイラが抽出した直接の読取り先](../../crates/stm-compiler/src/containers/emit.rs#L854)が対象。
   版共有なしで異なる k 語（2 ≤ k ≤ 16）を冒頭で一度ずつ競合なく読み、全語の版を先読みできるとき、
   [読取り時の既読版の再検証](../../crates/stm-backends/src/ss_stm.rs#L700)は k(k−1)/2 回から0回に減る。

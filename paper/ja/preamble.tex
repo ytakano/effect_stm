@@ -31,7 +31,9 @@
 \renewcommand{\arraystretch}{1.18}
 \newcolumntype{Y}{>{\raggedright\arraybackslash}X}
 % Keep the source plot ID independent of the figure number in the article.
+% Keep each result with the paragraph that introduces it.
 \newcommand{\figdata}[3]{%
+  \par\nopagebreak
   \begin{figure}[H]\centering
     \includegraphics[width=\linewidth]{figures/figure#1.pdf}
     \caption{#3}\label{fig:#2}
@@ -39,6 +41,7 @@
 \newcommand{\na}{\textemdash}
 \newcommand{\code}[1]{\texttt{\detokenize{#1}}}
 \newcommand{\resulttable}[3]{%
+  \par\nopagebreak
   \begin{table}[H]\centering\small
   \caption{#2}\label{tab:#1}
   \setlength{\tabcolsep}{#3}\input{tables/#1.tex}
