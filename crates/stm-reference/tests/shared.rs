@@ -426,6 +426,91 @@ fn local_reads_snapshot_the_value_and_charge_only_the_requested_width() {
 }
 
 #[test]
+fn typed_scratch_charges_transfers_and_resets_after_failed_operations() {
+    use stm_ir::containers::{Local::*, LocalMethod as Op};
+    let store = Store::shared(
+        Definitions::default(),
+        &[field(Kind::Value(WORD, None), 1, None)],
+    )
+    .unwrap();
+    let mut model = Model::new(&store).with_initial(vec![vec![U32(0)]]).unwrap();
+    let args = [I64(17), I64(1 << 40)];
+    let signature = [WIDE, WIDE];
+    let op = |local, method, operand| Step::LocalOp {
+        local,
+        method,
+        operand,
+    };
+    let prefix = || {
+        vec![
+            Param(0),
+            Param(1),
+            Step::LocalDecl(vec![
+                Filled(WIDE, 2),
+                TypedQueue(WIDE, 2),
+                TypedStack(WIDE, 1),
+                TypedVec(WIDE, 1),
+            ]),
+            Step::LocalFill { local: 0, value: 0 },
+            word(1),
+        ]
+    };
+    for (operation, error, ticks) in [
+        (op(1, Op::PopFront, None), Failure::Empty, 13),
+        (op(2, Op::Push, Some(0)), Failure::Limit, 14),
+        (
+            op(3, Op::Get, Some(4)),
+            Failure::Stm(Fault::OutOfBounds),
+            13,
+        ),
+    ] {
+        let mut failed = prefix();
+        failed.extend([operation, Return(0)]);
+        let mut meter = Meter(0);
+        assert_eq!(
+            model.run_observed(&signature, &failed, &args, &mut meter),
+            Err(error)
+        );
+        assert_eq!(meter.0, ticks);
+    }
+    let mut program = prefix();
+    program.extend([
+        op(0, Op::Get, Some(4)),
+        Step::LocalSet {
+            local: 0,
+            index: 4,
+            value: 1,
+        },
+        op(0, Op::Get, Some(4)),
+        op(1, Op::PushBack, Some(5)),
+        op(1, Op::PushBack, Some(7)),
+        op(1, Op::PopFront, None),
+        op(1, Op::PushBack, Some(10)),
+        op(1, Op::PopFront, None),
+        op(2, Op::Push, Some(12)),
+        op(2, Op::Pop, None),
+        op(3, Op::Push, Some(14)),
+        op(1, Op::PopFront, None),
+        op(3, Op::Pop, None),
+        Step::Binary(Binary::Sub, 16, 17),
+        Return(18),
+    ]);
+    let mut meter = Meter(0);
+    assert_eq!(
+        model.run_observed(&signature, &program, &args, &mut meter),
+        Ok(I64(17 - (1 << 40)))
+    );
+    assert_eq!(meter.0, 10 + 1 + 13 * 2 + 2);
+    assert_eq!(
+        store
+            .verify_shared(&signature, WIDE, &program)
+            .unwrap()
+            .ticks,
+        meter.0
+    );
+}
+
+#[test]
 fn bounded_loop_charges_each_index_and_rejects_forged_nesting() {
     let store = Store::shared(
         Definitions::default(),

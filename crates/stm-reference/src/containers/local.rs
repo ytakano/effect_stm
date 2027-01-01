@@ -63,93 +63,142 @@ impl Model<'_> {
 }
 
 #[derive(Clone)]
-pub(super) enum Scratch {
-    Queue(u32, VecDeque<u32>),
+pub(super) struct Scratch {
+    item: Ty,
+    data: Contents,
+}
+
+#[derive(Clone)]
+enum Contents {
+    Queue(u32, VecDeque<Value>),
     BitSet(u32, BTreeSet<u32>),
-    Stack(u32, Vec<u32>),
-    Vector(u32, Vec<u32>),
-    Array(Vec<u32>),
+    Stack(u32, Vec<Value>),
+    Vector(u32, Vec<Value>),
+    Array(Vec<Value>),
+    Unfilled(u32),
 }
 
 impl Scratch {
     pub(super) fn new(local: &Local) -> Self {
-        match *local {
-            Local::Queue(n) => Self::Queue(n, VecDeque::new()),
-            Local::BitSet(n) => Self::BitSet(n, BTreeSet::new()),
-            Local::Stack(n) => Self::Stack(n, Vec::new()),
-            Local::Vec(n) => Self::Vector(n, Vec::new()),
-            Local::Array(n) => Self::Array(vec![0; n as usize]),
+        let data = match *local {
+            Local::Queue(n) | Local::TypedQueue(_, n) => Contents::Queue(n, VecDeque::new()),
+            Local::BitSet(n) => Contents::BitSet(n, BTreeSet::new()),
+            Local::Stack(n) | Local::TypedStack(_, n) => Contents::Stack(n, Vec::new()),
+            Local::Vec(n) | Local::TypedVec(_, n) => Contents::Vector(n, Vec::new()),
+            Local::Array(n) => Contents::Array(vec![Value::U32(0); n as usize]),
+            Local::Filled(_, n) => Contents::Unfilled(n),
+        };
+        Self {
+            item: local.element(),
+            data,
         }
     }
 
-    pub(super) fn pending(&self) -> bool {
-        matches!(self, Self::Queue(_, queue) if !queue.is_empty())
-            || matches!(self, Self::Stack(_, stack) if !stack.is_empty())
+    pub(super) fn unfilled(&self) -> bool {
+        matches!(self.data, Contents::Unfilled(_))
     }
 
-    pub(super) fn set(&mut self, index: u32, value: u32) -> Result<()> {
-        let (Self::Vector(_, values) | Self::Array(values)) = self else {
+    pub(super) fn fill(&mut self, value: &(Ty, Value)) -> Result<()> {
+        let Contents::Unfilled(n) = self.data else {
             return Err(Failure::Invalid);
         };
-        *values
-            .get_mut(index as usize)
-            .ok_or(Failure::Stm(Fault::OutOfBounds))? = value;
+        if value.0 != self.item {
+            return Err(Failure::Invalid);
+        }
+        self.data = Contents::Array(vec![value.1.clone(); n as usize]);
         Ok(())
     }
 
-    pub(super) fn apply(&mut self, method: LocalMethod, arg: Option<u32>) -> Result<(Ty, Value)> {
+    pub(super) fn pending(&self) -> bool {
+        matches!(&self.data, Contents::Queue(_, queue) if !queue.is_empty())
+            || matches!(&self.data, Contents::Stack(_, stack) if !stack.is_empty())
+    }
+
+    pub(super) fn set(
+        &mut self,
+        index: u32,
+        value: &(Ty, Value),
+        defs: &Definitions,
+        observer: &mut impl Observer,
+    ) -> Result<()> {
+        let (Contents::Vector(_, values) | Contents::Array(values)) = &mut self.data else {
+            return Err(Failure::Invalid);
+        };
+        if value.0 != self.item {
+            return Err(Failure::Invalid);
+        }
+        transfer(self.item, defs, observer)?;
+        values
+            .get_mut(index as usize)
+            .ok_or(Failure::Stm(Fault::OutOfBounds))?
+            .clone_from(&value.1);
+        Ok(())
+    }
+
+    pub(super) fn apply(
+        &mut self,
+        method: LocalMethod,
+        arg: Option<&(Ty, Value)>,
+        defs: &Definitions,
+        observer: &mut impl Observer,
+    ) -> Result<(Ty, Value)> {
+        use Contents::*;
         use LocalMethod::*;
-        Ok(match (self, method, arg) {
-            (Self::Queue(capacity, queue), PushBack, Some(n)) => {
+        // Charge for a transfer even if the following operation fails.
+        if matches!(method, PushBack | PopFront | Push | Pop | Get) {
+            transfer(self.item, defs, observer)?;
+        }
+        Ok(match (&mut self.data, method, arg) {
+            (Queue(capacity, queue), PushBack, Some((ty, value))) if *ty == self.item => {
                 if queue.len() >= *capacity as usize {
                     return Err(Failure::Full);
                 }
-                queue.push_back(n);
+                queue.push_back(value.clone());
                 (Ty::Unit, Value::Unit)
             }
-            (Self::Queue(_, queue), PopFront, None) => {
-                (WORD, Value::U32(queue.pop_front().ok_or(Failure::Empty)?))
+            (Queue(_, queue), PopFront, None) => {
+                (self.item, queue.pop_front().ok_or(Failure::Empty)?)
             }
-            (Self::Queue(_, queue), Len, None) => (WORD, Value::U32(queue.len() as u32)),
-            (Self::Queue(_, queue), IsEmpty, None) => (BOOL, Value::Bool(queue.is_empty())),
-            (Self::Queue(_, queue), Clear, None) => {
+            (Queue(_, queue), Len, None) => (WORD, Value::U32(queue.len() as u32)),
+            (Queue(_, queue), IsEmpty, None) => (BOOL, Value::Bool(queue.is_empty())),
+            (Queue(_, queue), Clear, None) => {
                 queue.clear();
                 (Ty::Unit, Value::Unit)
             }
-            (Self::Stack(n, values) | Self::Vector(n, values), Push, Some(value)) => {
+            (Stack(n, values) | Vector(n, values), Push, Some((ty, value))) if *ty == self.item => {
                 if values.len() >= *n as usize {
                     return Err(Failure::Full);
                 }
-                values.push(value);
+                values.push(value.clone());
                 (Ty::Unit, Value::Unit)
             }
-            (Self::Stack(_, values) | Self::Vector(_, values), Pop, None) => {
-                (WORD, Value::U32(values.pop().ok_or(Failure::Empty)?))
+            (Stack(_, values) | Vector(_, values), Pop, None) => {
+                (self.item, values.pop().ok_or(Failure::Empty)?)
             }
-            (Self::Stack(_, values) | Self::Vector(_, values), Clear, None) => {
+            (Stack(_, values) | Vector(_, values), Clear, None) => {
                 values.clear();
                 (Ty::Unit, Value::Unit)
             }
-            (Self::Stack(_, values) | Self::Vector(_, values), IsEmpty, None) => {
+            (Stack(_, values) | Vector(_, values), IsEmpty, None) => {
                 (BOOL, Value::Bool(values.is_empty()))
             }
-            (Self::Stack(_, values) | Self::Vector(_, values) | Self::Array(values), Len, None) => {
+            (Stack(_, values) | Vector(_, values) | Array(values), Len, None) => {
                 (WORD, Value::U32(values.len() as u32))
             }
-            (Self::Vector(_, values) | Self::Array(values), Get, Some(index)) => {
+            (Vector(_, values) | Array(values), Get, Some((WORD, Value::U32(index)))) => {
                 let value = values
-                    .get(index as usize)
+                    .get(*index as usize)
                     .ok_or(Failure::Stm(Fault::OutOfBounds))?;
-                (WORD, Value::U32(*value))
+                (self.item, value.clone())
             }
-            (Self::BitSet(capacity, set), Contains | Insert | Remove, Some(bit)) => {
-                if bit >= *capacity {
+            (BitSet(capacity, set), Contains | Insert | Remove, Some((WORD, Value::U32(bit)))) => {
+                if *bit >= *capacity {
                     return Err(Failure::Stm(Fault::OutOfBounds));
                 }
                 let value = match method {
-                    Contains => set.contains(&bit),
-                    Insert => set.insert(bit),
-                    Remove => set.remove(&bit),
+                    Contains => set.contains(bit),
+                    Insert => set.insert(*bit),
+                    Remove => set.remove(bit),
                     _ => unreachable!(),
                 };
                 (BOOL, Value::Bool(value))

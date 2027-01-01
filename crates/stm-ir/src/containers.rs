@@ -498,6 +498,11 @@ pub enum Step {
     Param(usize),
     /// The only legal position is immediately after all transaction parameters.
     LocalDecl(Vec<Local>),
+    /// Initialize an explicitly filled array from one evaluated element.
+    LocalFill {
+        local: usize,
+        value: usize,
+    },
     /// Declare and initialize the next value in this function's pure prefix.
     /// Value ordinals are independent of scratch and SSA register numbers.
     LocalInit {

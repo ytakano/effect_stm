@@ -906,6 +906,9 @@ impl<'a> Model<'a> {
         else {
             return Err(Failure::Invalid.into());
         };
+        if pending.scratch.iter().any(Scratch::unfilled) {
+            return Err(Failure::Invalid.into());
+        }
         if pending.scratch.iter().any(Scratch::pending) {
             return Err(Failure::Limit.into());
         }
@@ -936,6 +939,7 @@ impl<'a> Model<'a> {
                 step,
                 Step::Param(_)
                     | Step::LocalDecl(_)
+                    | Step::LocalFill { .. }
                     | Step::LocalInit { .. }
                     | Step::LocalRead { .. }
                     | Step::LocalWrite { .. }
@@ -960,12 +964,21 @@ impl<'a> Model<'a> {
                     {
                         return Err(Failure::Invalid.into());
                     }
-                    let layout =
-                        stm_ir::containers::LocalLayout::checked(locals).ok_or(Failure::Invalid)?;
+                    let layout = stm_ir::containers::LocalLayout::checked(locals, defs)
+                        .ok_or(Failure::Invalid)?;
                     for _ in 0..layout.ticks {
                         observer.tick()?;
                     }
                     self.scratch = locals.iter().map(Scratch::new).collect();
+                    unit
+                }
+                Step::LocalFill { local, value } => {
+                    if scope.depth != 0
+                        || self.scratch.iter().position(Scratch::unfilled) != Some(*local)
+                    {
+                        return Err(Failure::Invalid.into());
+                    }
+                    self.scratch[*local].fill(reg(*value)?)?;
                     unit
                 }
                 Step::LocalInit { local, ty, value } => {
@@ -1008,10 +1021,12 @@ impl<'a> Model<'a> {
                     if scope.in_helper {
                         return Err(Failure::Invalid.into());
                     }
-                    self.scratch
-                        .get_mut(*local)
-                        .ok_or(Failure::Invalid)?
-                        .set(reg(*index)?.1.word()?, reg(*value)?.1.word()?)?;
+                    self.scratch.get_mut(*local).ok_or(Failure::Invalid)?.set(
+                        reg(*index)?.1.word()?,
+                        reg(*value)?,
+                        defs,
+                        observer,
+                    )?;
                     unit
                 }
                 Step::LocalOp {
@@ -1022,11 +1037,11 @@ impl<'a> Model<'a> {
                     if scope.in_helper {
                         return Err(Failure::Invalid.into());
                     }
-                    let arg = operand.map(|i| reg(i)?.1.word()).transpose()?;
+                    let arg = operand.map(reg).transpose()?;
                     self.scratch
                         .get_mut(*local)
                         .ok_or(Failure::Invalid)?
-                        .apply(*method, arg)?
+                        .apply(*method, arg, defs, observer)?
                 }
                 Step::Literal(lit) => match *lit {
                     Literal::Constant(n) => (WORD, Value::U32(n)),

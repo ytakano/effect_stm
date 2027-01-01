@@ -284,7 +284,7 @@ impl Store {
         let mut local = LocalLayout::default();
         if let Some((Step::LocalDecl(declarations), rest)) = body.split_first() {
             self.shared_layout()?;
-            local = LocalLayout::checked(declarations)?;
+            local = LocalLayout::checked(declarations, self.definitions())?;
             v.locals = declarations;
             v.instructions += 1;
             v.push(&body[0], Ty::Unit, None)?;
@@ -529,6 +529,20 @@ impl Verifier<'_> {
         let mut indices = vec![];
         let mut flow = None;
         let mut prefix = matches!(scope, Scope::Function);
+        // The entire scratch block belongs to the transaction entry. No
+        // control flow or scratch access may run before its last array fill.
+        let scratch = if depth == 0 { self.locals } else { &[] };
+        let mut fills = scratch
+            .iter()
+            .enumerate()
+            .filter_map(|(i, decl)| {
+                if let Local::Filled(ty, _) = decl {
+                    Some((i, *ty))
+                } else {
+                    None
+                }
+            })
+            .peekable();
         for step in code {
             if flow.is_some() {
                 return None;
@@ -543,10 +557,16 @@ impl Verifier<'_> {
                     | Step::Neg(_)
                     | Step::Cast(..)
                     | Step::LocalInit { .. }
+                    | Step::LocalFill { .. }
             );
+            if !prefix && fills.peek().is_some() {
+                return None;
+            }
             if !matches!(
                 step,
                 Step::Call(..)
+                    | Step::LocalOp { .. }
+                    | Step::LocalFill { .. }
                     | Step::LocalInit { .. }
                     | Step::LocalRead { .. }
                     | Step::LocalWrite { .. }
@@ -559,6 +579,15 @@ impl Verifier<'_> {
             let mut inline = None;
             let ty = match *step {
                 Step::Param(_) | Step::LocalDecl(_) => return None,
+                Step::LocalFill { local, value } => {
+                    let (expected, ty) = fills.next()?;
+                    if local != expected {
+                        return None;
+                    }
+                    self.expect(value, ty)?;
+                    // LocalDecl reserved the cost of all encoded array words.
+                    Ty::Unit
+                }
                 Step::LocalInit { local, ty, value } => {
                     self.store.shared_layout()?;
                     if !prefix || local != self.value_locals.len() {
@@ -590,16 +619,24 @@ impl Verifier<'_> {
                         Some(i) => Some(self.reg(i)?),
                         None => None,
                     };
-                    self.locals.get(local)?.verify(method, ty)?
+                    let decl = self.locals.get(local)?;
+                    let output = decl.verify(method, ty)?;
+                    path.append(Bounds {
+                        ticks: decl.ticks(method, self.store.definitions())?,
+                        ..Bounds::default()
+                    })?;
+                    output
                 }
                 Step::LocalSet {
                     local,
                     index,
                     value,
                 } => {
+                    let decl = self.locals.get(local)?;
                     self.expect(index, WORD)?;
-                    self.expect(value, WORD)?;
-                    self.locals.get(local)?.indexed().then_some(Ty::Unit)?
+                    self.expect(value, decl.element())?;
+                    path.transfer(decl.element(), self.store.definitions())?;
+                    decl.indexed().then_some(Ty::Unit)?
                 }
                 Step::Index { field, index } => {
                     self.expect(index, WORD)?;

@@ -24,12 +24,12 @@ fn reject(body: &str, diagnostic: &str) {
 fn declarations_are_checked_before_emission() {
     for (spec, message) in [
         ("", "at least one"),
-        ("q:Queue<u64,1>", "must be u32"),
-        ("q:Deque<u32,1>", "Queue<u32, N>"),
-        ("q:Stack<u64,1>", "must be u32"),
+        ("q:Queue<SymbolId,1>", "reference-free"),
+        ("q:Deque<u32,1>", "Queue<T, N>"),
+        ("q:Stack<FixedStr<1>,1>", "reference-free"),
         ("q:Vec<u32,0>", "positive"),
         ("q:Stack<u32,0>", "positive"),
-        ("q:[bool;1]", "must be u32"),
+        ("q:[bool;1]", "needs an initializer"),
         ("q:[u32;0]", "positive"),
         ("q:Vec<u32,4294967295>", "4294967296 words"),
         ("q:[u32;65535],v:Stack<u32,1>", "65537 words"),
@@ -205,4 +205,36 @@ fn diagnose_old_mutable_bindings_and_non_local_assignment() {
     reject("let a=0; a=i; a", "only a local value");
     reject("local {a:u32=0} a.n=0; a", "expected a struct");
     parsed("local {a:u32=i} a=2; let saved=a; a=3; a=saved; a");
+}
+
+#[test]
+fn typed_container_capacity_is_in_words_but_indices_are_in_elements() {
+    let m = parsed("local {a:[u64;32768]=[1u64;32768]} a.len()");
+    assert_eq!(m.transactions[0].local_words, 65536);
+    for (decl, message) in [
+        ("a:[u64;32769]=[1u64;32769]", "65538 words"),
+        ("a:Queue<i64,32768>", "65538 words"),
+        ("a:Vec<f64,4294967295>", "8589934591 words"),
+        ("a:[u64;2]=[1u64;3]", "length mismatch"),
+        ("a:[u64;2]=[1;2]", "type mismatch"),
+        ("a:[u32;1]=[read(x);1]", "pure"),
+        ("a:[u32;1]=[helper(i);1]", "pure"),
+        ("a:[u32;1]=[1;1], b:u32=a.get(0)", "pure"),
+    ] {
+        reject(&format!("local {{ {decl} }} i"), message);
+    }
+    for (stmt, message) in [
+        ("a.set(0,1);", "type mismatch"),
+        ("v.push(i);", "operand type"),
+        ("s.push(false);", "operand type"),
+        ("q.push_back(1u64);", "operand type"),
+        ("or_else({i},{i});", "or_else"),
+    ] {
+        reject(
+            &format!(
+                "local {{ a:[u64;2]=[1u64;2], v:Vec<u8,1>, s:Stack<i32,1>, q:Queue<bool,1> }} {stmt} i"
+            ),
+            message,
+        );
+    }
 }

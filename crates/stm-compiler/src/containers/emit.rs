@@ -489,6 +489,7 @@ struct Metadata<'a> {
     access: WordAccess,
     arithmetic: std::vec::IntoIter<Ty>,
     branch_writes: std::slice::Iter<'a, u32>,
+    scratch: &'a [stm_ir::containers::Local],
 }
 
 fn step(
@@ -513,7 +514,16 @@ fn step(
             let a = arg(i);
             return quote!(let #dst=self.#a;);
         }
-        Step::LocalDecl(ref locals) => return local::declare(locals),
+        Step::LocalDecl(ref locals) => return local::declare(locals, store.definitions()),
+        Step::LocalFill { local, value } => {
+            let name = local::view(local);
+            let value = reg(value);
+            let item = ty(metadata.scratch[local].element(), store.definitions());
+            return quote! {
+                #[allow(unused_mut, reason="a DSL array may only be read")]
+                let mut #name = __c::TypedLocalArray::<#item>::filled(#name, #value)?;
+            };
+        }
         Step::LocalInit {
             local,
             ty: item,
@@ -552,13 +562,23 @@ fn step(
             let name = local::view(local);
             let index = reg(index);
             let value = reg(value);
-            quote!(#name.set(#index, #value)?)
+            let ticks = metadata.scratch[local]
+                .element()
+                .words(store.definitions())
+                .expect("verified element width");
+            return quote!(tx.ticks(#ticks)?; #name.set(#index, #value)?;);
         }
         Step::LocalOp {
             local,
             method,
             operand,
-        } => local::operation(local, method, operand),
+        } => {
+            let ticks = metadata.scratch[local]
+                .ticks(method, store.definitions())
+                .expect("verified local operation");
+            let op = local::operation(local, method, operand);
+            return quote!(tx.ticks(#ticks)?; let #dst = #op;);
+        }
         Step::Literal(v) => crate::generate::literal(v, quote!(__p)),
         Step::Call(op, ref operands) => {
             let ordinary = call(store, op, operands, WordAccess::Ordinary);
@@ -1018,6 +1038,10 @@ fn transaction(
         access: word_access(tx, store, shared),
         arithmetic: arithmetic.into_iter(),
         branch_writes: tx.branch_writes.iter(),
+        scratch: match tx.code.get(tx.args.len()) {
+            Some(Step::LocalDecl(locals)) => locals,
+            _ => &[],
+        },
     };
     let variables = local::value_types(&tx.code);
     let targets = Targets {
@@ -1072,7 +1096,7 @@ fn transaction(
     let local_bound = local_context.then(|| quote!(pub const LOCAL_WORDS:__p::usize=#local_words;));
     let parts = local_context.then(|| quote!(let super::Context { __cx: cx, __words } = cx;));
     let words = (local_words != 0).then(|| quote!(, __words: &mut [__p::u32]));
-    let invoke = local::invoke(tx);
+    let invoke = local::invoke(metadata.scratch, store.definitions());
     let context = quote!(super::Context<<S::Storage as __c::Storage>::Backend,R,W>);
     let report = quote!(__c::Report<#output>);
     let attempt = quote!(<S::Storage as __c::Storage>::Tx<'t, R, W>);

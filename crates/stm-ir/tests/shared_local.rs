@@ -448,3 +448,163 @@ fn snapshot_reservation_can_overflow_a_nested_loop_even_for_a_right_only_write()
     assert!(verify(vec![Yield(0)]).is_some());
     assert!(verify(vec![write(0, None, 0), Yield(0)]).is_none());
 }
+
+#[test]
+fn typed_scratch_layout_checks_width_capacity_and_the_total_before_narrowing() {
+    use stm_ir::containers::{LocalLayout, MAX_LOCAL_WORDS};
+    let store = value_store();
+    let defs = store.definitions();
+    let check = |locals: &[Local]| LocalLayout::checked(locals, defs);
+    let pair = Ty::Value(Type::Struct(0));
+    let wide = Ty::Value(Type::U64);
+    let exact = Local::Filled(pair, MAX_LOCAL_WORDS / 4);
+    let layout = check(&[exact]).unwrap();
+    assert_eq!(
+        (layout.words, layout.ticks, layout.temp_words),
+        (MAX_LOCAL_WORDS, MAX_LOCAL_WORDS, 8)
+    );
+    assert!(check(&[exact, Local::BitSet(1)]).is_none());
+    let queue = Local::TypedQueue(wide, 32767);
+    assert_eq!(check(&[queue]).unwrap().words, MAX_LOCAL_WORDS);
+    assert_eq!(
+        Local::TypedQueue(pair, u32::MAX).words(defs),
+        Some(4 * u64::from(u32::MAX) + 2)
+    );
+    for bad in [
+        Local::Filled(wide, 32769),
+        Local::TypedVec(pair, 16384),
+        Local::TypedStack(WORD, 65536),
+        Local::TypedQueue(pair, u32::MAX),
+        Local::Filled(wide, 0),
+        Local::TypedVec(pair, 0),
+        Local::TypedStack(wide, 0),
+        Local::TypedQueue(wide, 0),
+        Local::TypedVec(Ty::Value(Type::NodeRef(0)), 2),
+        Local::TypedStack(Ty::Value(Type::Struct(1)), 2),
+        Local::TypedQueue(Ty::SymbolId, 2),
+        Local::Filled(Ty::Unit, 2),
+    ] {
+        assert!(check(&[bad]).is_none(), "{bad:?}");
+    }
+}
+
+#[test]
+fn typed_array_fills_must_be_pure_unique_and_in_declaration_order() {
+    use Step::*;
+    let store = value_store();
+    let wide = Ty::Value(Type::U64);
+    let fill = |local, value| LocalFill { local, value };
+    let verify = |body: Vec<Step>| {
+        let mut program = vec![
+            Param(0),
+            Param(1),
+            LocalDecl(vec![
+                Local::Filled(wide, 3),
+                Local::Array(1),
+                Local::Filled(wide, 1),
+            ]),
+        ];
+        program.extend(body);
+        program.push(Return(1));
+        store.verify_shared(&[wide, WORD], WORD, &program)
+    };
+    let valid = verify(vec![fill(0, 0), init(0, WORD, 1), fill(2, 0)]).unwrap();
+    assert_eq!((valid.ticks, valid.temp_words), (10, 18));
+    for body in [
+        vec![],
+        vec![fill(0, 0)],
+        vec![fill(2, 0), fill(0, 0)],
+        vec![fill(0, 1), fill(2, 0)],
+        vec![fill(0, 0), fill(0, 0), fill(2, 0)],
+        vec![fill(0, 0), fill(1, 1), fill(2, 0)],
+        vec![fill(0, 0), fill(2, 0), fill(2, 0)],
+        vec![fill(0, 0), op(0, LocalMethod::Get, Some(1)), fill(2, 4)],
+        vec![fill(0, 0), init(0, wide, 0), read(0, None), fill(2, 5)],
+        vec![
+            fill(0, 0),
+            Repeat {
+                count: 1,
+                limit: 1,
+                body: vec![fill(2, 0)],
+            },
+        ],
+        vec![
+            fill(0, 0),
+            fill(2, 0),
+            Inline {
+                body: vec![fill(0, 0), Return(1)],
+                output: WORD,
+            },
+        ],
+    ] {
+        assert!(verify(body).is_none());
+    }
+}
+
+#[test]
+fn typed_scratch_transfers_charge_element_width_and_do_not_touch_shared_logs() {
+    use LocalMethod::*;
+    use Step::*;
+    let store = value_store();
+    let pair = Ty::Value(Type::Struct(0));
+    let set = |local, index, value| LocalSet {
+        local,
+        index,
+        value,
+    };
+    let make = || {
+        vec![
+            Param(0),
+            Param(1),
+            LocalDecl(vec![
+                Local::TypedQueue(pair, 3),
+                Local::TypedStack(pair, 2),
+                Local::TypedVec(pair, 4),
+                Local::Filled(pair, 5),
+            ]),
+            LocalFill { local: 3, value: 0 },
+        ]
+    };
+    let mut program = make();
+    program.extend([
+        op(0, PushBack, Some(0)),
+        op(0, PopFront, None),
+        op(1, Push, Some(5)),
+        op(1, Pop, None),
+        op(2, Push, Some(7)),
+        set(2, 1, 0),
+        op(2, Get, Some(1)),
+        set(3, 1, 10),
+        op(2, Clear, None),
+        op(3, Len, None),
+        op(3, Get, Some(1)),
+        Return(14),
+    ]);
+    let checked = store
+        .verify_for_emission(&[pair, WORD], pair, &program)
+        .unwrap();
+    assert_eq!(checked.local_words, (2 + 12) + (1 + 8) + (1 + 16) + 20);
+    let b = checked.bounds;
+    assert_eq!((b.reads, b.writes), (0, 0));
+    assert_eq!(b.ticks, 3 + 2 + 1 + 20 + 9 * 4 + 2 + 1);
+    assert_eq!(b.temp_words, 4 * 4 + 4 + 5 + 4 * 4 + 1);
+    for invalid in [
+        op(0, PushBack, Some(1)),
+        op(1, Push, Some(1)),
+        op(2, Push, Some(1)),
+        op(3, Get, Some(0)),
+        op(1, Get, Some(1)),
+        set(0, 1, 0),
+        set(1, 1, 0),
+        set(2, 1, 1),
+        set(3, 0, 0),
+        set(3, 1, 1),
+    ] {
+        let mut program = make();
+        program.extend([invalid, Return(0)]);
+        assert!(
+            store.verify_shared(&[pair, WORD], pair, &program).is_none(),
+            "{program:?}"
+        );
+    }
+}

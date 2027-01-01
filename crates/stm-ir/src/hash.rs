@@ -51,7 +51,11 @@ impl ContainerHash {
             }
             match step {
                 // Version only the new instructions, including nested ones.
-                Step::LocalInit { .. }
+                Step::LocalDecl(locals) if locals.iter().any(|local| local.is_typed()) => {
+                    write!(self, "v2/{step:?}")?;
+                }
+                Step::LocalFill { .. }
+                | Step::LocalInit { .. }
                 | Step::LocalRead { .. }
                 | Step::LocalWrite { .. }
                 | Step::Break => {

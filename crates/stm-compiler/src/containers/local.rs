@@ -15,47 +15,101 @@ fn capacity(input: ParseStream) -> Result<u32> {
     Ok(n)
 }
 
-fn element(input: ParseStream) -> Result<()> {
-    let item = name(input)?;
-    if item != "u32" {
-        return Err(Error::new(item.span(), "local elements must be u32"));
-    }
-    Ok(())
+fn element(input: ParseStream, defs: &Definitions) -> Result<Ty> {
+    let at = input.span();
+    let item = ty(input, defs)?;
+    item.local_target(None, defs)
+        .ok_or_else(|| Error::new(at, "expected a reference-free DSL value"))
 }
 
-fn shape(input: ParseStream) -> Result<Local> {
+fn shape(input: ParseStream, defs: &Definitions) -> Result<Local> {
     if input.peek(syn::token::Bracket) {
         let array;
         syn::bracketed!(array in input);
-        element(&array)?;
+        let item = element(&array, defs)?;
         array.parse::<Token![;]>()?;
         let n = capacity(&array)?;
         if !array.is_empty() {
-            return Err(array.error("expected [u32; N]"));
+            return Err(array.error("expected [T; N]"));
         }
-        return Ok(Local::Array(n));
+        return if input.peek(Token![=]) {
+            Ok(Local::Filled(item, n))
+        } else if item == WORD {
+            Ok(Local::Array(n))
+        } else {
+            Err(input.error("a typed local array needs an initializer [value; N]"))
+        };
     }
     let kind = name(input)?;
-    let constructor: fn(u32) -> Local = match kind.to_string().as_str() {
-        "Queue" => Local::Queue,
-        "BitSet" => Local::BitSet,
-        "Stack" => Local::Stack,
-        "Vec" => Local::Vec,
-        _ => {
-            return Err(Error::new(
-                kind.span(),
-                "expected local Queue<u32, N>, Stack<u32, N>, Vec<u32, N>, BitSet<N> or [u32; N]",
-            ));
-        }
-    };
     input.parse::<Token![<]>()?;
-    if kind != "BitSet" {
-        element(input)?;
+    let item = if kind == "BitSet" {
+        WORD
+    } else {
+        let ty = element(input, defs)?;
         input.parse::<Token![,]>()?;
-    }
+        ty
+    };
     let n = capacity(input)?;
     input.parse::<Token![>]>()?;
-    Ok(constructor(n))
+    match (kind.to_string().as_str(), item) {
+        ("Queue", WORD) => Ok(Local::Queue(n)),
+        ("Stack", WORD) => Ok(Local::Stack(n)),
+        ("Vec", WORD) => Ok(Local::Vec(n)),
+        ("BitSet", _) => Ok(Local::BitSet(n)),
+        ("Queue", t) => Ok(Local::TypedQueue(t, n)),
+        ("Stack", t) => Ok(Local::TypedStack(t, n)),
+        ("Vec", t) => Ok(Local::TypedVec(t, n)),
+        _ => Err(Error::new(
+            kind.span(),
+            "expected local Queue<T, N>, Stack<T, N>, Vec<T, N>, BitSet<N> or [T; N]",
+        )),
+    }
+}
+
+enum Destination {
+    Variable(usize),
+    Array(usize, u32),
+}
+
+struct Initializer {
+    span: Span,
+    dest: Destination,
+    ty: Ty,
+    tokens: TokenStream,
+}
+
+impl Initializer {
+    // Defer the pure expression until the transaction's layout prefix is known.
+    fn parse(input: ParseStream, dest: Destination, ty: Ty) -> Result<Self> {
+        input.parse::<Token![=]>()?;
+        let span = input.span();
+        let mut tokens = TokenStream::new();
+        if let Destination::Array(_, n) = dest {
+            let array;
+            syn::bracketed!(array in input);
+            while !array.is_empty() && !array.peek(Token![;]) {
+                tokens.extend([array.parse::<TokenTree>()?]);
+            }
+            array.parse::<Token![;]>()?;
+            let size = array.span();
+            if number(&array)? != n || !array.is_empty() {
+                return Err(Error::new(size, "local array initializer length mismatch"));
+            }
+        } else {
+            while !input.is_empty() && !input.peek(Token![,]) {
+                tokens.extend([input.parse::<TokenTree>()?]);
+            }
+        }
+        if tokens.is_empty() {
+            return Err(input.error("missing local initializer"));
+        }
+        Ok(Self {
+            span,
+            dest,
+            ty,
+            tokens,
+        })
+    }
 }
 
 impl Builder<'_> {
@@ -112,34 +166,37 @@ impl Builder<'_> {
                         "too many local declarations (maximum 32)",
                     ));
                 }
-                let local = shape(&declarations)?;
+                let local = shape(&declarations, self.store.definitions())?;
+                if let Local::Filled(ty, n) = local {
+                    initializers.push(Initializer::parse(
+                        &declarations,
+                        Destination::Array(locals.len(), n),
+                        ty,
+                    )?);
+                }
                 self.scratch.insert(id, (locals.len(), local));
                 locals.push(local);
             } else {
-                let t = ty(&declarations, self.store.definitions())?;
-                if t.local_target(None, self.store.definitions()).is_none() {
-                    return Err(Error::new(id.span(), "expected a reference-free DSL value"));
-                }
-                declarations.parse::<Token![=]>()?;
-                // Delay expressions until all scratch declarations occupy their single prefix.
-                let mut tokens = TokenStream::new();
-                while !declarations.is_empty() && !declarations.peek(Token![,]) {
-                    tokens.extend([declarations.parse::<TokenTree>()?]);
-                }
-                if tokens.is_empty() {
-                    return Err(declarations.error("missing local initializer"));
-                }
+                let t = element(&declarations, self.store.definitions())?;
                 let local = self.mutable.len();
-                self.mutable.insert(id.clone(), (local, t));
-                initializers.push((id.span(), local, t, tokens));
+                self.mutable.insert(id, (local, t));
+                initializers.push(Initializer::parse(
+                    &declarations,
+                    Destination::Variable(local),
+                    t,
+                )?);
             }
             if !declarations.is_empty() {
                 declarations.parse::<Token![,]>()?;
             }
         }
-        if !locals.is_empty() && LocalLayout::checked(&locals).is_none() {
-            // At most 32 u32 capacities, plus two header words per queue.
-            let requested: u64 = locals.iter().map(|local| local.words()).sum();
+        if !locals.is_empty() && LocalLayout::checked(&locals, self.store.definitions()).is_none() {
+            let requested = locals
+                .iter()
+                .try_fold(0u64, |n, local| {
+                    n.checked_add(local.words(self.store.definitions())?)
+                })
+                .ok_or_else(|| Error::new(span, "local storage size overflow"))?;
             return Err(Error::new(
                 span,
                 format!("local storage requires {requested} words (maximum {MAX_LOCAL_WORDS})"),
@@ -148,7 +205,13 @@ impl Builder<'_> {
         if !locals.is_empty() {
             self.push(Step::LocalDecl(locals), Ty::Unit, span)?;
         }
-        for (at, local, ty, tokens) in initializers {
+        for Initializer {
+            span: at,
+            dest,
+            ty,
+            tokens,
+        } in initializers
+        {
             let start = self.code.len();
             let value = (|expr: ParseStream| self.value_expr(expr, 0, 0)).parse2(tokens)?;
             if !self.code[start..].iter().all(|s| {
@@ -169,7 +232,11 @@ impl Builder<'_> {
                 ));
             }
             self.expect(value, ty, at)?;
-            self.push(Step::LocalInit { local, ty, value }, Ty::Unit, at)?;
+            let step = match dest {
+                Destination::Variable(local) => Step::LocalInit { local, ty, value },
+                Destination::Array(local, _) => Step::LocalFill { local, value },
+            };
+            self.push(step, Ty::Unit, at)?;
         }
         Ok(())
     }
@@ -302,7 +369,7 @@ impl Builder<'_> {
             self.expect(index, WORD, op.span())?;
             args.parse::<Token![,]>()?;
             let value = self.value_expr(&args, 0, depth)?;
-            self.expect(value, WORD, op.span())?;
+            self.expect(value, kind.element(), op.span())?;
             args.parse::<Option<Token![,]>>()?;
             if !args.is_empty() {
                 return Err(args.error("expected set(index, value)"));

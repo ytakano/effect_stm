@@ -118,18 +118,41 @@ pub(super) fn view(index: usize) -> Ident {
     format_ident!("__local{index}")
 }
 
-pub(super) fn declare(locals: &[Local]) -> TokenStream {
-    let ticks = LocalLayout::checked(locals)
+fn view_type(local: Local, defs: &Definitions) -> TokenStream {
+    match local {
+        Local::Queue(_) => quote!(__c::LocalQueue),
+        Local::Stack(_) | Local::Vec(_) => quote!(__c::LocalVec),
+        Local::TypedQueue(t, _) => {
+            let item = ty(t, defs);
+            quote!(__c::TypedLocalQueue::<#item>)
+        }
+        Local::TypedStack(t, _) | Local::TypedVec(t, _) => {
+            let item = ty(t, defs);
+            quote!(__c::TypedLocalVec::<#item>)
+        }
+        Local::Array(_) => quote!(__c::LocalArray),
+        Local::Filled(..) | Local::BitSet(_) => unreachable!("special initializer"),
+    }
+}
+
+pub(super) fn declare(locals: &[Local], defs: &Definitions) -> TokenStream {
+    let ticks = LocalLayout::checked(locals, defs)
         .expect("verified local layout")
         .ticks;
     let init = locals.iter().enumerate().map(|(i, &local)| {
         let name = view(i);
-        let words = local.words() as usize;
+        let words = local.words(defs).expect("verified local size") as usize;
         let new = match local {
-            Local::Queue(_) => quote!(__c::LocalQueue::new(__slice)),
-            Local::Stack(_) | Local::Vec(_) => quote!(__c::LocalVec::new(__slice)),
-            Local::Array(_) => quote!(__c::LocalArray::new(__slice)),
+            // Keep the slice until LocalFill evaluates the initializer in
+            // declaration order, then shadow it with the initialized view.
+            Local::Filled(..) => {
+                return quote!(let (#name, __words) = __words.split_at_mut(#words););
+            }
             Local::BitSet(n) => quote!(__c::LocalBitSet::new(__slice, #n)),
+            _ => {
+                let view = view_type(local, defs);
+                quote!(#view::new(__slice))
+            }
         };
         quote! {
             let (__slice, __words) = __words.split_at_mut(#words);
@@ -164,22 +187,20 @@ pub(super) fn operation(index: usize, method: LocalMethod, operand: Option<usize
 
 // Check successful early and final returns in a single place, after all
 // mutable views have expired and before the attempt can commit.
-pub(super) fn invoke(tx: &Transaction) -> TokenStream {
-    let Some(Step::LocalDecl(locals)) = tx.code.get(tx.args.len()) else {
+pub(super) fn invoke(locals: &[Local], defs: &Definitions) -> TokenStream {
+    if locals.is_empty() {
         return quote!(self.body(&mut tx));
-    };
+    }
     let mut offset = 0usize;
     let mut checks = TokenStream::new();
-    for local in locals {
-        let end = offset + local.words() as usize;
-        match local {
-            Local::Queue(_) => {
-                checks.extend(quote!(__c::LocalQueue::finish(&__words[#offset..#end])?;))
-            }
-            Local::Stack(_) => {
-                checks.extend(quote!(__c::LocalVec::finish(&__words[#offset..#end])?;))
-            }
-            Local::Vec(_) | Local::Array(_) | Local::BitSet(_) => {}
+    for &local in locals {
+        let end = offset + local.words(defs).expect("verified local size") as usize;
+        if matches!(
+            local,
+            Local::Queue(_) | Local::Stack(_) | Local::TypedQueue(..) | Local::TypedStack(..)
+        ) {
+            let view = view_type(local, defs);
+            checks.extend(quote!(#view::finish(&__words[#offset..#end])?;));
         }
         offset = end;
     }
