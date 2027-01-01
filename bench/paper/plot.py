@@ -198,13 +198,25 @@ def lines(ax, entries):
 
 
 def focus_axes(rows, decision):
-    """Figure 1 alone uses a separate ns axis for each app in reading order."""
+    """Figure 1 uses a separate ns axis for each app in reading order."""
     medians = decision["panels"]["tx"]["medians"]
     axes = []
     for row in rows:
         for app in row:
             n, step = intervals(2*medians[app])
             axes.append(dict(apps=[app], unit="ns", ticks=[i*step for i in range(n+1)]))
+    return axes
+
+
+def completion_axes(rows, data):
+    """Cover both engines' error bars independently for each Figure 2 panel."""
+    axes = []
+    for row in rows:
+        for app in row:
+            entries = (data[2, app, e, p] for e, p in FIGURES[2])
+            peak = max((v[3] for v in entries if v), default=0)
+            unit, _, ticks = scale(peak or 1, {"unit": "ms"})
+            axes.append(dict(apps=[app], unit=unit, ticks=ticks))
     return axes
 
 
@@ -255,12 +267,13 @@ def focus_footer(runs):
     return prefix + f"{sum(done for done, _ in runs.values())}/{total} planned runs completed."
 
 
-def draw_focus(data, rows, decision, output):
+def draw_focus(f, data, rows, decision, output):
     import matplotlib.pyplot as plt
     from matplotlib.lines import Line2D
+    from matplotlib.ticker import FuncFormatter
 
-    axes = focus_axes(rows, decision)
-    width, height = WIDTH_MM*72/25.4, 531
+    axes = focus_axes(rows, decision) if f == 1 else completion_axes(rows, data)
+    width, height = WIDTH_MM*72/25.4, 531 if f == 1 else 512
     left, right, gap, h = 30, 5, 32, 77
     w = (width-left-right-gap)/2
     with plt.rc_context(PAPER_STYLE | {"figure.dpi": 160, "xtick.color": "#252d35",
@@ -275,40 +288,52 @@ def draw_focus(data, rows, decision, output):
             ax.set_title(NAMES[app], fontsize=9.2, pad=5, fontweight="medium")
             ax.set_axisbelow(True)
             ax.grid(axis="y", color="#dce3e7", lw=.52)
-            focus_boxes(ax, [data[1, app, e, p] for e, p in FIGURES[1]], ticks[-1])
-            ax.set_xlim(-.58, len(FIGURES[1])-.42)
+            entries = [data[f, app, e, p] for e, p in FIGURES[f]]
+            if f == 1:
+                focus_boxes(ax, entries, ticks[-1])
+                ax.set_xlim(-.58, len(FIGURES[1])-.42)
+                ax.set_xticks(range(len(FIGURES[1])), LABELS[1], rotation=55, ha="right",
+                              rotation_mode="anchor")
+            else:
+                factor = UNITS[axis["unit"]]
+                lines(ax, [[x/factor for x in v] if v else None for v in entries])
+                ax.yaxis.set_major_formatter(FuncFormatter(lambda x, _: f"{x:g}"))
             ax.set_yticks(ticks)
             ax.set_ylim(0, ticks[-1])
-            ax.set_xticks(range(len(FIGURES[1])), LABELS[1], rotation=55, ha="right",
-                          rotation_mode="anchor")
             ax.tick_params(axis="both", length=2.2, pad=2, width=.6)
-        handles = [
-            Line2D([], [], linestyle="None", marker="^", ms=4.7, color=INK,
-                   label="Median above axis (value in ns)"),
-            Line2D([], [], linestyle="None", marker="^", ms=4.6, mew=.8, mec=OUTLINE,
-                   mfc="white", label="Box or whisker continues above axis"),
-        ]
-        fig.text(left/width, 1-7.4/height, "Latency (ns)", fontweight="bold", ha="left",
+        if f == 1:
+            label = "Latency (ns)"
+            title = f"STAMP / Figure 1 / Fast group / {FIGURES[1][0][1]} workers"
+            handles = [
+                Line2D([], [], linestyle="None", marker="^", ms=4.7, color=INK,
+                       label="Median above axis (value in ns)"),
+                Line2D([], [], linestyle="None", marker="^", ms=4.6, mew=.8, mec=OUTLINE,
+                       mfc="white", label="Box or whisker continues above axis"),
+            ]
+        else:
+            label, title = "Completion time (ms)", "STAMP / Figure 2"
+            handles, _ = fig.axes[0].get_legend_handles_labels()
+        fig.text(left/width, 1-7.4/height, label, fontweight="bold", ha="left",
                  va="center", fontsize=9, color=OUTLINE)
         fig.legend(handles=handles, loc="center right", bbox_to_anchor=(1-right/width, 1-7.4/height),
-                   frameon=False, fontsize=8, handletextpad=.3, handlelength=.8, ncol=2,
+                   frameon=False, fontsize=8, handletextpad=.3, handlelength=.8 if f == 1 else 2, ncol=2,
                    borderaxespad=0, borderpad=0, columnspacing=1.55)
         fig.add_artist(Line2D([left/width, 1-right/width], [1-15/height]*2, transform=fig.transFigure,
                               lw=.6, color="#bccbd2"))
-        if runs := getattr(data, "runs", None):
+        if f == 1 and (runs := getattr(data, "runs", None)):
             fig.text(left/width, 6.5/height, focus_footer(runs), fontsize=8, color=INK,
                      ha="left", va="center")
         fig.savefig(output, format="pdf", metadata={"CreationDate": None, "ModDate": None,
-                    "Title": f"STAMP / Figure 1 / Fast group / {FIGURES[1][0][1]} workers"})
+                    "Title": title})
         plt.close(fig)
     return axes
 
 
 def draw(f, data, decision, layout, output):
-    rows = panels(decision, layout, f)
     opts = layout.get("figures", {}).get(str(f), {})
-    if f == 1 and opts.get("focus") is True:
-        return draw_focus(data, rows, decision, output)
+    if (f == 1 and opts.get("focus") is True) or (f == 2 and opts.get("match_figure1") is True):
+        return draw_focus(f, data, panels(decision, layout, 1), decision, output)
+    rows = panels(decision, layout, f)
     if f == 3 and opts.get("version_grouping") is True:
         from .plot_grouping import draw_grouping
         return draw_grouping(data.grouping, output, WIDTH_MM)

@@ -75,7 +75,8 @@ SS-STM の平均試行数は1.00002回で，\code{RetryLimit} に達した要求
 
 図\ref{fig:scaling}は，ワーカー数を1，3，5，7と増やしたときの SS-STM と Mutex のタスク完了時間の変化を示す．
 
-\figdata{2}{scaling}{SS-STM と Mutex のタスク完了時間．点は36周の中央値，縦棒は第1四分位数から第3四分位数までを表す．
+\figdata{2}{scaling}{SS-STM と Mutex のタスク完了時間（ms）．縦軸の上限はアプリごとに定めた．
+点は36周の中央値，縦棒は第1四分位数から第3四分位数までを表す．
 取引ごとの計時は行っていない．}
 
 図\ref{fig:scaling}の1並列では，全8本で Mutex の完了時間の中央値が SS-STM より短かった．

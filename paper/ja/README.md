@@ -211,6 +211,11 @@ make -C paper/ja regenerate PYTHON=python3
 基準値の2倍以上で、[評価計画の目盛の条件](../../plan/paper_eval.md#図表の作成)を満たす最小の上限を選ぶ。
 例えば Intruder は基準値281 nsの2倍が562 nsとなり、上限は600 nsとなる。
 
+図2で `"match_figure1": true` を指定すると、図1と同じく `tx` の順に横2列、縦4段で描く。
+縦軸は表8と同じく ms で示し、各アプリについて SS-STM と Mutex の全8条件のうち、
+第3四分位数の最大値の1.1倍を目盛に合わせて切り上げた値を上限とする。
+この設定を外すと `task` の配置に従い、行ごとに縦軸を共有する。
+
 図3で `"version_grouping": true` を指定すると、版共有の対象があるアプリを版語数の削減率が高い順に並べる。
 図3は実験3のうち、7並列で取引時間を測ったセル別と VG の32条件を比べる。RLAR との比較は表10〜12に示す。
 左の削減率は `100 × (reserved_bytes − active_bytes) / reserved_bytes` で求める。

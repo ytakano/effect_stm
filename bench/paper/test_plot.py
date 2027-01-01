@@ -165,7 +165,7 @@ class Axes(unittest.TestCase):
         layout = {"tx": rows, "figures": {"1": {"focus": True}}}
         with patch.object(plot, "draw_focus") as render:
             draw(1, {}, decision, layout, "output")
-            render.assert_called_once_with({}, rows, decision, "output")
+            render.assert_called_once_with(1, {}, rows, decision, "output")
         axes = focus_axes(rows, decision)
         self.assertEqual([a["apps"] for a in axes], [[app] for app in apps])
         self.assertTrue(all(a["unit"] == "ns" for a in axes))
@@ -179,6 +179,44 @@ class Axes(unittest.TestCase):
             medians["bayes"] = invalid
             with self.assertRaisesRegex(ValueError, "axis target"):
                 focus_axes(rows, decision)
+
+    def test_completion_uses_figure_one_order_with_or_without_layout_override(self):
+        pilot = [APPS[:4], APPS[4:]]
+        override = [APPS[3:], APPS[:3]]
+        decision = {"panels": {"tx": {"rows": pilot}, "task": {"rows": [APPS[::-1]]}}}
+        figures = {"1": {"focus": True}, "2": {"match_figure1": True}}
+        for layout, rows in (({}, pilot), ({"tx": override}, override)):
+            for f in (1, 2):
+                with patch.object(plot, "draw_focus") as render:
+                    draw(f, {}, decision, layout | {"figures": figures}, "output")
+                    render.assert_called_once_with(f, {}, rows, decision, "output")
+
+    @unittest.skipUnless(find_spec("matplotlib"), "requires Matplotlib")
+    def test_completion_panels_cover_each_apps_largest_q3_in_ms(self):
+        apps = APPS[::-1]
+        decision = {"panels": {"tx": {"rows": [apps[:3], apps[3:]]}, "task": {"rows": [APPS]}}}
+        data = self.read_summary()
+        for i, app in enumerate(apps):
+            engine, workers = FIGURES[2][i]
+            data[2, app, engine, workers] = [0, 250000, 500000, 2**i*10**6, 10**10]
+        with patch.object(plot, "lines", wraps=plot.lines) as lines:
+            axes = draw(2, data, decision, {"figures": {"2": {"match_figure1": True}}}, io.BytesIO())
+        self.assertEqual([a["apps"] for a in axes], [[app] for app in apps])
+        self.assertEqual([a["ticks"][-1] for a in axes], [1.25, 2.5, 5, 10, 20, 40, 75, 150])
+        positions = [call.args[0].get_position() for call in lines.call_args_list]
+        self.assertLess(positions[0].x1, positions[1].x0)
+        for i, (axis, call) in enumerate(zip(axes, lines.call_args_list, strict=True)):
+            ax, entries = call.args
+            self.assertEqual(positions[i].x0, positions[i % 2].x0)
+            self.assertEqual(positions[i].y0, positions[i // 2 * 2].y0)
+            if i >= 2:
+                self.assertLess(positions[i].y1, positions[i-2].y0)
+            self.assertEqual(axis["unit"], "ms")
+            self.assertEqual(entries[i][1:4], [.25, .5, 2**i])
+            self.assertEqual(ax.get_ylim(), (0, axis["ticks"][-1]))
+            self.assertEqual([v.get_text() for v in ax.get_yticklabels()],
+                             [f"{x:g}" for x in axis["ticks"]])
+            self.assertEqual(ax.get_xlabel(), "Workers")
 
     def test_focus_preserves_quartiles_and_marks_only_strict_overflow(self):
         entries = [[0, 20, 123456.75, 130000, 150000], [0, 30, 100, 100, 100],
