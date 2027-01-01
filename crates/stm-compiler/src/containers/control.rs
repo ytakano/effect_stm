@@ -107,8 +107,8 @@ impl<'a> Builder<'a> {
         builder.components = 0;
         builder.active.push(id.clone());
         (|body: ParseStream| {
-            if !helpers.contains_key(&id) && builder.starts_local(body) {
-                builder.local_declarations(body)?;
+            if builder.starts_local(body) {
+                builder.local_declarations(body, helpers.contains_key(&id))?;
             }
             builder.shared_block(body, 0, Block::Function, None)
         })
@@ -275,10 +275,10 @@ impl<'a> Builder<'a> {
     ) -> Result<usize> {
         let args;
         parenthesized!(args in input);
-        if !self.scratch.is_empty() || !self.mutable.is_empty() {
+        if !self.scratch.is_empty() {
             return Err(Error::new(
                 span,
-                "or_else cannot be combined with a local block",
+                "or_else cannot be combined with local containers",
             ));
         }
         let mut output = None;
@@ -485,8 +485,13 @@ impl<'a> Builder<'a> {
         }
         let enclosing = std::mem::replace(&mut self.in_alternative, false);
         let can_break = std::mem::take(&mut self.can_break);
-        (|body: ParseStream| self.shared_block(body, depth, Block::Function, None))
-            .parse2(f.body.clone())?;
+        (|body: ParseStream| {
+            if self.starts_local(body) {
+                self.local_declarations(body, true)?;
+            }
+            self.shared_block(body, depth, Block::Function, None)
+        })
+        .parse2(f.body.clone())?;
         self.in_alternative = enclosing;
         self.can_break = can_break;
         self.output = output;

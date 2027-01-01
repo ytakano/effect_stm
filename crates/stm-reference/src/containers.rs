@@ -1239,6 +1239,7 @@ impl<'a> Model<'a> {
                         return Err(Failure::Invalid.into());
                     }
                     let base = regs.len();
+                    let saved = self.save_variables(left, right, observer)?;
                     let entry = self.fields.clone();
                     let nested = Scope {
                         can_break: false,
@@ -1249,6 +1250,7 @@ impl<'a> Model<'a> {
                     regs.truncate(base);
                     let selected = if matches!(result, Err(BodyExit::Retry)) {
                         self.fields.clone_from(&entry);
+                        self.restore_variables(&saved);
                         observer.branch(BranchEvent::RestoreLeft);
                         result = self.block(signature, right, inputs, observer, regs, nested);
                         regs.truncate(base);
@@ -1263,6 +1265,7 @@ impl<'a> Model<'a> {
                         }
                         Err(BodyExit::Retry) => {
                             self.fields = entry;
+                            self.restore_variables(&saved);
                             observer.branch(BranchEvent::RestoreRight);
                             return Err(BodyExit::Retry);
                         }

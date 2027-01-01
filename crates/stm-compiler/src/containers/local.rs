@@ -1,4 +1,4 @@
-//! A single declaration block belongs to the transaction, never a helper.
+//! Value locals belong to each function. Scratch containers belong to the transaction.
 //! SSA registers carry operation results only. Names are resolved here.
 use super::*;
 use stm_ir::{
@@ -65,7 +65,7 @@ impl Builder<'_> {
             && self.store.definitions().type_id("local").is_none()
     }
 
-    pub(super) fn local_declarations(&mut self, input: ParseStream) -> Result<()> {
+    pub(super) fn local_declarations(&mut self, input: ParseStream, helper: bool) -> Result<()> {
         let span = input.span();
         input.parse::<kw::local>()?;
         let declarations;
@@ -87,7 +87,7 @@ impl Builder<'_> {
                     "local" | "BitSet" | "Stack" | "Vec" | "cast" | "bounded" | "or_else"
                 )
                 || self.locals.contains_key(&id)
-                || self.scratch.contains_key(&id)
+                || (!helper && self.scratch.contains_key(&id))
                 || self.mutable.contains_key(&id)
                 || self.fields.contains_key(&id)
                 || self.store.definitions().type_id(&text).is_some()
@@ -100,6 +100,12 @@ impl Builder<'_> {
             }
             declarations.parse::<Token![:]>()?;
             if declarations.peek(syn::token::Bracket) || declarations.peek2(Token![<]) {
+                if helper {
+                    return Err(Error::new(
+                        id.span(),
+                        "local containers require the transaction start",
+                    ));
+                }
                 if locals.len() == MAX_CELLS {
                     return Err(Error::new(
                         id.span(),

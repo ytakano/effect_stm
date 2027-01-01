@@ -328,3 +328,123 @@ fn nested_writes_exclude_callee_locals_and_deduplicate_field_updates() {
     }];
     assert_eq!(written_locals(&code), [1, 2].into());
 }
+
+#[test]
+fn nested_alternatives_save_each_modified_outer_value_once_per_entry() {
+    use Step::*;
+    use stm_ir::containers::BRANCH_FRAME_WORDS;
+    let store = value_store();
+    let pair = Ty::Value(Type::Struct(0));
+    let wide = Ty::Value(Type::U64);
+    let code = [
+        Param(0),
+        Param(1),
+        Param(2),
+        init(0, pair, 0),
+        init(1, WORD, 2),
+        OrElse {
+            left: vec![
+                write(0, Some(0), 1),
+                OrElse {
+                    left: vec![write(0, Some(1), 1), Retry],
+                    right: vec![write(1, None, 2), Retry],
+                    output: None,
+                },
+            ],
+            right: vec![write(1, None, 2), Yield(2)],
+            output: Some(WORD),
+        },
+        Return(5),
+    ];
+    let b = store
+        .verify_shared(&[pair, wide, WORD], WORD, &code)
+        .unwrap();
+    // Both frames save a four-word record and a one-word scalar.
+    let snapshot = 5;
+    assert_eq!(b.ticks, 3 + 2 * (1 + 3 * snapshot) + 2 + 2 + 1 + 1);
+    assert_eq!(
+        b.temp_words,
+        7 + 5 + 1 + 2 * (BRANCH_FRAME_WORDS + snapshot)
+    );
+    assert_eq!((b.reads, b.writes), (0, 0));
+}
+
+#[test]
+fn helper_values_are_private_and_scratch_still_excludes_indirect_alternatives() {
+    use Step::*;
+    use stm_ir::containers::BRANCH_FRAME_WORDS;
+    let store = value_store();
+    let pair = Ty::Value(Type::Struct(0));
+    let code = [
+        Param(0),
+        Param(1),
+        init(0, pair, 0),
+        OrElse {
+            left: vec![
+                Inline {
+                    body: vec![init(0, WORD, 1), write(0, None, 1), Retry],
+                    output: WORD,
+                },
+                Yield(3),
+            ],
+            right: vec![Yield(1)],
+            output: Some(WORD),
+        },
+        read(0, Some(0)),
+        Return(3),
+    ];
+    let b = store.verify_shared(&[pair, WORD], WORD, &code).unwrap();
+    // No saved caller values. The helper writes only its own local zero.
+    assert_eq!(b.ticks, 3 + 1 + 1 + 1 + 1 + 1 + 1);
+    assert_eq!(b.temp_words, 5 + 4 + 1 + 1 + 1 + 2 + BRANCH_FRAME_WORDS);
+    let helper = || Inline {
+        body: vec![
+            init(0, WORD, 0),
+            OrElse {
+                left: vec![write(0, None, 0), Retry],
+                right: vec![read(0, None), Yield(3)],
+                output: Some(WORD),
+            },
+            Return(3),
+        ],
+        output: WORD,
+    };
+    let plain = [
+        Param(0),
+        Step::Literal(Value::Constant(0)),
+        helper(),
+        Return(2),
+    ];
+    assert!(store.verify_shared(&[WORD], WORD, &plain).is_some());
+    let scratch = [Param(0), decl(), helper(), Return(2)];
+    assert!(store.verify_shared(&[WORD], WORD, &scratch).is_none());
+}
+
+#[test]
+fn snapshot_reservation_can_overflow_a_nested_loop_even_for_a_right_only_write() {
+    use Step::*;
+    let store = value_store();
+    let verify = |right| {
+        let repeat = |step| Repeat {
+            count: 0,
+            limit: 32768,
+            body: vec![step],
+        };
+        store.verify_shared(
+            &[WORD],
+            WORD,
+            &[
+                Param(0),
+                init(0, WORD, 0),
+                repeat(repeat(OrElse {
+                    left: vec![Yield(0)],
+                    right,
+                    output: Some(WORD),
+                })),
+                Return(0),
+            ],
+        )
+    };
+    assert!(verify(vec![Yield(0)]).is_some());
+    assert!(verify(vec![write(0, None, 0), Yield(0)]).is_none());
+}

@@ -146,6 +146,7 @@ pub struct Emission {
 struct Savepoint {
     parent: Option<usize>,
     writes: Option<u32>,
+    local_words: u32,
 }
 
 struct Verifier<'a> {
@@ -298,8 +299,8 @@ impl Store {
             ..Bounds::default()
         }));
         let mut paths = v.function(body, output, start, 0)?.returns;
-        // Branch rollback cannot restore local state, even across an inlined call.
-        if (!v.locals.is_empty() || !v.value_locals.is_empty()) && !v.savepoints.is_empty() {
+        // Scratch containers cannot be rolled back, even across an inlined call.
+        if !v.locals.is_empty() && !v.savepoints.is_empty() {
             return None;
         }
         paths.include_path(v.stops);
@@ -312,7 +313,10 @@ impl Store {
             branch_writes.push(frame.writes.unwrap_or(0));
             let outer = frame.parent.map_or(0, |i| saved[i]);
             saved.push(match frame.writes {
-                Some(writes) => outer.checked_add(BRANCH_FRAME_WORDS)?.checked_add(writes)?,
+                Some(writes) => outer
+                    .checked_add(BRANCH_FRAME_WORDS)?
+                    .checked_add(writes)?
+                    .checked_add(frame.local_words)?,
                 None => 0,
             });
         }
@@ -393,13 +397,33 @@ impl Verifier<'_> {
         left: &[Step],
         right: &[Step],
         output: Option<Ty>,
-        entry: Path,
+        mut entry: Path,
         depth: usize,
     ) -> Option<Flow> {
         self.store.shared_layout()?;
+        // Save whole values once, including those changed only on the right.
+        // Reserve both possible restorations before entering either arm.
+        let mut local_words = 0u32;
+        if !self.value_locals.is_empty() {
+            let mut modified = written_locals(left);
+            modified.extend(written_locals(right));
+            for id in modified {
+                if let Some(ty) = self.value_locals.get(id) {
+                    local_words = local_words.checked_add(ty.words(self.store.definitions())?)?;
+                }
+            }
+            entry.append(Bounds {
+                ticks: local_words.checked_mul(3)?,
+                ..Bounds::default()
+            })?;
+        }
         let parent = self.active.replace(self.savepoints.len());
         let writes = entry.0.map(|b| b.writes.min(self.cells));
-        self.savepoints.push(Savepoint { parent, writes });
+        self.savepoints.push(Savepoint {
+            parent,
+            writes,
+            local_words,
+        });
 
         // A helper installs its own return frame but keeps the retry target.
         // Only the left branch gets a new retry target. The right branch
@@ -508,7 +532,7 @@ impl Verifier<'_> {
         let base = self.types.len();
         let mut indices = vec![];
         let mut flow = None;
-        let mut prefix = matches!(scope, Scope::Function) && depth == 0;
+        let mut prefix = matches!(scope, Scope::Function);
         for step in code {
             if flow.is_some() {
                 return None;

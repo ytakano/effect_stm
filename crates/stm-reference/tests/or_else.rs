@@ -242,6 +242,75 @@ fn nested_restores_keep_the_prefix_overwrite_and_every_read() {
 }
 
 #[test]
+fn each_choice_restores_its_own_entry_even_when_a_helper_retries() {
+    let store = schema();
+    let mut model = model(&store, true);
+    let init = |local, value| Step::LocalInit {
+        local,
+        ty: WORD,
+        value,
+    };
+    let set = |local, value| Step::LocalWrite {
+        local,
+        field: None,
+        value,
+    };
+    let get = || Step::LocalRead {
+        local: 0,
+        field: None,
+    };
+    let retry = Step::Inline {
+        body: vec![word(123), init(0, 6), init(1, 6), set(1, 6), Step::Retry],
+        output: WORD,
+    };
+    let inner = choice(
+        vec![word(99), set(0, 4), retry, Step::Yield(4)],
+        vec![
+            get(),
+            Step::Binary(Binary::Ne, 2, 4),
+            Step::Guard(5, Some(2)),
+            Step::Yield(4),
+        ],
+    );
+    let program = [
+        word(7),
+        init(0, 0),
+        choice(
+            vec![word(20), set(0, 2), inner, Step::Retry],
+            vec![get(), Step::Yield(2)],
+        ),
+        Step::Return(2),
+    ];
+    let k = store.verify_shared(&[], WORD, &program).unwrap().ticks;
+    // Two choices each reserve three ticks for the same one-word variable.
+    assert_eq!(k, 1 + 4 + 1 + 4 + 4 + 3 + 1 + 1 + 1);
+    for budget in 0..=k {
+        let mut trace = Trace::new(budget);
+        let result = model.run_observed(&[], &program, &[], &mut trace);
+        if budget < k {
+            assert_eq!(result, Err(Error::Stm(Fault::Budget)));
+        } else {
+            assert_eq!(result, Ok(U32(7)));
+            assert_eq!(
+                trace.events,
+                [
+                    Enter,
+                    Enter,
+                    RestoreLeft,
+                    SelectRight,
+                    RestoreLeft,
+                    SelectRight
+                ]
+            );
+        }
+        assert_eq!(trace.remaining, 0);
+        if budget < 5 {
+            assert!(trace.events.is_empty());
+        }
+    }
+}
+
+#[test]
 fn helper_return_is_local_and_post_selection_retry_does_not_reopen_the_choice() {
     let store = schema();
     let mut model = model(&store, true);

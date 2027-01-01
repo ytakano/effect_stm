@@ -409,3 +409,82 @@ mod control {
         }
     }
 }
+
+mod alternatives {
+    use super::*;
+    fixture! {
+        pub mod choices {
+            pub struct State { count:u64, flag:bool }
+            pub shared { cell:u32=0 }
+            fn bump(input:u64) -> u64 {
+                local { state:u64=input }
+                state = state + 1u64;
+                state
+            }
+            pub transaction choose(left:bool, right:bool) -> u64 {
+                local { state:State=State{count:10u64,flag:false} }
+                write(cell,1);
+                let value = or_else({
+                    state.count = bump(state.count);
+                    let n = or_else({
+                        state.flag = true;
+                        state.count = 80u64;
+                        write(cell,80);
+                        retry();
+                    }, {
+                        if state.flag { abort(1); }
+                        state.count = bump(state.count);
+                        write(cell,2);
+                        state.count
+                    });
+                    check(left);
+                    n
+                },{
+                    if read(cell) != 1 { abort(2); }
+                    state.count = bump(state.count);
+                    write(cell,3);
+                    check(right);
+                    state.count
+                });
+                value + state.count
+            }
+        }
+    }
+    #[test]
+    fn restore_mutable_values_and_pending_writes_together() {
+        use choices::*;
+        let m = stm_compiler::containers::compile(SOURCE.parse().unwrap()).unwrap();
+        let tx = &m.transactions[0];
+        let mut cx = Context::<SsStm>::new();
+        for (left, right, result, cell) in [
+            (true, false, Ok(24), 2),
+            (false, true, Ok(22), 3),
+            (false, false, Err(Fault::WouldBlock), 0),
+        ] {
+            let mut model = Model::new(&m.store)
+                .with_initial(vec![vec![U32(0)]])
+                .unwrap();
+            let mut meter = Meter::default();
+            let args = [Value::Bool(left), Value::Bool(right)];
+            assert_eq!(
+                model.run_observed(&tx.args, &tx.code, &args, &mut meter),
+                result.map(Value::U64).map_err(ModelFailure::Stm)
+            );
+            assert!(meter.0 <= choose::K);
+            for k in [0, meter.0 - 1, meter.0, choose::K] {
+                let db = Stm::<SsStm>::new().unwrap();
+                let call = choose::bind(&db, left, right).unwrap();
+                let want = if k < meter.0 {
+                    Err(Fault::Budget)
+                } else {
+                    result
+                };
+                assert_eq!(
+                    call.run(&mut cx, policy(k)).result,
+                    want.map_err(Failure::Stm)
+                );
+                assert_eq!(db.into_values().cell, if k < meter.0 { 0 } else { cell });
+            }
+        }
+    }
+}

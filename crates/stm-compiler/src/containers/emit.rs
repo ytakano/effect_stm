@@ -705,6 +705,8 @@ fn step(
             output,
         } => {
             let size = *metadata.branch_writes.next().expect("verified or_else") as usize;
+            let (save, restore) =
+                local::snapshot(left, right, targets.variables, store.definitions());
             let selected = syn::Lifetime::new(&format!("'_selected{level}"), Span::call_site());
             let retry = syn::Lifetime::new(&format!("'_retry{level}"), Span::call_site());
             let inner = Targets {
@@ -723,12 +725,13 @@ fn step(
                         step(store, pc + i, s, rt, inner, metadata)
                     }
                 });
-                quote!(#retry: { #(#code)* } tx.restore_branch(&__branch)?;)
+                quote!(#retry: { #(#code)* } tx.restore_branch(&__branch)?; #restore)
             };
             let left = arm(left);
             let right = arm(right);
             let propagate = targets.retry();
             let body = quote! {
+                #save
                 let mut __saved=[0u32;#size];
                 let __branch=tx.save_branch(&mut __saved)?;
                 #left

@@ -1,7 +1,7 @@
 //! Independent logical representation, created only in the staged attempt.
 use super::*;
 use std::collections::BTreeSet;
-use stm_ir::containers::{Local, LocalMethod};
+use stm_ir::containers::{Local, LocalMethod, written_locals};
 
 pub(super) fn transfer(ty: Ty, defs: &Definitions, observer: &mut impl Observer) -> Result<()> {
     let words = ty.words(defs).ok_or(Failure::Invalid)?;
@@ -12,6 +12,34 @@ pub(super) fn transfer(ty: Ty, defs: &Definitions, observer: &mut impl Observer)
 }
 
 impl Model<'_> {
+    pub(super) fn save_variables(
+        &self,
+        left: &[Step],
+        right: &[Step],
+        observer: &mut impl Observer,
+    ) -> Result<Vec<(usize, Value)>> {
+        let mut changed = written_locals(left);
+        changed.extend(written_locals(right));
+        let mut saved = Vec::with_capacity(changed.len());
+        for index in changed {
+            let (ty, value) = self.variables.get(index).ok_or(Failure::Invalid)?;
+            let words = ty
+                .words(self.schema.definitions())
+                .ok_or(Failure::Invalid)?;
+            for _ in 0..3 * words {
+                observer.tick()?;
+            }
+            saved.push((index, value.clone()));
+        }
+        Ok(saved)
+    }
+
+    pub(super) fn restore_variables(&mut self, saved: &[(usize, Value)]) {
+        for (index, value) in saved {
+            self.variables[*index].1.clone_from(value);
+        }
+    }
+
     pub(super) fn target(
         &mut self,
         local: usize,

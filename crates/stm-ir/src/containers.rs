@@ -13,7 +13,11 @@ pub use verify::{BRANCH_FRAME_WORDS, ConstantValue, Emission};
 /// Values this block may change, including field writes and nested branches.
 /// Inlined functions have a separate namespace and cannot mutate caller locals.
 pub fn written_locals(code: &[Step]) -> std::collections::BTreeSet<usize> {
-    fn collect(code: &[Step], written: &mut std::collections::BTreeSet<usize>) {
+    // An alternative needs its snapshot before either arm is verified.
+    // Even a malformed, deeply nested input must not recurse on the host stack.
+    let mut written = std::collections::BTreeSet::new();
+    let mut pending = vec![code];
+    while let Some(code) = pending.pop() {
         for step in code {
             match step {
                 Step::LocalWrite { local, .. } => {
@@ -21,22 +25,16 @@ pub fn written_locals(code: &[Step]) -> std::collections::BTreeSet<usize> {
                 }
                 Step::If { body, .. }
                 | Step::Repeat { body, .. }
-                | Step::RepeatCarry { body, .. } => collect(body, written),
+                | Step::RepeatCarry { body, .. } => pending.push(body),
                 Step::OrElse { left, right, .. } => {
-                    collect(left, written);
-                    collect(right, written);
+                    pending.push(left);
+                    pending.push(right);
                 }
-                Step::Match { arms, .. } => {
-                    for arm in arms {
-                        collect(arm, written);
-                    }
-                }
+                Step::Match { arms, .. } => pending.extend(arms.iter().map(Vec::as_slice)),
                 _ => {}
             }
         }
     }
-    let mut written = std::collections::BTreeSet::new();
-    collect(code, &mut written);
     written
 }
 

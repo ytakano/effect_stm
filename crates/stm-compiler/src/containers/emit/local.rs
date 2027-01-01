@@ -1,6 +1,6 @@
 //! Emit typed attempt variables and borrow disjoint worker slices for scratch.
 use super::*;
-use stm_ir::containers::{Local, LocalLayout, LocalMethod};
+use stm_ir::containers::{Local, LocalLayout, LocalMethod, written_locals};
 
 pub(super) fn value_types(code: &[Step]) -> Vec<Ty> {
     code.iter()
@@ -43,6 +43,31 @@ pub(super) fn target(
         .local_target(field, defs)
         .expect("verified local target");
     (place, transfer(target, defs))
+}
+
+// A nested choice shadows these bindings in its own block. Reserve both
+// possible restorations before entering the left branch.
+pub(super) fn snapshot(
+    left: &[Step],
+    right: &[Step],
+    types: &[Ty],
+    defs: &Definitions,
+) -> (TokenStream, TokenStream) {
+    let mut changed = written_locals(left);
+    changed.extend(written_locals(right));
+    let mut save = TokenStream::new();
+    let mut restore = TokenStream::new();
+    let mut words = 0;
+    for index in changed {
+        let name = variable(index);
+        let saved = format_ident!("__saved_value{index}");
+        words += types[index].words(defs).expect("verified local width");
+        save.extend(quote!(let #saved = #name;));
+        restore.extend(quote!(#name = #saved;));
+    }
+    let ticks = 3 * words;
+    let charge = (ticks != 0).then(|| quote!(tx.ticks(#ticks)?;));
+    (quote!(#charge #save), restore)
 }
 
 // Define the backing array inside the generated module. Only its transaction
