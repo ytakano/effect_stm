@@ -24,12 +24,12 @@ During ahead-of-time (AOT) compilation, it analyzes an intermediate representati
 It computes upper bounds on the numbers of read and write log entries, identifies the initial sequence of reads, and determines the write targets of each path.
 The compiler uses these results to generate code for multiple STM algorithms.
 
-\item \emph{SS-STM, an STM algorithm that exploits the initial read sequence.}
-SS-STM tracks a counter, or \emph{version}, for each shared value and needs no shared clock to order updates.
-For the initial sequence identified by the compiler, SS-STM fetches the versions before reading any of the values.
-Checking each version immediately after reading its value establishes that the values coexisted at the end of prefetching.
-This eliminates the need to revalidate earlier reads within the sequence.
-When neither a prefetched nor a previously recorded version is available, SS-STM fetches the new version and revalidates the earlier reads.
+\item \emph{The Staged Snapshot Software Transactional Memory (\mbox{SS-STM}) algorithm.}
+SS-STM builds a snapshot in stages, checking that the shared values read so far coexisted.
+It tracks a counter, or \emph{version}, per shared value and needs no shared clock to order updates.
+SS-STM prefetches versions for the initial reads identified by the compiler and checks each version immediately after reading the value.
+Successful checks establish that the values coexisted at the end of prefetching, eliminating revalidation within this sequence.
+If neither a prefetched nor a recorded version is usable, SS-STM loads the target version and revalidates earlier reads.
 
 \item \emph{Automatic version grouping (VG) at compile time.}
 EffectSTM uses a 32-bit shared value, or \emph{cell}, as its basic unit of versioning so that transactions can update fields of the same structure independently.

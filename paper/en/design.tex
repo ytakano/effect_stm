@@ -64,7 +64,7 @@ reservation. We use this read order for version prefetching in
 Section~\ref{sec:ssstm} and the pair of write targets for automatic version
 grouping in Section~\ref{sec:compile}.
 
-\subsection{Consistency Checks and Version Prefetching in SS-STM}
+\subsection{Snapshot Construction and Version Prefetching in SS-STM}
 \label{sec:ssstm}
 
 In Listing~\ref{lst:hotel}, a reservation changes the two counters
@@ -73,9 +73,12 @@ A transaction that reads the old vacancy count and the new booking count
 would observe $(1,1)$, a state that never committed. If the system detected
 the inconsistency only at commit time, the transaction body might already
 have used $(1,1)$ to select a branch or compute an array index before
-aborting. Before returning a shared value to the transaction body,
-SS-STM checks that the value coexisted with all previously read shared
-values. This check applies even to transactions that later abort.
+aborting.
+
+SS-STM builds a \emph{snapshot} one read at a time. Before returning a value read
+from the shared store to the transaction body, it verifies that the value
+coexisted with all values previously read from the store.
+This check applies even to transactions that later abort.
 
 SS-STM packs a number that advances on each committed update (a
 \emph{version}) and the lock state into one integer (a \emph{version word}).
@@ -126,7 +129,7 @@ can omit the revalidation on line~5 of part~(a).
 \subsubsection{Cost of revalidation}
 Two transactions in Transactional Locking II (TL2)~\cite{tl2} can
 contend when advancing a shared clock even if they update disjoint cells.
-SS-STM checks per-cell versions without relying on a shared clock. In
+SS-STM builds its snapshot by checking per-cell versions without a shared clock. In
 Algorithm~\ref{alg:reserve}(a), each read of a new cell requires
 revalidation of the set of cells already read (the read set)~\cite{rstm}.
 Suppose an attempt starts by reading $k$ distinct cells once each, with
@@ -156,6 +159,8 @@ A repeated read of a cell can reuse its recorded version. If neither a
 prefetched nor a recorded version is usable, SS-STM follows the procedure
 in lines~4--7 of Algorithm~\ref{alg:reserve}(a). It loads the target
 version, revalidates the read set, reads the value, and checks the version.
+If these checks succeed, the new value and the values in the read set
+coexisted when SS-STM loaded the target version.
 
 \subsubsection{Committing updates}
 Each \code{write} buffers a new value in the write log. At commit time,

@@ -6,6 +6,7 @@ EffectSTM: Software transactional memory for Rust with restricted transaction ef
 ## Quick Start
 
 まずは [`effect-stm`](crates/effect-stm/README.md) の既定設定で始めてください。
+既定のアルゴリズムは [Staged Snapshot Software Transactional Memory（SS-STM）](crates/stm-backends/README.md#固定長の-ss-stm) です。
 固定容量のストアは `no_std` でも使え、アロケータは不要です。
 
 リポジトリ直下に独立した利用クレートを置く場合の `Cargo.toml` の設定です。

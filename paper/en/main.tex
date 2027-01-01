@@ -16,7 +16,7 @@
 When software transactional memory (STM) retries a transaction, it may repeat external effects such as sending an email.
 We present EffectSTM, a Rust library whose domain-specific language excludes external input and output from transactions.
 The compiler analyzes the checked transactions to optimize shared memory accesses ahead of time.
-We also present SS-STM, an STM algorithm that needs no shared clock.
+Our Staged Snapshot Software Transactional Memory (SS-STM) algorithm needs no shared clock.
 SS-STM prefetches versions for the initial sequence of reads identified by the compiler.
 Checking each version immediately after reading its value avoids revalidating earlier reads in that sequence.
 EffectSTM assigns versions to individual 32-bit cells to allow independent field updates.
