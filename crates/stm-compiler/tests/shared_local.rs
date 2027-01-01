@@ -36,6 +36,14 @@ fn declarations_are_checked_before_emission() {
         ("q:BitSet<0>", "positive"),
         ("q:Queue<u32,0>", "positive"),
         ("q:Queue<u32,4294967295>", "4294967297 words"),
+        (
+            "q:Queue<u64,4294967296>",
+            "requested 4294967296 (maximum 4294967295)",
+        ),
+        (
+            "q:[u32;18446744073709551616]",
+            "requested 18446744073709551616 (maximum 4294967295)",
+        ),
         ("q:BitSet<4294967295>", "134217728 words"),
         ("q:Queue<u32,65534>,s:BitSet<1>", "65537 words"),
         ("q:Queue<u32,1>,q:BitSet<1>", "duplicate"),
@@ -194,6 +202,25 @@ fn value_declarations_are_typed_and_separate_from_scratch() {
     ] {
         reject(body, message);
     }
+}
+
+#[test]
+fn initializer_helpers_are_rejected_before_inlining_or_parsing_arguments() {
+    // Every helper starts a new initializer. Whichever is checked first,
+    // attempting to expand the cycle would bypass the expression depth limit.
+    let count = stm_ir::containers::MAX_EXPRESSION_DEPTH + 1;
+    let helpers = (0..count)
+        .map(|i| {
+            let next = (i + 1) % count;
+            format!("fn f{i}()->u32 {{ local {{ a:u32=f{next}() }} a }}")
+        })
+        .collect::<String>();
+    let module = source("i").replace("pub transaction", &format!("{helpers} pub transaction"));
+    let error = compile(module.parse().unwrap()).unwrap_err();
+    assert!(error.to_string().contains("pure"), "{error}");
+    reject("local {a:[u32;1]=[helper(i,i);1]} i", "pure");
+    reject("local {a:u32=1,b:[u32;1]=[a;1]} i", "pure");
+    parsed("local {a:u32=i,b:[u32;1]=[i;1]} helper(a+b.get(0))");
 }
 
 #[test]

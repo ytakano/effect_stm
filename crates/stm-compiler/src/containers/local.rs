@@ -7,8 +7,18 @@ use stm_ir::{
 };
 
 fn capacity(input: ParseStream) -> Result<u32> {
-    let at = input.span();
-    let n = number(input)?;
+    let literal: Literal = input.parse()?;
+    let at = literal.span();
+    let requested = literal.to_string();
+    let n = integer(&requested).ok_or_else(|| {
+        Error::new(
+            at,
+            format!(
+                "expected a u32 literal for local capacity, requested {requested} (maximum {})",
+                u32::MAX
+            ),
+        )
+    })?;
     if n == 0 {
         return Err(Error::new(at, "local capacity must be positive"));
     }
@@ -112,7 +122,21 @@ impl Initializer {
     }
 }
 
+fn impure_initializer(at: Span) -> Error {
+    Error::new(
+        at,
+        "local initializer must be a pure expression of parameters and constants",
+    )
+}
+
 impl Builder<'_> {
+    pub(super) fn require_body(&self, at: Span) -> Result<()> {
+        if self.in_initializer {
+            return Err(impure_initializer(at));
+        }
+        Ok(())
+    }
+
     pub(super) fn starts_local(&self, input: ParseStream) -> bool {
         input.peek(kw::local)
             && input.peek2(syn::token::Brace)
@@ -213,7 +237,10 @@ impl Builder<'_> {
         } in initializers
         {
             let start = self.code.len();
-            let value = (|expr: ParseStream| self.value_expr(expr, 0, 0)).parse2(tokens)?;
+            self.in_initializer = true;
+            let value = (|expr: ParseStream| self.value_expr(expr, 0, 0)).parse2(tokens);
+            self.in_initializer = false;
+            let value = value?;
             if !self.code[start..].iter().all(|s| {
                 matches!(
                     s,
@@ -226,10 +253,7 @@ impl Builder<'_> {
                         | Step::Project(..)
                 )
             }) {
-                return Err(Error::new(
-                    at,
-                    "local initializer must be a pure expression of parameters and constants",
-                ));
+                return Err(impure_initializer(at));
             }
             self.expect(value, ty, at)?;
             let step = match dest {
@@ -286,6 +310,7 @@ impl Builder<'_> {
         ty: Ty,
         at: Span,
     ) -> Result<usize> {
+        self.require_body(at)?;
         let (field, ty) = self.local_field(input, ty)?;
         // Reuse a whole single-word write's immutable source in the same block.
         // A branch or loop that may update this local ends the equivalence.

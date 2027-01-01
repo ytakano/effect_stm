@@ -405,6 +405,8 @@ impl<'a> Builder<'a> {
         input: ParseStream,
         depth: usize,
     ) -> Result<usize> {
+        // A callee's own declarations would start a fresh expression depth.
+        self.require_body(id.span())?;
         if self.active.contains(&id) {
             return Err(Error::new(id.span(), "recursive helper"));
         }
