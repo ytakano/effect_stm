@@ -11,6 +11,7 @@ import unittest
 from . import kmeans_checks as km, publication, report, test_report
 from .archive import packed, sha
 from .schedule import APPS, schedule
+from .verify import SCALING_INPUTS
 
 
 def write_fixture(path, table):
@@ -18,27 +19,33 @@ def write_fixture(path, table):
     path.write_bytes(gzip.compress(data, compresslevel=1) if path.suffix == ".gz" else data)
 
 
-def campaign(root, kmeans):
-    tag = "fifth" if kmeans else "fourth"
-    ns = 50 if kmeans else 100
-    inputs = {"kmeans": km.FULL_INPUT}
-    if not kmeans:
-        inputs.update({app: app for app in APPS if app != "kmeans"})
+def campaign(root, kmeans, *, scaling=False):
+    tag = "sixth" if scaling else "fifth" if kmeans else "fourth"
+    binary = "fifth" if scaling else tag
+    ns = 200 if scaling else 50 if kmeans else 100
+    inputs = {"kmeans": km.FULL_INPUT} if kmeans else SCALING_INPUTS
     panels = {m: dict(medians=dict.fromkeys(inputs, ns), completed=dict.fromkeys(inputs, n))
               for m, n in (("tx", 9), ("task", 8))}
-    decision = dict(build=tag, pilot="pilot-"+tag, inputs=inputs, panels=panels, timeouts={},
-                    schedule=sha(packed(schedule("study", kmeans=kmeans))))
-    for stage in ("pilot", "diagnostic", "study"):
-        plan = schedule(stage, kmeans=kmeans)
+    if scaling:
+        order = list(reversed(APPS))
+        panels = dict(task=dict(medians={a: ns+i for i, a in enumerate(order)},
+                                completed=dict.fromkeys(inputs, 20), rows=[order[:4], order[4:]]))
+    decision = dict(build=binary, pilot="pilot-"+tag, inputs=inputs, panels=panels, timeouts={},
+                    schedule=sha(packed(schedule("study", kmeans=kmeans, scaling=scaling))))
+    stages = ("pilot", "study") if scaling else ("pilot", "diagnostic", "study")
+    for stage in stages:
+        plan = schedule(stage, kmeans=kmeans, scaling=scaling)
         diagnostic = stage == "diagnostic"
         features = ["paper"]
-        if kmeans:
+        if kmeans or scaling:
             features.append("vg-comparison")
         if diagnostic:
             features.extend(["diagnostic", "vg-diagnostic"] if kmeans else ["diagnostic"])
-        env = dict(stage=stage, kmeans=kmeans, revision=tag, binary=tag+"-diag" if diagnostic else tag,
+        env = dict(stage=stage, kmeans=kmeans, revision=tag, binary=binary+"-diag" if diagnostic else binary,
                    sessions=[dict(session=tag)], timeouts={}, manifest_sha256=stage+"-"+tag,
                    features_tree=[",".join(features)], schedule_sha256=sha(packed(plan)))
+        if scaling:
+            env["scaling"] = True
         records, observations, diagnostics, quality = {}, [], [], []
         for item in plan:
             app, engine, p = item["app"], item["engine"], item["workers"]
@@ -60,20 +67,22 @@ def campaign(root, kmeans):
             row = rec["row"]
             row.update(details=details, input_sha256=inputs[app], elapsed_ns=ns, workers=[counts],
                        hist=dict(n=n, sum=n*ns, min=ns, max=ns, bins=[[ns, n]]))
+            if scaling and stage == "pilot":
+                row["elapsed_ns"] = panels["task"]["medians"][app]
             if app == "kmeans":
-                variant = km.VARIANTS.get(engine, "off") if kmeans else (
+                variant = km.VARIANTS.get(engine, "off") if kmeans or scaling else (
                     "legacy" if engine in ("ss", "tl2", "single", "multi") else "off")
                 groups, covered = km.GROUPS[variant]
-                inferred = km.GROUPS[variant if variant != "off" else ("new" if kmeans else "legacy")]
+                inferred = km.GROUPS[variant if variant != "off" else ("new" if kmeans or scaling else "legacy")]
                 row["layout"] = dict(groups=groups, covered=covered, inferred_groups=inferred[0],
                                      inferred_cells=inferred[1])
-            if (kmeans and item["figure"] == 2 and engine == "ss" and p == 7
+            if (scaling and app == "kmeans" and engine == "ss" and p == 7
                     and item["phase"] == "study" and item["rep"] == 2):
                 row["status"] = "timeout"
             records[item["index"]] = rec
         tables = ({"observations.csv.gz": observations, "diagnostics.csv": diagnostics,
                    "quality.csv.gz": quality} if diagnostic else
-                  report.summarize(records, {}, stage, kmeans=kmeans))
+                  report.summarize(records, {}, stage, kmeans=kmeans, scaling=scaling))
         tables.update({"environment.json": env, "decision.json": decision})
         (root/stage).mkdir(parents=True)
         for filename, table in tables.items():
@@ -85,37 +94,79 @@ class Selection(unittest.TestCase):
         root = Path(self.enterContext(TemporaryDirectory()))
         campaign(root, False)
         campaign(root/"kmeans", True)
+        campaign(root/"scaling", False, scaling=True)
         data = publication.load(root)
         sources = list(csv.DictReader(StringIO(data.selection)))
-        self.assertEqual(Counter(r["series"] for r in sources), {"4": 309, "5": 47})
+        self.assertEqual(Counter(r["series"] for r in sources), {"4": 253, "5": 39, "6": 160})
         self.assertEqual({publication.key(r) for r in sources}, data.main.keys())
-        self.assertEqual(Counter(r["phase"] for r in data.observations), {"warm": 1068, "study": 12816})
+        self.assertEqual(Counter(r["phase"] for r in data.observations), {"warm": 1356, "study": 16272})
         self.assertEqual(len({r["id"] for r in data.observations}), len(data.observations))
-        self.assertEqual(len(data.completed), 13104)
-        self.assertEqual(len(data.pairs), 366)
+        self.assertEqual(len(data.completed), 6239)
+        self.assertEqual(data.completed.keys(), {r["id"] for r in data.observations
+                                                 if r["session"] == "sixth" and r["status"] == "complete"})
+        self.assertEqual(len(data.pairs), 558)
         self.assertEqual(len(data.details), 132)
         self.assertFalse(any("legacy" in k[2] for k in (*data.main, *data.pairs, *data.details)))
         for k, row in data.main.items():
             fifth = k[1] == "kmeans" and k[0] not in (6, 7)
-            self.assertEqual(float(row["median"]), 50 if fifth else 100)
+            self.assertEqual(float(row["median"]), 200 if k[0] == 2 else 50 if fifth else 100)
         for row in sources:
-            fifth = row["series"] == "5"
-            self.assertEqual(row["summary"], ("kmeans/" if fifth else "") + "study/summary.csv")
-            self.assertEqual(row["binary"], "fifth" if fifth else "fourth")
+            series = row["series"]
+            self.assertEqual(series == "6", row["experiment"] == "2")
+            prefix = {"4": "", "5": "kmeans/", "6": "scaling/"}[series]
+            self.assertEqual(row["summary"], prefix+"study/summary.csv")
+            self.assertEqual(row["binary"], "fourth" if series == "4" else "fifth")
             self.assertEqual(bool(row["diagnostic"]), publication.key(row) in data.details)
         self.assertEqual(data.decision["panels"]["tx"]["medians"]["kmeans"], 50)
-        self.assertEqual(data.decision["panels"]["task"]["rows"][0][0], "kmeans")
+        self.assertEqual(data.decision["panels"]["task"]["rows"][0], list(reversed(APPS))[:4])
         self.assertEqual(len(data.valid[2, "kmeans", "ss", 7]), 35)
-        self.assertEqual(data.pairs[2, "kmeans", "ss", 7, "mutex_over_ss"]["pairs"], "35")
+        for ref in ("mutex", "tl2", "dctl", "dcotl"):
+            pair = data.pairs[2, "kmeans", "ss", 7, ref+"_over_ss"]
+            self.assertEqual((pair["pairs"], pair["reference"], pair["reference_workers"]), ("35", ref, "7"))
         self.assertEqual(float(data.pairs[9, "kmeans", "ss", 7, "rlar_over_vg"]["reference_ns"]), 50)
         (root/"selection.csv").write_text(data.selection)
         (root/"SHA256SUMS").write_text("".join(
             f"{sha(p.read_bytes())}  {p.relative_to(root)}\n" for p in root.rglob("*") if p.is_file()))
         self.assertEqual(publication.checked(root).selection, data.selection)
-        path = root/"kmeans"/"study"/"summary.csv"
-        path.write_text(path.read_text().replace("50.0", "51.0", 1))
-        with self.assertRaisesRegex(ValueError, "different SHA-256 for kmeans/study/summary"):
-            publication.checked(root)
+        for prefix in ("kmeans", "scaling"):
+            path = root/prefix/"study"/"summary.csv"
+            original = path.read_bytes()
+            path.write_bytes(original+b"\n")
+            with self.assertRaisesRegex(ValueError, f"different SHA-256 for {prefix}/study/summary"):
+                publication.checked(root)
+            path.write_bytes(original)
+        # A self-consistent sixth campaign still has to use the fifth binary.
+        for stage in ("pilot", "study"):
+            for name, field in (("environment", "binary"), ("decision", "build")):
+                path = root/"scaling"/stage/(name+".json")
+                write_fixture(path, json.loads(path.read_bytes()) | {field: "fourth"})
+        with self.assertRaisesRegex(ValueError, "different K-means and scaling binaries"):
+            publication.load(root)
+
+    def test_reject_foreign_scaling_series_or_inputs(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        base = root/"scaling"
+        campaign(base, False, scaling=True)
+        for stage, filename, change, reason in (
+                ("study", "decision", dict(inputs=SCALING_INPUTS | {"bayes": "other"}), "scaling inputs"),
+                ("pilot", "environment", dict(scaling=False), "series"),
+                ("pilot", "environment", dict(kmeans=True), "series"),
+                ("pilot", "environment", dict(features_tree=["paper"]), "build"),
+                ("study", "environment", dict(schedule_sha256=sha(packed(schedule("study")))), "schedule")):
+            with self.subTest(stage=stage, filename=filename, change=change):
+                path = base/stage/(filename+".json")
+                original = path.read_bytes()
+                write_fixture(path, json.loads(original) | change)
+                with self.assertRaisesRegex(ValueError, reason):
+                    publication.series(root, False, publication.Publication(), [], scaling=True)
+                path.write_bytes(original)
+        for stage in ("pilot", "study"):
+            path = base/stage/"decision.json"
+            decision = json.loads(path.read_bytes())
+            decision["panels"]["task"]["rows"].reverse()
+            write_fixture(path, decision)
+        with self.assertRaisesRegex(ValueError, "pilot order"):
+            publication.series(root, False, publication.Publication(), [], scaling=True)
 
     def test_reject_foreign_or_inconsistent_fifth_series(self):
         root = Path(self.enterContext(TemporaryDirectory()))

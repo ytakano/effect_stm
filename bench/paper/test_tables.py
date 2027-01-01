@@ -7,13 +7,72 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from . import test_report, test_stats
+from .publication import Publication
 from .report import export, summarize
-from .schedule import APPS, FIGURES, NAMES, schedule
-from .tables import (NA, check_specialization, delegation_table, engine_tables, fmt, render,
-                     tabular, us, variation_records, variation_table, vg_tables)
+from .schedule import APPS, FIGURES, NAMES, SCALING_FIGURES, schedule
+from .tables import (NA, check_specialization, completion_table, delegation_table, engine_tables,
+                     fmt, publication_inputs, render, tabular, us, variation_records, variation_table,
+                     vg_tables)
 
 
 class Tables(unittest.TestCase):
+    def test_completion_ranks_before_rounding_and_uses_only_seven_worker_tasks(self):
+        main = {(2, a, e, p): dict(mode="task", complete="0", median="")
+                for a in APPS for e, p in SCALING_FIGURES[2]}
+        for e, ns in (("ss", "1005000"), ("tl2", "1005000.5"), ("dctl", "1005000.0"),
+                      ("dcotl", "2314999.5"), ("mutex", "3125000")):
+            main[2, "bayes", e, 7].update(complete="36", median=ns)
+            main[2, "bayes", e, 5].update(complete="36", median="500000")
+            main[1, "bayes", e, 7] = dict(mode="tx", complete="36", median="10000")
+        main[2, "yada", "dcotl", 7].update(complete="1", median="4200000")
+        out = completion_table(main)
+        self.assertIn("アプリ & SS-STM & TL2 & DCTL & DCOTL & Mutex", out)
+        self.assertEqual([line.split(" & ")[0] for line in out.split(r"\midrule")[1].splitlines()
+                          if " & " in line], [NAMES[a] for a in APPS])
+        self.assertIn(r"Bayes & \textbf{1.01} & 1.01 & \textbf{1.01} & 2.31 & 3.13", out)
+        self.assertIn(r"Genome & \na & \na & \na & \na & \na", out)
+        self.assertIn(r"Yada & \na & \na & \na & \textbf{4.20} & \na", out)
+
+        k = (2, "yada", "dcotl", 7)
+        for change in (dict(mode="tx"), dict(complete="0"), dict(complete="37"),
+                       *(dict(median=x) for x in ("", "0", "-1", "NaN", "inf", "bad"))):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                completion_table(main | {k: main[k] | change})
+        del main[k]
+        with self.assertRaisesRegex(ValueError, "missing or wrong task"):
+            completion_table(main)
+
+    def test_publication_uses_scaling_quality_and_checks_all_task_comparisons(self):
+        selected = Publication()
+        pair = dict(speedup="1", efficiency="1", ratio_q1="1", ratio_median="1", ratio_q3="1",
+                    faster="0", ratio_pairs="1")
+        for app in APPS:
+            for engine, p in SCALING_FIGURES[2]:
+                selected.main[2, app, engine, p] = dict(median="100")
+                selected.pairs[2, app, engine, p, "scaling"] = pair
+                if engine != "ss":
+                    selected.pairs[2, app, "ss", p, engine+"_over_ss"] = pair
+        self.assertEqual(len(selected.pairs), 288)
+        quality = []
+        for mid, phase, e, value in (("a", "study", "ss", 2), ("b", "study", "mutex", 3),
+                                     ("c", "study", "tl2", 99), ("d", "warm", "ss", 87)):
+            item = dict(figure=2, app="yada", engine=e, workers=7, phase=phase, rep=1)
+            selected.completed[mid] = (item, 1)
+            quality.append(dict(id=mid, app="yada", restarts=value, success=1, reserved=100))
+        root = Path(self.enterContext(TemporaryDirectory()))
+        export({"quality.csv.gz": [r | dict(restarts=55) for r in quality]}, root/"study")
+        export({"quality.csv.gz": quality}, root/"scaling"/"study")
+        work = publication_inputs(root, selected)[-1]
+        self.assertEqual(set(work), {("yada", "ss", 7), ("yada", "mutex", 7)})
+        self.assertIn(r"Yada & 領域候補の棄却回数 & \na & \na & 2 & 3", variation_table(work))
+        self.assertEqual(len(selected.completed), 4)
+        export({"quality.csv.gz": quality[:-1]}, root/"scaling"/"study")
+        with self.assertRaisesRegex(ValueError, "missing quality records"):
+            publication_inputs(root, selected)
+        del selected.pairs[2, "yada", "ss", 3, "dcotl_over_ss"]
+        with self.assertRaisesRegex(ValueError, "missing dcotl_over_ss comparison"):
+            publication_inputs(root, selected)
+
     def test_vg_keep_measurement_modes_and_pair_directions_separate(self):
         from .test_check_kmeans import fixture
 

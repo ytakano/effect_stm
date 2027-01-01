@@ -10,7 +10,8 @@ from pathlib import Path
 from statistics import median
 
 from .plot import LABELS
-from .schedule import APPS, FIGURES, NAMES, mode, schedule
+from .report import contrasts
+from .schedule import APPS, FIGURES, NAMES, SCALING_FIGURES, mode, schedule
 from .stats import ratio, require
 
 NA = r"\na"
@@ -105,14 +106,13 @@ def tabular(header, rows, *, left=1, groups=0, bands=()):
     return "\n".join([*lines, r"\bottomrule", r"\end{tabular*}", ""])
 
 
-def check_task_comparisons(main, pairs):
-    """Check the Figure 2 results published in CSV alongside the paper."""
+def check_task_comparisons(main, pairs, *, scaling=False):
+    """Check the experiment 2 results, including comparisons omitted from the plot."""
     for a in APPS:
-        for e, p in FIGURES[2]:
+        for e, p in (SCALING_FIGURES if scaling else FIGURES)[2]:
             k = (2, a, e, p)
             number(main[k].get("median"))
-            contrasts = ("scaling", "mutex_over_ss") if e == "ss" else ("scaling",)
-            for contrast in contrasts:
+            for contrast, _, _ in contrasts(2, e, p, scaling=scaling):
                 row = pairs.get((*k, contrast))
                 require(row is not None, f"missing {contrast} comparison {k}")
                 for field in ("speedup", "ratio_q1", "ratio_median", "ratio_q3", "faster", "ratio_pairs"):
@@ -189,7 +189,8 @@ def variation_records(completed, quality):
         f, app, engine, workers = key(item)
         require(row.get("app") == app, f"wrong quality app {mid}")
         copy_rate = grid_copy_rate(row, requests) if app == "labyrinth" else None
-        if item["phase"] != "study" or f != 2 or app not in VARIATION or workers not in (1, 7):
+        if (item["phase"] != "study" or f != 2 or app not in VARIATION
+                or workers not in (1, 7) or engine not in ("ss", "mutex")):
             continue
         values = {}
         for metric, _ in VARIATION[app]:
@@ -228,6 +229,29 @@ def variation_table(work):
         rows.extend(group)
     return tabular(["アプリ", "指標", "SS", "Mutex", "SS", "Mutex"], rows, left=2, groups=3,
                    bands=((2, "1並列"), (2, "7並列")))
+
+
+def completion_table(main):
+    """Rank unrounded task medians in ns and display them in ms."""
+    rows = []
+    for app in APPS:
+        times = []
+        for engine in ("ss", "tl2", "dctl", "dcotl", "mutex"):
+            k = (2, app, engine, 7)
+            row = main.get(k)
+            require(row and row.get("mode") == "task", f"missing or wrong task condition {k}")
+            n = int(row["complete"])
+            ns = number(row.get("median"))
+            require((n == 0 and ns is None) or (0 < n <= 36 and ns is not None and ns > 0),
+                    f"inconsistent task median {k}")
+            times.append(ns)
+        fastest = min((t for t in times if t is not None), default=None)
+        cells = [NAMES[app]]
+        for t in times:
+            ms = fmt(t, 2, "1e-6")
+            cells.append(rf"\textbf{{{ms}}}" if t is not None and t == fastest else ms)
+        rows.append(cells)
+    return tabular(["アプリ", "SS-STM", "TL2", "DCTL", "DCOTL", "Mutex"], rows)
 
 
 def application_tables(main, pairs, valid):
@@ -384,7 +408,7 @@ def specialization_table(pairs, details):
 
 def publication_inputs(data, selected):
     main, pairs = selected.main, selected.pairs
-    check_task_comparisons(main, pairs)
+    check_task_comparisons(main, pairs, scaling=True)
     details = {k: r for k, r in selected.details.items() if k[0] in (6, 7)}
     medians = defaultdict(dict)
     for r in selected.observations:
@@ -392,7 +416,7 @@ def publication_inputs(data, selected):
         if k in details and r["phase"] == "study" and r["status"] == "complete":
             medians[k][int(r["rep"])] = number(r["median"])
     check_specialization(main, pairs, details, medians)
-    work = variation_records(selected.completed.copy(), csv_rows(data/"study"/"quality.csv.gz"))
+    work = variation_records(selected.completed.copy(), csv_rows(data/"scaling"/"study"/"quality.csv.gz"))
     return main, pairs, details, selected.valid, work
 
 
@@ -453,13 +477,13 @@ def vg_tables(main, pairs, details):
 def render(data, selected=None):
     if selected is None:
         main, pairs, details, valid, work = checked_inputs(data)
-        vg = {}
+        extra = {}
     else:
         main, pairs, details, valid, work = publication_inputs(data, selected)
-        vg = vg_tables(main, pairs, selected.details)
+        extra = vg_tables(main, pairs, selected.details) | {"completion": completion_table(main)}
     return (application_tables(main, pairs, valid)
             | {"delegates": delegation_table(main), "work": specialization_table(pairs, details)}
-            | {"variation": variation_table(work)} | engine_tables(main) | vg)
+            | {"variation": variation_table(work)} | engine_tables(main) | extra)
 
 
 def run():

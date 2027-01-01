@@ -1,4 +1,4 @@
-"""Select complete comparison groups from the two published STAMP campaigns."""
+"""Select complete comparison groups from the published STAMP campaigns."""
 import argparse
 import csv
 import gzip
@@ -13,7 +13,7 @@ from . import kmeans_checks as km, report, stats
 from .archive import packed, sha
 from .schedule import APPS, EXPERIMENT, VG_FIGURES, mode, schedule
 from .stats import require
-from .verify import COUNT_KEYS
+from .verify import COUNT_KEYS, SCALING_INPUTS
 
 
 @dataclass
@@ -23,7 +23,7 @@ class Publication:
     details: dict = field(default_factory=dict)
     valid: dict = field(default_factory=dict)
     observations: list = field(default_factory=list)
-    # The variation table checks the entire fourth campaign's quality file by ID.
+    # The variation table checks the entire sixth campaign's quality file by ID.
     # Measurement IDs can recur across campaigns, so never merge these maps.
     completed: dict = field(default_factory=dict)
     decision: dict = field(default_factory=dict)
@@ -34,8 +34,12 @@ def key(row):
     return int(row["figure"]), row["app"], row["engine"], int(row["workers"])
 
 
-def selected(k, kmeans):
+def selected(k, kmeans, *, scaling=False):
     f, app, engine, _ = k
+    if f == 2:
+        return scaling
+    if scaling:
+        return False
     return (app == "kmeans" and EXPERIMENT[f] != 5) == kmeans and not engine.endswith("-legacy")
 
 
@@ -69,11 +73,12 @@ def check_distribution(row, context):
             and ranks[0] <= float(row["mean"]) <= ranks[-1], f"invalid distribution {context}")
 
 
-def observations(base, stage, kmeans, decision, study):
+def observations(base, stage, kmeans, decision, study, *, scaling=False):
     folder = base/stage
-    plan = schedule(stage, kmeans=kmeans)
+    plan = schedule(stage, kmeans=kmeans, scaling=scaling)
     env = json.loads((folder/"environment.json").read_bytes())
     require(env["stage"] == stage and env.get("kmeans", False) is kmeans
+            and env.get("scaling", False) is scaling
             and env["schedule_sha256"] == sha(packed(plan)), f"wrong series or schedule in {folder}")
     require(decision == json.loads((folder/"decision.json").read_bytes())
             and (stage == "pilot" or env["timeouts"] == decision["timeouts"]),
@@ -81,7 +86,8 @@ def observations(base, stage, kmeans, decision, study):
     diagnostic = stage == "diagnostic"
     features = env["features_tree"][0].split()[-1].split(",")
     require(env["revision"] == study["revision"] and (env["binary"] != decision["build"]) == diagnostic
-            and ("vg-comparison" in features) == kmeans and ("diagnostic" in features) == diagnostic
+            and ("vg-comparison" in features) == (kmeans or scaling)
+            and ("diagnostic" in features) == diagnostic
             and ("vg-diagnostic" in features) == (diagnostic and kmeans)
             and (stage != "pilot" or env["manifest_sha256"] == decision["pilot"]),
             f"wrong build or pilot in {folder}")
@@ -109,7 +115,7 @@ def observations(base, stage, kmeans, decision, study):
         yield item, row
 
 
-def check_pilot(folder, rows, decision):
+def check_pilot(folder, rows, decision, *, scaling=False):
     times = defaultdict(list)
     completed = {}
     for item, row in rows:
@@ -118,12 +124,17 @@ def check_pilot(folder, rows, decision):
             if item["figure"] in (1, 2):
                 times[item["mode"], item["app"]].append(float(row["median"]))
     check_quality(folder, completed)
-    for m in ("tx", "task"):
+    modes = ("task",) if scaling else ("tx", "task")
+    require(decision["panels"].keys() == set(modes), "wrong pilot panels")
+    for m in modes:
         panel = decision["panels"][m]
         for app in decision["inputs"]:
             ns = times[m, app]
             require(ns and len(ns) == panel["completed"][app]
                     and 0 < median(ns) == panel["medians"][app], f"wrong pilot median {m} {app}")
+        if scaling:
+            order = sorted(APPS, key=panel["medians"].get)
+            require(panel["rows"] == [order[:4], order[4:]], "wrong scaling pilot order")
 
 
 def check_quality(folder, completed):
@@ -166,13 +177,13 @@ def completed_rounds(k, summary, rows):
             return ok
 
 
-def check_summary(k, summary, rows, kmeans):
+def check_summary(k, summary, rows, current_vg):
     f, app, engine, p = k
     if app == "kmeans" and (engine in km.VARIANTS or f in (6, 7)):
         variant = "off" if f in (6, 7) else km.VARIANTS[engine]
-        if not kmeans and variant == "new":
+        if not current_vg and variant == "new":
             variant = "legacy"
-        inferred = variant if variant != "off" else ("new" if kmeans else "legacy")
+        inferred = variant if variant != "off" else ("new" if current_vg else "legacy")
         require((int(summary["groups"]), int(summary["covered"])) == km.GROUPS[variant]
                 and (int(summary["inferred_groups"]), int(summary["inferred_cells"])) == km.GROUPS[inferred],
                 f"wrong K-means version map {k}")
@@ -244,26 +255,31 @@ def diagnostics(base, rows, kmeans):
     return details
 
 
-def series(data, kmeans, output, sources):
-    base = data/"kmeans" if kmeans else data
+def series(data, kmeans, output, sources, *, scaling=False):
+    number, base = (6, data/"scaling") if scaling else (5, data/"kmeans") if kmeans else (4, data)
     folder = base/"study"
     study = json.loads((folder/"environment.json").read_bytes())
     decision = json.loads((folder/"decision.json").read_bytes())
     require(decision["build"] == study["binary"] and decision["schedule"] == study["schedule_sha256"]
             and set(decision["inputs"]) == ({"kmeans"} if kmeans else set(APPS))
             and decision["inputs"]["kmeans"] == km.FULL_INPUT, f"wrong build, schedule or inputs {base}")
-    check_pilot(base/"pilot", observations(base, "pilot", kmeans, decision, study), decision)
-    details = diagnostics(base, observations(base, "diagnostic", kmeans, decision, study), kmeans)
+    if scaling:
+        require(decision["inputs"] == SCALING_INPUTS, "wrong scaling inputs")
+    pilot = observations(base, "pilot", kmeans, decision, study, scaling=scaling)
+    check_pilot(base/"pilot", pilot, decision, scaling=scaling)
+    details = {}
+    if not scaling:
+        details = diagnostics(base, observations(base, "diagnostic", kmeans, decision, study), kmeans)
     groups = defaultdict(list)
     completed = {}
-    for item, row in observations(base, "study", kmeans, decision, study):
+    for item, row in observations(base, "study", kmeans, decision, study, scaling=scaling):
         groups[key(item)].append(row)
-        if selected(key(item), kmeans):
+        if selected(key(item), kmeans, scaling=scaling):
             output.observations.append(row)
         if row["status"] == "complete":
             completed[item["id"]] = (item, int(row["requests"]))
     check_quality(folder, completed)
-    if not kmeans:
+    if scaling:
         output.completed = completed
     main = indexed(folder/"summary.csv", groups.keys())
     valid = {}
@@ -271,45 +287,47 @@ def series(data, kmeans, output, sources):
     for k, summary in main.items():
         f, app, engine, p = k
         require(summary["input_sha256"] == decision["inputs"][app], f"wrong summary input {k}")
-        valid[k] = check_summary(k, summary, groups[k], kmeans)
-        for label, ref, workers in report.contrasts(f, engine, p, kmeans=kmeans):
+        valid[k] = check_summary(k, summary, groups[k], kmeans or scaling)
+        for label, ref, workers in report.contrasts(f, engine, p, kmeans=kmeans, scaling=scaling):
             refs[*k, label] = ref, workers
         # Each selected (figure, app) and all of its references come from one campaign.
-        if not selected(k, kmeans):
+        if not selected(k, kmeans, scaling=scaling):
             continue
         require(k not in output.main, f"overlap between campaigns {k}")
         output.main[k] = summary
         output.valid[k] = [r["workers"][0]["requests"] for r in valid[k].values()]
         if k in details:
             output.details[k] = details[k]
-        sources.append(dict(series=5 if kmeans else 4, experiment=EXPERIMENT[f], **report.key(*k),
+        sources.append(dict(series=number, experiment=EXPERIMENT[f], **report.key(*k),
                             summary=str(folder.relative_to(data)/"summary.csv"),
                             diagnostic=str((base/"diagnostic/diagnostics.csv").relative_to(data)) if k in details else "",
                             revision=study["revision"], binary=study["binary"], input_sha256=summary["input_sha256"]))
     pairs = indexed(folder/"comparisons.csv", refs.keys(), comparison=True)
     for k, row in pairs.items():
         check_pair(k, row, refs[k], main, valid, kmeans)
-        if selected(k[:4], kmeans):
-            require(selected((k[0], k[1], *refs[k]), kmeans), f"excluded reference {k}")
+        if selected(k[:4], kmeans, scaling=scaling):
+            require(selected((k[0], k[1], *refs[k]), kmeans, scaling=scaling), f"excluded reference {k}")
             output.pairs[k] = row
     return decision
 
 
 def load(data: Path):
-    """Load the paper view without writing to either campaign."""
+    """Load the paper view without writing to any campaign."""
     output, sources = Publication(), []
     fourth = series(data, False, output, sources)
     fifth = series(data, True, output, sources)
-    require(Counter(s["series"] for s in sources) == {4: 309, 5: 47} and len(output.details) == 132
-            and len(output.observations) == 356*39, "incomplete publication grid")
+    sixth = series(data, False, output, sources, scaling=True)
+    require(sixth["inputs"] == fourth["inputs"], "different inputs between campaigns")
+    require(sixth["build"] == fifth["build"], "different K-means and scaling binaries")
+    require(Counter(s["series"] for s in sources) == {4: 253, 5: 39, 6: 160}
+            and len(output.details) == 132 and len(output.observations) == 452*39,
+            "incomplete publication grid")
     output.selection = report.encode(sources).decode()
-    panels = {}
-    for m in ("tx", "task"):
-        panel = {field: fourth["panels"][m][field] | fifth["panels"][m][field]
-                 for field in ("medians", "completed")}
-        order = sorted(APPS, key=panel["medians"].get)
-        panels[m] = dict(panel, rows=[order[:4], order[4:]])
-    output.decision = dict(inputs=fourth["inputs"] | fifth["inputs"], panels=panels)
+    tx = {field: fourth["panels"]["tx"][field] | fifth["panels"]["tx"][field]
+          for field in ("medians", "completed")}
+    order = sorted(APPS, key=tx["medians"].get)
+    tx["rows"] = [order[:4], order[4:]]
+    output.decision = dict(inputs=sixth["inputs"], panels=dict(tx=tx, task=sixth["panels"]["task"]))
     return output
 
 
@@ -322,8 +340,10 @@ def checked(data):
         require(name not in hashes, f"duplicate digest for {name}")
         hashes[name] = digest
     sources = {"selection.csv"}
-    for prefix in ("", "kmeans/"):
+    for prefix in ("", "kmeans/", "scaling/"):
         for stage in ("pilot", "diagnostic", "study"):
+            if prefix == "scaling/" and stage == "diagnostic":
+                continue
             files = ["environment.json", "decision.json", "observations.csv.gz", "quality.csv.gz"]
             if stage != "pilot":
                 files.extend(["diagnostics.csv"] if stage == "diagnostic"

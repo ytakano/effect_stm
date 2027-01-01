@@ -29,23 +29,23 @@
 第3節「評価」では、3.1節でワークロードと計測方法を説明し、3.2節で取引時間とタスク完了時間を比較する。
 3.3節では、自動版共有、要求委譲、取引コードの特殊化の効果を調べる。
 
-HX90 で STAMP の最大入力を全8アプリに与え、[356条件](data/selection.csv)のそれぞれに予熱3周、本測定36周を割り当てた。
+HX90 で STAMP の最大入力を全8アプリに与え、[452条件](data/selection.csv)のそれぞれに予熱3周、本測定36周を割り当てた。
 7ワーカーで SS-STM が Mutex より短かったのは、取引時間の中央値で1本、p99.9で8本、
-タスク完了時間の中央値で6本だった。1ワーカーの完了時間は全8本で Mutex が短かった。
+タスク完了時間の中央値で6本だった。1ワーカーの完了時間は全8本で Mutex が5方式のうち最短だった。
 取引時間とタスク完了時間は別々の実行で測っている。
 
-本測定は12,816周中12,785周が完走した。未完了は7並列の Vacation の取引計測で、
+本測定は16,272周中16,241周が完走した。未完了は7並列の Vacation の取引計測で、
 Multiverse の29周と NOrec の2周が再投入上限に達した。
-完走した取引計測9,185周の85,252,630,277要求とタスク計測3,600周を集計した。
+完走した取引計測9,185周の85,252,630,277要求とタスク計測7,056周を集計した。
 
 | 比較 | 図と表 |
 |---|---|
 | 7並列の全9方式 | [図1](figures/figure1.pdf)、表4〜6、詳細数値 [前半](tables/engines1.tex)・[後半](tables/engines2.tex) |
-| 1・3・5・7並列の完了時間と仕事量 | [図2](figures/figure2.pdf)、表7 |
-| SS-STM と TL2 の自動版共有 | [図3](figures/figure3.pdf)、表8 |
-| K-means のセル別・RLAR・VG | [表9](tables/vgtimes.tex)、[表10](tables/vgpairs.tex)、[表11](tables/vgcosts.tex) |
-| 直接実行、単一キーと複数キーの要求委譲 | [図4](figures/figure4.pdf)・[図5](figures/figure5.pdf)、表12 |
-| 取引コードの特殊化と別実行での診断 | [図6](figures/figure6.pdf)・[図7](figures/figure7.pdf)、表13 |
+| 1・3・5・7並列の完了時間と仕事量 | [図2](figures/figure2.pdf)、[表7](tables/completion.tex)、[表8](tables/variation.tex) |
+| SS-STM と TL2 の自動版共有 | [図3](figures/figure3.pdf)、表9 |
+| K-means のセル別・RLAR・VG | [表10](tables/vgtimes.tex)、[表11](tables/vgpairs.tex)、[表12](tables/vgcosts.tex) |
+| 直接実行、単一キーと複数キーの要求委譲 | [図4](figures/figure4.pdf)・[図5](figures/figure5.pdf)、表13 |
+| 取引コードの特殊化と別実行での診断 | [図6](figures/figure6.pdf)・[図7](figures/figure7.pdf)、表14 |
 
 図1では取引時間の短い方式どうしを比較しやすくするため、本測定後にアプリごとに縦軸の表示範囲を調整した。
 すべて0始まりの線形目盛で、単位は ns。パネル間で時間を比べるときは各縦軸の目盛を参照する。
@@ -56,22 +56,30 @@ Multiverse の29周と NOrec の2周が再投入上限に達した。
 「競合」は全試行に占める競合中止の割合（%）、「試行」は完了要求あたりの平均試行数、
 「上限」は100万要求あたりで1回以上 `RetryLimit` に達した要求数を示す。Mutex にはこの3指標を適用しない。
 
-図2で両方式を7並列にそろえると、完了時間の中央値は8本中6本で SS-STM の方が短かった。
-測定した1・3・5・7並列から方式ごとに中央値が最小の構成を選ぶと、SS-STM の方が短いのは
-Bayes、SSCA2、Vacation、Yada の4本だった。Genome と Intruder では1並列の Mutex が最短だった。
-表7は確定順で変わる仕事量を示す。
+実験2で比較する STM は実験1の取引時間から選んだ。中央値・平均・p99 の各指標で、
+アプリごとに STM 8方式の最小値に対する比を求め、8アプリの幾何平均を取った。
+どの指標でも SS-STM に次ぐ3方式は TL2、DCTL、DCOTL だった。
+各方式の比は[選定結果の検算](../../bench/paper/review.md#実験2の比較対象の選定)を参照。
+
+図2は SS-STM と Mutex の完了時間を比較する。7並列では K-means と Labyrinth を除く6本で、
+36組すべてで SS-STM が早く完了した。表7は同じ実験の7並列の5方式を示す。
+SS-STM の中央値が最短のアプリは、4種類の STM で比べると8本中5本、Mutex を含めると8本中4本だった。
+Bayes では TL2 との差が0.05%で、SS-STM が早かったのは36組中23組だった。
+測定した4通りの並列度から方式ごとに中央値が最小の構成を選ぶと、
+SS-STM が5方式中で最短だったのは Bayes、Vacation、Yada の3本だった。
+表8は図2の2方式について、確定順で変わる仕事量を示す。
 
 図3では、版共有による使用版語数の削減率を左に、取引時間の統合中央値の短縮率を右に示す。
 どちらも同じ方式で版共有を無効にした構成を基準とする。版語の予約領域は変わらない。
 右の棒は正なら短縮、負なら延長、丸と四角は変化なしを表す。SSCA2 では使用する版語が約半分に
-減っても SS-STM の中央値は同じだった。共有対象のない3アプリを含む全8アプリの値は表8に示す。
+減っても SS-STM の中央値は同じだった。共有対象のない3アプリを含む全8アプリの値は表9に示す。
 
 [1点の寄与を加える取引](../../crates/stm-bench/src/paper/kmeans.rs#L36)は所属・点数・座標和32語を更新する。
 同時アクセスを調べる RLAR では座標和を8語ずつまとめ、同時書込みを調べる VG では点数と座標和の33語をまとめる。
 取得するロックはセル別で34個、RLAR で6個、VG で2個となる。
 7並列でセル別から VG に変えると、取引時間の統合中央値は SS-STM で52.9%、TL2 で16.1%短縮した。
 
-表9〜11では、K-means で同じ STM の RLAR と VG を比べた。
+表10〜12では、K-means で同じ STM の RLAR と VG を比べた。
 個々の取引を計時しない7並列の測定では、両方式とも36組すべてで VG の競合中止数が少なかった。
 
 | 方式 | 完了要求あたりの中止数（RLAR → VG） | 中止数の減少率 | 完了時間の中央値の短縮率 | VG が早く完了した組 |
@@ -91,7 +99,7 @@ Bayes、SSCA2、Vacation、Yada の4本だった。Genome と Intruder では1�
 委譲した呼出しには返信待ちを計時する費用も含まれる。
 取引ごとの計時を省いた図5では Intruder でも委譲が生じた。
 Multi の完了時間の中央値は Direct より K-means で9.7%、Intruder で7.3%長かった。
-表12には、委譲に参加しても他のワーカーに要求を委ねなかった Yada も含めた。
+表13には、委譲に参加しても他のワーカーに要求を委ねなかった Yada も含めた。
 両図の採用条件は [出典一覧](data/selection.csv) の `figure` 列が `4`（取引時間）と `5`（完了時間）の行にある。
 
 図6・7の短縮量は、同じアプリ・方式・並列度での取引時間の統合中央値を使い、
@@ -100,9 +108,9 @@ Multi の完了時間の中央値は Direct より K-means で9.7%、Intruder �
 図7では、1並列（白抜き）と7並列（塗りつぶし）の短縮量を結んだ。
 TL2 の RO+RW では Intruder が1並列で10 ns短縮し、7並列で10 ns延びた。Vacation ではその逆だった。
 
-表13は7並列の6例で、診断版の処理回数と通常版の取引時間を比較する。
+表14は7並列の6例で、診断版の処理回数と通常版の取引時間を比較する。
 Labyrinth の TL2 では読取り登録とログ探索が減り、中央値も90 nsから70 nsに短縮した。
-SS-STM は表13の All に加え、[特殊化の診断](optimizations.tex)で Base と版の先読み（PF）単独を比較した。
+SS-STM は表14の All に加え、[特殊化の診断](optimizations.tex)で Base と版の先読み（PF）単独を比較した。
 Intruder では、[キューから取り出す取引 `take`](../../crates/stm-bench/src/paper/intruder.rs#L41)を例に、
 先読みで省ける再検証と、配列の添字が実行時に決まるために残る再検証を説明する。
 7並列の[診断版各1周](data/diagnostic/diagnostics.csv)では、1試行あたりの既読版の再検証数が
@@ -143,7 +151,8 @@ make -C paper/ja regenerate PYTHON=python3
 表だけを更新するときは `tables` を指定する。
 
 [layout.json](layout.json) は表示だけを変更する。省略した配置は予備測定の
-[decision.json](data/pilot/decision.json) と [K-means の設定](data/kmeans/pilot/decision.json) の中央値順に従う。
+[取引時間](data/pilot/decision.json)と [K-means の取引時間](data/kmeans/pilot/decision.json)、
+[タスク完了時間](data/scaling/pilot/decision.json)の中央値順に従う。
 `tx`（取引時間）と `task`（完了時間）でアプリIDを行ごとの配列として指定し、
 各アプリを1回ずつ含める。`figures` の下では図番号をキーにする。
 [axes.json](figures/axes.json) に各軸を使うアプリ、単位、目盛を記録する。
@@ -155,10 +164,10 @@ make -C paper/ja regenerate PYTHON=python3
 例えば Intruder は基準値281 nsの2倍が562 nsとなり、上限は600 nsとなる。
 
 図3で `"version_grouping": true` を指定すると、版共有の対象があるアプリを版語数の削減率が高い順に並べる。
-図3は実験3のうち、7並列で取引時間を測ったセル別と VG の32条件を比べる。RLAR との比較は表9〜11に示す。
+図3は実験3のうち、7並列で取引時間を測ったセル別と VG の32条件を比べる。RLAR との比較は表10〜12に示す。
 左の削減率は `100 × (reserved_bytes − active_bytes) / reserved_bytes` で求める。
 右の短縮率は全36周の要求を統合した取引時間の中央値を使い、`100 × (共有なし − 共有あり) / 共有なし` で求める。
-表8の丸め前の比を `r`（共有なし／あり）とすると `100 × (1 − 1/r)` に等しい。
+表9の丸め前の比を `r`（共有なし／あり）とすると `100 × (1 − 1/r)` に等しい。
 この図の注記は全32条件で36周が完了し、共有対象のないアプリで統合中央値が変わらなかったことに基づく。
 別のデータがこの前提を満たさない場合や、表示精度や紙幅の制約で差を示せない場合は生成を停止する。
 この設定を外すと `tx` の配置に従った4構成の箱ひげ図になる。
@@ -167,7 +176,7 @@ make -C paper/ja regenerate PYTHON=python3
 この設定を外すと、各図で全8アプリの箱ひげ図を再生成できる。
 上段の参加率と加入率は再投入を含む全呼出しに対する `active` と `members` の割合、
 競合率は全試行に対する `conflicts` の割合である。図4の下段は36周の要求を統合した取引時間の分位点を示す。
-表12の「可能」は、参加中で有効な委譲キーがあった呼出し（`eligible`）の割合を示す。
+表13の「可能」は、参加中で有効な委譲キーがあった呼出し（`eligible`）の割合を示す。
 初回の試行で成功し、加入を試みずに終わった呼出しも含む。
 
 図5の変化率は `100 × (対象の完了時間 − Direct の完了時間) / Direct の完了時間` で求める。
@@ -199,43 +208,48 @@ SS-STM の RO+RW と All で中央値が異なるのは1並列の K-means だけ
 | [feasibility](data/feasibility/README.md) | 旧再投入規則での実行可能性の検査。3件の未完了を含む |
 | [feasibility-v2](data/feasibility-v2/README.md) | 全方式共通の再投入待ちの変更後。1件の未完了と調査結果を含む |
 | [interrupted-v3](data/interrupted-v3/README.md) | 共有 DSL の変更前。予備測定、診断と手動中断までに判定した570周 |
-| [pilot](data/pilot/README.md)・[diagnostic](data/diagnostic/README.md)・[study](data/study/README.md) | K-means 以外の7アプリ全294条件と、K-means の版共有を使わない特殊化15条件 |
-| [kmeans](data/kmeans/README.md) | K-means の実験1〜4で採用した47条件。うち版共有の比較は24条件 |
+| [pilot](data/pilot/README.md)・[diagnostic](data/diagnostic/README.md)・[study](data/study/README.md) | K-means 以外の実験1・3〜5の238条件と、K-means の実験5の15条件 |
+| [kmeans](data/kmeans/README.md) | K-means の実験1・3・4で採用した39条件。うち版共有の比較は24条件 |
+| [scaling/pilot](data/scaling/pilot/README.md)・[scaling/study](data/scaling/study/README.md) | 実験2の8アプリ × 5方式 × 4並列度の160条件 |
 
-論文で使う [出典一覧](data/selection.csv) は356条件を重複なく列挙している。
+論文で使う [出典一覧](data/selection.csv) は452条件を重複なく列挙している。
 同じ反復 ID が異なるディレクトリにも現れるため、`summary` 列のディレクトリと ID の両方を使って参照する。
 同じ実験、同じアプリの比較では、入力と実行ファイルが一致する条件だけを対応付けた。
 `figure` が3・8の K-means は7・1並列の取引計測、9・10は7・1並列のタスク計測に対応する。
 8〜10は測定記録の識別番号で、論文の図番号には対応しない。
 
-作図には [各アプリ](data/study/summary.csv) と [K-means](data/kmeans/study/summary.csv) の集計から
+作図には [各アプリ](data/study/summary.csv)、[K-means](data/kmeans/study/summary.csv)、
+[5方式の完了時間](data/scaling/study/summary.csv)の集計から
 一覧にある条件だけを使う。図5では同じ出典の反復記録も読み込む。
 各表では集計値を指定単位に換算した後、十進数で四捨五入する。比は丸める前の値で計算している。
 各出典の `comparisons.csv` の速度比は、同じ反復番号で双方が完了した周に限定した
 基準構成の中央値を対象構成の中央値で割る。取引時間は要求数で重み付けした統合分布の中央値を使う。
 `ratio_median` は各対で求めた比の中央値であり、速度比と一致するとは限らない。
 
-図2の数値は出典一覧で指定した各 CSV の `figure` 列が `2` の行にある。`summary.csv` の `median` は全64条件の
-完了時間の中央値（ns）。`comparisons.csv` で `contrast` が `scaling` の64行には、同じ方式の
-1並列を基準とする速度向上率（`speedup`）と並列効率（`efficiency`、百分率は100倍）を収録した。
-`mutex_over_ss` の32行では、`speedup` が同じ並列度での中央値の比 Mutex/SS、
-`ratio_q1`・`ratio_median`・`ratio_q3` が反復別の比の四分位数、`faster` が SS-STM の方が早かった組数を表す。
+実験2は [summary.csv](data/scaling/study/summary.csv) の全160条件を使う。図2はこのうち
+SS-STM と Mutex の64条件の `median`、`q1`、`q3` をプロットする。
+表7は5方式の7並列の40条件について `median` を ns から ms に換算し、各行で丸め前の最小値を太字にする。
+[comparisons.csv](data/scaling/study/comparisons.csv) の `contrast` が `scaling` の160行には、
+同じ方式の1並列を基準とする速度向上率（`speedup`）と並列効率（`efficiency`、百分率は100倍）を収録した。
+`tl2_over_ss`、`dctl_over_ss`、`dcotl_over_ss`、`mutex_over_ss` は各32行で、`speedup` が
+同じ並列度での中央値の比（各方式 / SS-STM）、`ratio_q1`・`ratio_median`・`ratio_q3` が
+反復別の比の四分位数、`faster` が SS-STM の方が早かった組数を表す。
 
-仕事量の表7は [quality.csv.gz](data/study/quality.csv.gz) と
-[観測記録](data/study/observations.csv.gz) の完了 ID を照合し、実験2で同じ並列度の両方式が
-完了した同一反復だけを使う。格子複製率は各周で複製要求数を総要求数で割ってから中央値を取る。
+仕事量の表8は [quality.csv.gz](data/scaling/study/quality.csv.gz) と
+[観測記録](data/scaling/study/observations.csv.gz) の完了 ID を照合し、実験2で同じ並列度の
+SS-STM と Mutex が完了した同一反復だけを使う。格子複製率は各周で複製要求数を総要求数で割ってから中央値を取る。
 図3の取引内訳では実験3の本測定に絞り、各出典の同名の2ファイルを反復IDで照合した。
 K-means で1点の寄与を加える取引の割合は各周の `units / requests`、
 Labyrinth の格子複製の割合は4構成・全周の `request_counts.copy_grid` の合計を総要求数で割った値である。
 
-表9は個別計時の有無で時間を分け、表10では [対応比較](data/kmeans/study/comparisons.csv) の
+表10は個別計時の有無で時間を分け、表11では [対応比較](data/kmeans/study/comparisons.csv) の
 `rlar_over_vg` から、反復ごとの競合中止数と試行数の比 VG/RLAR を使った。
-表11は [診断](data/kmeans/diagnostic/diagnostics.csv) のロック・時計の CAS 試行、既読版の再検証と
+表12は [診断](data/kmeans/diagnostic/diagnostics.csv) のロック・時計の CAS 試行、既読版の再検証と
 中止理由の件数を、各構成で完了した要求数で割ったもの。診断の1周には個別計時を含めない。
 
 図6・7の全120条件の統合中央値と `RetryLimit` 到達率は `summary.csv` の `median` と `limit_rate`、
 速度比は `comparisons.csv` の `speedup`（Base の中央値 / 各構成の中央値）に収録した。
-表13の右端は反復ごとの中央値を同じ反復番号の Base と比べた `faster`、`equal`、`slower` の組数である。
+表14の右端は反復ごとの中央値を同じ反復番号の Base と比べた `faster`、`equal`、`slower` の組数である。
 診断版の値は [diagnostics.csv](data/diagnostic/diagnostics.csv) にある。
 各条件につき個別計時を止めた1周で、`rechecked_versions`、`scans`、`read_registrations` を
 その構成の `attempts` で割った。通常版の36周と個々の要求は対応付けられない。
