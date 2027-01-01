@@ -43,7 +43,7 @@ CAS、ログ走査、再試行規則への追加はない。全セルの照合�
 
 ### 再検証件数の検算
 
-[2.5節の表1](../../paper/ja/method.tex#L267)は固定長ストアで競合なく確定する更新を扱う。
+[2.5節の表1](../../paper/ja/method.tex#L264)は固定長ストアで競合なく確定する更新を扱う。
 [SS-STM](../../crates/stm-backends/src/ss_grouped.rs#L339) は取得したロックで確認済みの版を再検証から除く。
 [TL2](../../crates/stm-backends/src/tl2_grouped.rs#L222) と
 [DCTL・DCOTL](../../crates/stm-backends/src/dctl.rs#L439) は自分がロックしたセルも保存した情報と照合する。
@@ -116,6 +116,29 @@ RLAR（`ss-rlar`、`tl2-rlar`）、VG（`ss`、`tl2`）の6行とも中止と先
 [品質記録](../../paper/ja/data/scaling/study/quality.csv.gz)を `id` で照合し、9行の全36個の中央値を検算した。
 5.1節で扱う Yada の7並列では、SS-STM と Mutex を反復番号ごとに対応付けた。
 36組すべてで SS-STM の完了時間（`elapsed_ns`）が短く、領域候補の棄却回数（`restarts`）が多かった。
+
+### 関連研究と設計上の代案
+
+- [第6節](../../paper/ja/related.tex)では、先行研究との設計の比較と、本稿の実装を用いた性能比較を区別した。
+  [表14](../../paper/ja/related.tex#L74)の RLAR は、常に一緒にアクセスするという条件を DSL の確定経路に適用したもの。
+  例Aは[宿泊予約に照会を加えた例](../../paper/ja/method.tex#L152)、例Bは
+  [片方を読んでもう片方に書く既存の試験](../../crates/stm-compiler/src/containers/emit/groups/tests.rs#L88)の `a` と `b` に対応する。
+  VGAT は[大会抄録](https://www.ipdps.org/ipdps2011/IPDPS-2011-Abstract9Mar.pdf#page=47)と
+  [論文本文の検索索引](https://www.academia.edu/34997144/Variable_Granularity_Access_Tracking_Scheme_for_Improving_the_Performance_of_Software_Transactional_Memory)で
+  粒度の選択基準を確認した。VGAT の実行時間は比較していない。
+- [2.5節の二乗下界](../../paper/ja/method.tex#L284)は、Kuznetsov と Ravi の
+  [拡張版の定理3(1)](https://arxiv.org/pdf/1502.04908#page=8)による。前提は weak DAP、ICF TM-liveness、
+  sequential TM-progress、weak invisible reads、opacity。取引全体の基本操作に対する下界であり、
+  SS-STM 固有の再検証件数を求める式の導出には用いていない。
+- [Issue #42](https://github.com/ytakano/effect_stm/issues/42) の[採用しなかった方法](../../plan/ss_version_groups.md#採用しなかった方法)から、
+  [途中で矛盾した値を使う例](../../paper/ja/method.tex#L63)、[異なる分岐間の偽競合](../../paper/ja/method.tex#L176)、
+  [取引ごとに異なる版を照合すると更新を見落とす例](../../paper/ja/discussion.tex#L52)を確認した。
+  [配列の版の割当て](../../paper/ja/implementation.tex#L17)で小さくしたのは生成する定数表であり、
+  固定長ストアが確保する版語数はセル数と同じ。試作時の測定値は論文の評価には含めていない。
+- 関連研究を追加した時点で原稿は26ページ。追加前（`ac1085c`）と要旨・まとめの数値が一致し、
+  8〜22ページの評価と考察は PDF の抽出テキストから引用番号と空白を除いて一致した。
+  しおり31件と内部リンク110件の参照先、[参考文献](../../paper/ja/references.tex)27件の初出順、
+  原稿と PDF にある28種類の URL の一致を確認した。
 
 ### 5方式の比較を追加した時点の記録
 
@@ -195,7 +218,7 @@ RLAR（`ss-rlar`、`tl2-rlar`）、VG（`ss`、`tl2`）の6行とも中止と先
   `Fault::Budget` で失敗し、空室数と予約数は変わらず、通知もなかった。
   通知関数を取引内に移した例はコンパイル時に拒否された。
   読取り・書込みログの上限は各2語で、空室数と予約数は同じ版に割り当てられた。
-  [2.3節の例](../../paper/ja/method.tex#L159)では、空室数だけを読む照会を追加しても版は同じで、
+  [2.3節の例](../../paper/ja/method.tex#L152)では、空室数だけを読む照会を追加しても版は同じで、
   さらに空室数だけを増やす取引を追加すると版が分かれた。予約と増室の前後で照会の戻り値も確かめた。
   版共有を無効にした診断では、照会のない元の構成と増室だけを追加した構成のどちらでも
   予約成功時に2語の版を先読みし、読取り時の既読版の再検証は0回だった。
@@ -203,7 +226,7 @@ RLAR（`ss-rlar`、`tl2-rlar`）、VG（`ss`、`tl2`）の6行とも中止と先
   （a）の読書きと満室判定の順序はリスト1の `reserve` に、（b）の先読み、本体の実行、確定と中止は
   [生成器の試行ループ](../../crates/stm-compiler/src/containers/emit.rs#L1118)の1回分に対応する。
   [版共有時の先読み](../../crates/stm-backends/src/ss_grouped.rs#L744)では、セル0と1のそれぞれについて代表セル0の版を読む。
-- [2.2節のアルゴリズム1](../../paper/ja/method.tex#L61)と同じく、版共有を無効にしてリスト1の
+- [2.2節のアルゴリズム1](../../paper/ja/method.tex#L59)と同じく、版共有を無効にしてリスト1の
   `reserve` を実行した。RO と RW は無効にし、先読みだけを切り替えた。
   予約成功時と満室時のどちらも、空室数の版を再検証する回数は1回から0回になった。
   [Intruder の `take`](../../crates/stm-bench/src/paper/intruder.rs#L41) を容量2のキューで実行すると、
