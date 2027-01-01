@@ -64,7 +64,7 @@ TL2 は更新時に限り、3構成とも読取りログをセルごとに再検
 | `advance` | 61 | 0 | 0 | 0 | 0 |
 
 各反復の先頭3点は担当が決まっているので、`claim` は残る65,533点を3点ずつ受け取るために21,845回実行する。
-各行の実行回数を掛けて合計すると、SS-STM は[3.3.2節の計算](../../paper/ja/optimizations.tex#L92)のとおり、
+各行の実行回数を掛けて合計すると、SS-STM は[4.3.2節の計算](../../paper/ja/optimizations.tex#L92)のとおり、
 TL2 は `34 × 4,063,232 + 21,845 × 62 + 62 = 139,504,340` 件となる。
 [診断記録](../../paper/ja/data/kmeans/diagnostic/diagnostics.csv)の `workers=1` で、セル別（`ss-all`、`tl2-both`）、
 RLAR（`ss-rlar`、`tl2-rlar`）、VG（`ss`、`tl2`）の6行とも中止と先読みが0で、合計が `rechecked_versions` と一致した。
@@ -114,7 +114,7 @@ RLAR（`ss-rlar`、`tl2-rlar`）、VG（`ss`、`tl2`）の6行とも中止と先
 
 再現用の[仕事量の詳細表](../../paper/ja/tables/variation.tex)は、実験2の[観測記録](../../paper/ja/data/scaling/study/observations.csv.gz)と
 [品質記録](../../paper/ja/data/scaling/study/quality.csv.gz)を `id` で照合し、9行の全36個の中央値を検算した。
-4.1節で扱う Yada の7並列では、SS-STM と Mutex を反復番号ごとに対応付けた。
+5.1節で扱う Yada の7並列では、SS-STM と Mutex を反復番号ごとに対応付けた。
 36組すべてで SS-STM の完了時間（`elapsed_ns`）が短く、領域候補の棄却回数（`restarts`）が多かった。
 
 ### 5方式の比較を追加した時点の記録
@@ -199,13 +199,17 @@ RLAR（`ss-rlar`、`tl2-rlar`）、VG（`ss`、`tl2`）の6行とも中止と先
   さらに空室数だけを増やす取引を追加すると版が分かれた。予約と増室の前後で照会の戻り値も確かめた。
   版共有を無効にした診断では、照会のない元の構成と増室だけを追加した構成のどちらでも
   予約成功時に2語の版を先読みし、読取り時の既読版の再検証は0回だった。
+- [3.1節のリスト2](../../paper/ja/implementation.tex#L23)は生成コードを簡略化した擬似コードである。
+  （a）の読書きと満室判定の順序はリスト1の `reserve` に、（b）の先読み、本体の実行、確定と中止は
+  [生成器の試行ループ](../../crates/stm-compiler/src/containers/emit.rs#L1118)の1回分に対応する。
+  [版共有時の先読み](../../crates/stm-backends/src/ss_grouped.rs#L744)では、セル0と1のそれぞれについて代表セル0の版を読む。
 - [2.2節のアルゴリズム1](../../paper/ja/method.tex#L61)と同じく、版共有を無効にしてリスト1の
   `reserve` を実行した。RO と RW は無効にし、先読みだけを切り替えた。
   予約成功時と満室時のどちらも、空室数の版を再検証する回数は1回から0回になった。
   [Intruder の `take`](../../crates/stm-bench/src/paper/intruder.rs#L41) を容量2のキューで実行すると、
   読取り時と確定時を合わせた再検証は空のとき1回から0回、要素が1個のとき5回から4回になった。
   後者では配列要素の読取り時に先頭と末尾、確定時に末尾と配列要素の版を再検証する。
-  [3.3.4節の再検証数](../../paper/ja/optimizations.tex#L167)はアプリ全体の試行あたりの平均である。
+  [4.3.4節の再検証数](../../paper/ja/optimizations.tex#L167)はアプリ全体の試行あたりの平均である。
 - 版の先読みは、[コンパイラが抽出した直接の読取り先](../../crates/stm-compiler/src/containers/emit.rs#L854)が対象。
   版共有なしで異なる k 語（2 ≤ k ≤ 16）を冒頭で一度ずつ競合なく読み、全語の版を先読みできるとき、
   [読取り時の既読版の再検証](../../crates/stm-backends/src/ss_stm.rs#L700)は k(k−1)/2 回から0回に減る。

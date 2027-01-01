@@ -331,6 +331,8 @@ TL2 では取得済みのロックを二分探索するため最悪 $O(w+r\log(g
 再試行時はログを再利用する．アプリが発行した取引1件（1要求）の処理量は，中止分も含む各試行の和で，待ち時間は別に生じる．
 
 \clearpage
+\input{implementation}
+\clearpage
 \section{評価}
 \label{sec:evaluation}
 同じ DSL 記述を用いて8方式の STM を比較し，取引時間とタスク完了時間を別々に測る．
