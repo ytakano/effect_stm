@@ -10,6 +10,9 @@ K-means の部分再測定と版共有の比較を第5系列、実験2の5方式
 [出典の選択と検査](publication.py)では同じ実験の同じアプリについて比較する行を一つの系列から取り出す。
 集計表、反復記録、診断値の参照方法は[データの区分](../../paper/ja/README.md#データの区分)を参照。
 
+[適応的な要求委譲の評価](delegation.md)では、7ワーカーの SS-STM で直接実行、単一キー委譲、複数キー委譲を比べた。
+実際に委譲が生じたアプリについて、競合率、取引時間、タスク完了時間を示す。
+
 [短縮 K-means での版共有の比較](vg-rlar/README.md)では、512 点の入力で
 セル別、旧 VG、RLAR、新 VG を SS-STM と TL2 で比較した。
 この系列のバイナリ、測定記録、再集計手順は論文用の 8 アプリの系列と分けている。
@@ -257,11 +260,11 @@ python3 -B -m bench.paper.report study "$run" "$out/study" --check
   呼出し数で、率の分母は `calls`。`alternate_rate` は追加キーでの加入数を追加キーでの
   加入CAS数で割る。`group_size` は担当者を含む組サイズの平均。
   返信待ちの平均 `mean_wait_ns` は取引モードの `wait_ns / waits`。
-  図4で[加入した呼出し](../../crates/stm-delegation/src/lib.rs#L855)では、加入直後から返信受領までを
+  [委譲の取引計測](delegation.md#取引時間)で[加入した呼出し](../../crates/stm-delegation/src/lib.rs#L855)では、加入直後から返信受領までを
   `std::time::Instant` で計時する。2回の読取りは取引時間の TSC 計時区間にも含む。
   `instant_median` は連続読取り4,096対の中央値である。[第4系列](../../paper/ja/data/study/clocks.csv)は
   24校正すべてが1,466 ns、[第5系列](../../paper/ja/data/kmeans/study/clocks.csv)は88校正中87件で
-  1,466 ns、1件で1,467 nsだった。図4の K-means を実行したセッションでは全CPUで1,466 nsだった。
+  1,466 ns、1件で1,467 nsだった。委譲の取引計測で K-means を実行したセッションでは全CPUで1,466 nsだった。
   返信待ちにも取引時間にもこの値を差し引く補正はしていない。
   [完了時間の測定](../../crates/stm-bench/src/paper/main.rs#L292)では返信待ちの個別計時を止める。
 - `comparisons.csv` は双方が完了した反復の共通集合での比較。速度比は `reference_ns / target_ns`。
@@ -276,7 +279,7 @@ python3 -B -m bench.paper.report study "$run" "$out/study" --check
   固まった後だけ次を実行する。再集計とのバイト一致を確認し、恒久記録と公表ファイルの
   SHA-256 を保存した上で参照済みの一時度数だけを削除する。以降は集計の再実行を禁止し、
   `--verify` で整合性を検査できる。図表の再生成には公表用の集計値と反復記録を使う。
-  [図5の反復ごとの延長率](../../paper/ja/README.md#図表の再生成)は、完了時間の本測定で
+  [委譲の反復ごとの延長率](delegation.md#出典と図表の再生成)は、完了時間の本測定で
   同じアプリ・同じ反復番号の Direct と Single、Multi を対応付けて求める。
 
 ```sh
