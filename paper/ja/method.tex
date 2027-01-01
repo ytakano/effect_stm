@@ -486,7 +486,7 @@ K-means では，同じ STM 内で RLAR と VG の差を調べるため，
 OS & Ubuntu 24.04.5 LTS，Linux 6.8.0-155-generic，クロックソース HPET \\
 配置 & 制御 CPU 0，ワーカー CPU 2，4，6，8，10，12，14 の先頭から割当て \\
 周波数 & \code{amd_pstate}（active），CPUFreq の上下限はいずれも3.2\,GHz \\
-コンパイラ & Rust・Cargo 1.99.1，Edition 2024，LLVM 23.1.1，\code{Cargo.lock} 固定 \\
+コンパイラ & Rust・Cargo 1.99.1，Edition 2024，LLVM 23.1.1，依存クレートのバージョンを固定 \\
 対象 & \code{x86_64-unknown-linux-gnu}，\code{target-cpu=znver3} \\
 最適化 & \code{opt-level=3}，ThinLTO，コード生成単位1，PGOと増分ビルドは無効 \\
 その他 & \code{panic=unwind}，デバッグ情報・デバッグ表明・暗黙の整数オーバーフロー検査は無効 \\
