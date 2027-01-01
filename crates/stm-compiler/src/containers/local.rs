@@ -111,8 +111,11 @@ impl Builder<'_> {
                 locals.push(local);
             } else {
                 let t = ty(&declarations, self.store.definitions())?;
-                if t != WORD {
-                    return Err(Error::new(id.span(), "expected a u32 local value"));
+                if !matches!(t, Ty::Value(t) if t.is_integer() || t == Type::Bool) {
+                    return Err(Error::new(
+                        id.span(),
+                        "expected an integer or bool local value",
+                    ));
                 }
                 declarations.parse::<Token![=]>()?;
                 // Delay expressions until all scratch declarations occupy their single prefix.
