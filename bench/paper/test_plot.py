@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 from . import plot, plot_grouping
 from .plot import (LABELS, boxes, draw, focus_axes, focus_boxes, focus_footer, panel_labels, panels,
                    scale, table)
-from .schedule import APPS, FIGURES, NAMES, mode
+from .schedule import APPS, FIGURES, NAMES, SCALING_FIGURES, mode
 
 
 class VersionGrouping(unittest.TestCase):
@@ -28,12 +28,14 @@ class VersionGrouping(unittest.TestCase):
         self.assertEqual(list(output.iterdir()), [output/"figure1.pdf"])
         self.assertEqual((output/"figure1.pdf").read_bytes(), b"original")
 
-    def test_publication_selects_only_original_plot_grid_and_task_observations(self):
+    def test_publication_keeps_ordering_separate_from_original_plot_grid(self):
         selected = Mock()
         selected.main = {(f, a, e, p): dict(figure=str(f), app=a, engine=e, workers=str(p),
                                           mode=mode(f), complete="36", planned="36",
+                                          incomplete="0", input_sha256=a, n="36", sum="108", p99="5",
                                           lower=1, q1=2, median=3, q3=4, upper=5)
-                         for f, cases in FIGURES.items() for a in APPS for e, p in cases}
+                         for f, cases in (FIGURES | SCALING_FIGURES).items() for a in APPS for e, p in cases}
+        selected.main[2, "kmeans", "dcotl", 7]["median"] = 4
         selected.main[3, "kmeans", "ss-rlar", 7] = {}
         selected.main[9, "kmeans", "ss", 7] = {}
         selected.observations = [{"figure": f, "phase": phase}
@@ -41,6 +43,7 @@ class VersionGrouping(unittest.TestCase):
         data, decision = plot.publication_data(selected)
         self.assertIs(decision, selected.decision)
         self.assertEqual(len(data), 336)
+        self.assertEqual(data.ordering["kmeans", "dcotl"], (0, 0, 0, -1))
         self.assertEqual(len(data.grouping), 32)
         self.assertEqual(data.observations, [{"figure": "5", "phase": "study"}])
 

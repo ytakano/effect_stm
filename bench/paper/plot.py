@@ -1,4 +1,4 @@
-"""Draw all seven vector figures using only the published CSV and layout JSON."""
+"""Draw the numbered figures and the additional publication comparison."""
 import argparse
 import csv
 import json
@@ -36,6 +36,7 @@ class Summary(dict):
         self.grouping = {}
         self.delegation = {4: {}, 5: {}}
         self.specialization = {}
+        self.ordering = None
 
 
 def table(path):
@@ -45,10 +46,15 @@ def table(path):
 
 def publication_data(selected):
     """Use the same source for the boxes, pilot axes and paired task observations."""
+    from .plot_ordering import comparisons
+
     rows = (selected.main[f, a, e, p] for f, cases in FIGURES.items()
             for a in APPS for e, p in cases)
     tasks = [r for r in selected.observations if r["figure"] == "5" and r["phase"] == "study"]
-    return read_summary(rows, tasks), selected.decision
+    data = read_summary(rows, tasks)
+    # Figure 2 plots two engines. The discussion compares all five.
+    data.ordering = comparisons(selected.main)
+    return data, selected.decision
 
 
 def read_summary(rows, observations):
@@ -372,6 +378,9 @@ def render_all(data, decision, layout, output):
     with TemporaryDirectory(dir=output) as directory:
         tmp = Path(directory)
         scales = {f: draw(f, data, decision, layout, tmp/f"figure{f}.pdf") for f in FIGURES}
+        if data.ordering is not None:
+            from .plot_ordering import draw_ordering
+            draw_ordering(data.ordering, tmp/"ordering.pdf", WIDTH_MM)
         (tmp/"axes.json").write_text(json.dumps(scales, indent=2, ensure_ascii=False)+"\n")
         for path in tmp.iterdir():
             path.replace(output/path.name)

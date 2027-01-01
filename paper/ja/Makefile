@@ -41,6 +41,6 @@ check:
 	cd data && sha256sum -c SHA256SUMS
 	cd $(ROOT) && $(TABLES) --check
 	cd $(ROOT) && $(PLOT) target/paper-ja/replot --layout paper/ja/layout.json
-	for name in axes.json figure1.pdf figure2.pdf figure3.pdf figure4.pdf figure5.pdf figure6.pdf figure7.pdf; do \
+	for name in axes.json figure1.pdf figure2.pdf figure3.pdf figure4.pdf figure5.pdf figure6.pdf figure7.pdf ordering.pdf; do \
 		cmp "figures/$$name" "$(OUT)/replot/$$name" || exit 1; \
 	done
