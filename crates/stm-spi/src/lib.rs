@@ -7,10 +7,14 @@
 compile_error!("EffectSTM requires 32-bit atomic operations");
 
 mod attempt_log;
+mod growing;
 mod log;
 mod segmented;
 mod wait;
 pub use attempt_log::{AttemptAccess, AttemptLog, BranchWrites};
+pub use growing::{
+    GrowingBackend, LogFamily, LogGrowth, LogGrowthError, LogSide, LogStorage, LogUsage,
+};
 pub use log::{Entry, Log, Read, SharedRead};
 pub use segmented::{BeginError, SegmentGuard, SegmentedBackend, SegmentedRebase, SegmentedStore};
 pub use wait::*;
@@ -294,7 +298,9 @@ pub trait Backend: Sized + Send + Sync + 'static {
     /// to distinct live stores have distinct addresses.
     type Store<const N: usize>: Send + Sync + 'static;
     /// Reusable worker state with capacities for R distinct shared reads and
-    /// W distinct writes. Neither capacity has a positive minimum.
+    /// W distinct writes. Neither capacity has a positive minimum. For a
+    /// [`GrowingBackend`] these are initial guarantees. Query
+    /// [`GrowingBackend::log_capacity`] for the current capacities.
     type Scratch<const R: usize, const W: usize>: Send + 'static;
     /// Borrows the store and exclusively borrows the worker's scratch space.
     ///
