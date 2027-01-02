@@ -1,5 +1,47 @@
 # Diagnose contention and size the application
 
+## Choose between EffectSTM and a Mutex
+
+Start with the caller's goal. Median operation latency, tail latency and
+time to finish the whole job can favor different implementations. Treat
+these workload characteristics as reasons to test a candidate.
+
+| What the application does | Where to start and why |
+|---|---|
+| Many workers reserve or transfer across a few records at a time, usually different ones | Try EffectSTM. One transaction can enforce a cross-record invariant while unrelated updates proceed concurrently. A single store-wide Mutex serializes them. |
+| One worker, rare overlap, or a very short critical section with little lock waiting | Keep the Mutex as a baseline. There may be little waiting to recover the cost of logging and validation. |
+| Most writers update the same counter, queue head or small set of totals | Try a Mutex first. Conflicts can replay the same work. Test partitioning only if the required atomic operation can still span the right data. |
+| Long scans or expensive computation depend on frequently changing data | Measure read-set size and wasted work on retries. Consider preparing a candidate outside the transaction and rechecking its assumptions inside. Compare against the locked path. |
+| The operation needs arbitrary Rust objects, non-replayable calls or a guard that outlives the operation | Keep those resources under suitable synchronization. Migrate only the bounded state transition if the boundary preserves the contract. |
+
+### What the paper measured
+
+The [EffectSTM paper](https://github.com/ytakano/effect_stm/blob/main/paper/en/main.pdf)
+compared SS-STM with one handwritten `std::sync::Mutex` covering the entire
+shared state on eight STAMP applications (Ryzen 9 5900HX, 36 runs per task
+configuration). The [experiment](https://github.com/ytakano/effect_stm/blob/main/paper/en/evaluation.tex)
+allowed up to 1,024 attempts per STM call and 1,023 application resubmissions.
+The default direct worker allows three attempts. Sharded locks need their
+own comparison.
+
+With one worker, Mutex had lower median task completion time on all eight.
+With seven, SS-STM finished sooner on six. At seven workers SS-STM had
+lower median transaction latency only on Yada and lower p99.9 on all eight.
+
+| Seven workers | Observation | Implication for the application |
+|---|---|---|
+| Genome, duplicate removal and indexing | SS-STM had higher median transaction latency (130 vs 90 ns), yet lower median task time (33.58 vs 119.29 ms). | Measure the complete job even when a typical operation is slower. |
+| K-means, updates to 15 cluster totals | SS-STM had 69.08% conflict aborts per attempt and 60.9% lower p99 latency, yet took 6.6% longer to finish by median. | Check key concentration and the cost of retries alongside tail latency. |
+| Labyrinth, grid copies with search outside transactions | Only 0.03% of SS-STM attempts conflicted, yet Mutex finished sooner by median (1163.38 vs 1209.64 ms). | Low conflict rates alone cannot predict a speedup. |
+
+See the [latency table](https://github.com/ytakano/effect_stm/blob/main/paper/en/tables/latency.tex),
+[completion table](https://github.com/ytakano/effect_stm/blob/main/paper/en/tables/completion.tex)
+and [discussion](https://github.com/ytakano/effect_stm/blob/main/paper/en/discussion.tex).
+For a migration, benchmark the original lock granularity and the proposed
+transaction on identical inputs. Check output quality and amount of work,
+including retries and rejected operations. Compare at the production worker
+count and sweep worker counts if tuning is possible.
+
 ## Collect evidence before changing the retry limit
 
 Use the generated report on a plain store. This example selects the backend

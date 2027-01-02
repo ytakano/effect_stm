@@ -1,5 +1,8 @@
 # Migrate a critical section
 
+For a performance-driven migration, first [compare the workload with a Mutex](performance.md#choose-between-effectstm-and-a-mutex).
+Keep the original path available for comparison during development.
+
 Start with one operation and record its observable contract. Identify
 which values must change together, what a reader can observe, the return
 value and errors, and any required ordering of external actions. Keep

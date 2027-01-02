@@ -10,6 +10,10 @@ may observe and which failures the caller can handle. Decide whether an unmet
 condition should return immediately, wait, or try an alternative. Preserve the
 caller's choices about blocking, allocation and target support.
 
+When asked whether to migrate from a Mutex, [compare the workload](references/performance.md#choose-between-effectstm-and-a-mutex)
+before changing code. Identify the target metric and how often concurrent
+requests actually touch the same records.
+
 ## Find the public API
 
 Check the consuming crate's manifest, lockfile, target and enabled features. Use
