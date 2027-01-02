@@ -60,6 +60,28 @@ tools can call the public `Backend` and `Attempt` traits directly. Handwritten
 bodies using this SPI bypass DSL effect checks and the instruction budget
 derived from the transaction intermediate representation (TIR).
 
+## Coding agent skill
+
+The [use-effect-stm skill](skills/use-effect-stm/SKILL.md) helps coding agents
+write checked transactions, migrate lock-protected Rust code and test failure
+paths. It includes examples for async waiting, bounded memory and `no_std`.
+Before replacing a lock, [compare your workload with the Mutex and SS-STM results](skills/use-effect-stm/references/performance.md#choose-between-effectstm-and-a-mutex)
+from the paper.
+
+Copy the entire [skill directory](skills/use-effect-stm) from the same revision
+as your dependency into your agent's skills directory. For Codex, run this
+from the root of a clone for a first installation.
+
+```sh
+mkdir -p "${CODEX_HOME:-$HOME/.codex}/skills"
+cp -R skills/use-effect-stm "${CODEX_HOME:-$HOME/.codex}/skills/"
+```
+
+In your application project, try this prompt.
+
+> `$use-effect-stm` Replace the Mutex around inventory with a transaction
+> and test that a rejected sale leaves both stock and sales unchanged.
+
 ## Documentation
 
 - [effect-stm](crates/effect-stm/README.md) covers the application API, features and backend selection in English.

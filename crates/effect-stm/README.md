@@ -60,6 +60,14 @@ Share `db` across threads. Create a worker once per thread and reuse it for
 successive calls. In this fixed-capacity configuration, each transaction method
 returns `Result<T, Failure>`, where `T` is the declared return type.
 
+## Coding agent skill
+
+Use [use-effect-stm](https://github.com/ytakano/effect_stm/blob/main/skills/use-effect-stm/SKILL.md)
+to help a coding agent [compare a Mutex with SS-STM for your workload](https://github.com/ytakano/effect_stm/blob/main/skills/use-effect-stm/references/performance.md#choose-between-effectstm-and-a-mutex),
+migrate a critical section or diagnose a failed operation. The skill includes tested examples for fixed
+stores, growth, delegation and custom wait ports. See the
+[installation instructions and example prompt](https://github.com/ytakano/effect_stm/blob/main/README.md#coding-agent-skill).
+
 ## Handling failures
 
 The default worker makes up to three attempts, counting the first attempt
