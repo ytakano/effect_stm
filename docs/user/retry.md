@@ -66,7 +66,7 @@ fn main() {
 
 ## 1枠のイベントループ
 
-[最小構成](shared.md#最小構成)の `effect-stm` に `features = ["std"]` を指定する。
+[最小構成](getting-started.md#最小構成)の `effect-stm` に `features = ["std"]` を指定する。
 このページの Rust 例はそれぞれ単独の `src/main.rs` として実行できる。
 この例はタスクを一つずつ実行し、消費者が待っている間に生産者の通常の `run` を進める。
 
@@ -189,21 +189,21 @@ H が N 以上なら直接対応する。H が小さい場合、例えば H=64 �
 片方への書込みでも余分な再実行が起こる。
 
 - 1ブロックは32枠。ホストの `with_reader_budget(Q, h)` は各ブロックに h 個の32ビット語を予約する。
-  `new()` と `with_capacity(Q)` は h=256 を使う。[測定例](selective_wakeup_validation.md#ホストの既定値)では
+  `new()` と `with_capacity(Q)` は h=256 を使う。[測定例](../selective_wakeup_validation.md#ホストの既定値)では
   既定の256枠で22,624バイトを確保した。空きが多い場合も更新時に全ブロックを調べるので、
   同時待機数の上限が分かるときは必要な枠数を指定するとよい。
   h が2のべき乗でなくてもよい。例えば h=63 なら H は最大32になる。H が予約数を下回っても予約は残る。
   `port.reserved_bytes()` は起床先と登録表のヒープ領域を返し、ポート自身と Waker は含めない。
 - 区画のあるストアは固定部だけに触れる取引も含めて H=0 とする。h=0 を指定すれば読者語の予約を省ける。
   低水準の `WaitRegistry::new(port)` も全員通知を使う。
-- 外部方式は [AttemptLog](../crates/stm-spi/src/attempt_log.rs) の件数だけでも待機できる。
+- 外部方式は [AttemptLog](../../crates/stm-spi/src/attempt_log.rs) の件数だけでも待機できる。
   選択的に通知するには `access()` で生きたログを貸し出し、`AttemptAccess` で全セル番号を列挙する。
   H が正でも、読取先が1件でも不明な待機者は全更新を受け、書込先が1件でも不明な更新は全員に通知する。
   ログの一部を無視して通知対象を狭めることはない。
 
 次の例ではセル0の更新を待つ。セル1を更新しても、待機者には最後の再投入が残る。
 セル0への書込みが確定すると通常の `run` から通知される。
-既定の [`ss-pair-ro`](../crates/effect-stm/README.md#自動拡張待機版共有との併用) では、
+既定の [`ss-pair-ro`](../../crates/effect-stm/README.md#自動拡張待機版共有との併用) では、
 `wait_for` のように1語を読み `check` する取引でも読取り専用の確定を使える。
 固定長ストアでの選択通知は、版を共有していても実際に書き込んだセルから対象を決める。
 
@@ -343,7 +343,7 @@ fn main() {
 
 ## スレッドを休止する場合
 
-[ホストの例](../crates/stm-conformance/examples/retry_wait.rs)を
+[ホストの例](../../crates/stm-conformance/examples/retry_wait.rs)を
 `cargo +stable run --locked -p stm-conformance --example retry_wait` で実行できる。
 `HostWait::new()` は期限を設けない。`HostWait::with_timeout(duration)` は登録時からの経過時間を
 同期の休止時に確認する。通知のない起床や再登録で起点をリセットしない。取引の実行中には割り込まない。
@@ -390,7 +390,7 @@ panic、ブロック、失敗し得る確保を伴わないものを使う。
 
 ## 区画の追加と保守
 
-[区画の自動拡張](shared.md#ホストでの拡張と回復)と条件待ちは別々に選ぶ。
+[区画の自動拡張](growth.md#ホストでの拡張と回復)と条件待ちは別々に選ぶ。
 `#[growable]` のワーカーは `wait()` と `wait_async()` でも、登録を外してから区画を追加する。
 拡張前の条件の再確認も同じ64回の上限に含める。区画の追加後に再び条件を待つ場合は新しい登録になる。
 個別に `bind` した取引の `run_wait` と `run_async` は区画を追加しない。区画不足なら最終要求の不足情報に従って回復する。
@@ -399,7 +399,7 @@ panic、ブロック、失敗し得る確保を伴わないものを使う。
 末尾の論理的な切離しが全員に通知する。予約不要の確認、確保だけの処理、物理的な回収だけでは通知しない。
 待機者は再実行時に所属と世代も読み直す。古い参照の誤りは通常の参照エラーとして扱う。
 
-1. [保守手順](rebase.md#停止から再開まで)に従い、まず `db.close_waiters()` で受付を閉じる。
+1. [保守手順](advanced/rebase.md#停止から再開まで)に従い、まず `db.close_waiters()` で受付を閉じる。
    既に受付済みの要求は完了し得る。待機者を実行して `Maintenance` で終了させるか、
    待機ハンドルや Future を破棄する。閉鎖中の新しい待機要求は初回試行なしで `Maintenance` になる。
    `run` と `run_metered` は0試行で `WouldBlock` を返す。管理要求は `GrowthError::InProgress`
@@ -413,14 +413,14 @@ panic、ブロック、失敗し得る確保を伴わないものを使う。
 
 ## ベアメタルと Awkernel
 
-[ポート契約](../crates/stm-spi/src/wait.rs)では、各ストアの枠と起床先の対応を専用に保ち、
+[ポート契約](../../crates/stm-spi/src/wait.rs)では、各ストアの枠と起床先の対応を専用に保ち、
 通知後に更新者とスケジューラが進行することを前提とする。休止可能な実行状態かどうかはポートで検査する。
 ISR、外側を含む IRQ 禁止中、進行に必要なロックの保持中に休止しない。ISR は外部イベントだけを通知する。
 
-- [ベアメタル例](../ports/baremetal/README.md#1枠の待機と割り込み通知)では、待機中の消費者が制御を返し、
+- [ベアメタル例](../../ports/baremetal/README.md#1枠の待機と割り込み通知)では、待機中の消費者が制御を返し、
   同じコアの生産者を動かす。空き待ちのスピンは行わない。
-- [Awkernel 用アダプタ](../ports/awkernel/README.md#非同期タスクの待機)はタスクの Waker を
+- [Awkernel 用アダプタ](../../ports/awkernel/README.md#非同期タスクの待機)はタスクの Waker を
   固定長の枠に保存し、通知をタスク側に渡す。割込み制御やスケジューラへの接続は移植先が担当する。
 
-[選択的起床の検証と測定](selective_wakeup_validation.md)に試験範囲、資源と処理量、未検証の環境をまとめた。
-初版の全員通知については[従来の検証記録](retry_validation.md)を参照。
+[選択的起床の検証と測定](../selective_wakeup_validation.md)に試験範囲、資源と処理量、未検証の環境をまとめた。
+初版の全員通知については[従来の検証記録](../retry_validation.md)を参照。

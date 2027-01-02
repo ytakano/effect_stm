@@ -29,7 +29,7 @@
 - C5 では全7方式で優先順位を変更し、降格・移動先の重複・予算不足の後に同じ作業領域で再実行した。
   [既存取引](../crates/stm-conformance/tests/legacy.rs)の固定値と差分試験で、
   ハッシュ、予算、物理ログ上限、失敗理由を検査する。
-  [標準 API](shared.md#比較と木のキー) と[明示レイアウト](typed_layout.md#値の比較)に、
+  [標準 API](user/shared.md#比較と木のキー) と[明示レイアウト](user/advanced/typed_layout.md#値の比較)に、
   比較表、宣言順変更時の移行、汎用コードの境界を記載した。
 
 基準コミットと今回の `stm-workloads` を `cargo +stable expand --locked -p stm-workloads` で展開し、

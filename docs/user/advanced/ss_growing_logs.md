@@ -2,7 +2,7 @@
 
 大部分の取引が小さく、一部のワーカーだけが大きな取引を実行する場合に使う。
 短い取引のための領域をワーカー内に確保し、不足した側の読取・書込ログを取引の外で拡張する。
-[短縮比較](ss_growing_logs_bench.md)では、長い取引を全ワーカーに分散させると
+[短縮比較](../../ss_growing_logs_bench.md)では、長い取引を全ワーカーに分散させると
 拡張後のワーカー別メモリが固定ログより大きくなった。全員が長い取引を繰り返す場合は、
 固定ログも同じ入力で比較するとよい。
 
@@ -75,7 +75,7 @@ fn main() {
 |---|---|
 | `ExecutionError::Transaction` | 件数上限での `ReadFull`・`WriteFull` や明示中止など、取引の失敗を保持 |
 | `ExecutionError::Logs(side, cause)` | ブロック・再投入・バイト予算、サイズ超過、確保失敗、契約違反を区別。確保失敗時は直前の容量を維持 |
-| `GrowthLimit`、`Growth` | 区画側の上限または管理失敗。復旧権があれば[復旧手順](shared.md#ホストでの拡張と回復)に従う |
+| `GrowthLimit`、`Growth` | 区画側の上限または管理失敗。復旧権があれば[復旧手順](../growth.md#ホストでの拡張と回復)に従う |
 | `Wait`、`Delegation` | 待機・委譲の失敗。poison や返信の放棄で結果不明になった要求を自動再送しない |
 
 `stats.attempts`、`conflicts`、`reasons` は利用者試行全体の累計。
@@ -92,7 +92,7 @@ fn main() {
 `w.wait().add(n)` は同期、`w.wait_async().add(n).await` は非同期である。
 拡張直後に非同期呼出しを取り消しても確保済みのブロックは残る。
 加入後の取消では、既に担当者が引き受けた取引が確定し得る。
-[返信とキャンセル](../plan/async_delegation.md#返信とキャンセル)も参照。
+[返信とキャンセル](../../spec/delegation/README.md)も参照。
 
 委譲する読取・書込の必要量は、それぞれ発行元の現在容量と取引の静的上限の小さい方。
 担当者はこの必要量を上限として自分の領域で実行し、他人の要求では拡張しない。
@@ -104,9 +104,9 @@ fn main() {
 | `ActualCapacity` | 加入後に担当者の現在容量で判定。不足なら開始せず発行元に返し、初回競合を除く残りの試行だけを実行 | 未開始返却数が `not_started` |
 
 `delegated` は他のワーカーが実際に試行を開始した投入数。
-長い取引の委譲機会と返信待ちのトレードオフは[測定結果](ss_growing_logs_bench.md#委譲)を参照。
+長い取引の委譲機会と返信待ちのトレードオフは[測定結果](../../ss_growing_logs_bench.md#委譲)を参照。
 
-`no_std` の `delegation` では、[明示ポートの例](../crates/effect-stm/tests/growing_ports.rs)のように
+`no_std` の `delegation` では、[明示ポートの例](../../../crates/effect-stm/tests/growing_ports.rs)のように
 `logs::delegation::Adapter` と `run_sync` または `run_async` を使う。
 同期には yield hook、非同期には返信用の `WakerPort` を指定する。これらは1投入の API である。
 発行元で同じ入力・上限・`LogStats` を維持し、容量不足のときだけ

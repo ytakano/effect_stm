@@ -1,6 +1,6 @@
 # 非同期要求委譲の設計と検証
 
-[実装計画](rust_stm_implementation_plan.md#非同期要求委譲)と[利用例](../docs/async_delegation.md)を参照。
+[実装計画](rust_stm_implementation_plan.md#非同期要求委譲)と[利用例](../docs/user/async_delegation.md)を参照。
 既存の[参加判定と委譲の手順](ss_stm.md#5-参加判定と委譲の手順)と
 [条件待ち](retry.md)を、所有型の `AsyncRuntime` から利用する。
 

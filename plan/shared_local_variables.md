@@ -1,6 +1,6 @@
 # shared DSL の型付きローカル変数とループ引継ぎからの移行
 
-**LV1〜LV9 実装済み。** [検証記録](../docs/shared_local_variables_validation.md)と[移行ガイド](../docs/shared.md#反復間で値を引き継ぐ)を参照。
+**LV1〜LV9 実装済み。** [検証記録](../docs/shared_local_variables_validation.md)と[移行ガイド](../docs/user/transactions.md#反復間で値を引き継ぐ)を参照。
  [実装計画第9節](rust_stm_implementation_plan.md#9-作業分割と完了条件)の LV1〜LV9。
 `pub shared` の取引で試行専用の可変状態を `local { ... }` で宣言し、ループの前後、各反復、条件分岐で同じ変数を読み書きできるようにする。
 初版で値型の変数を導入し、移行期間を経てループ専用の宣言と命令を廃止する。最終段階で探索用の容器も同じ値型に広げる。
@@ -9,7 +9,7 @@
 
 | 対象 | 経緯とこの計画での扱い |
 |---|---|
-| [#49](https://github.com/ytakano/effect_stm/issues/49)・[#50](https://github.com/ytakano/effect_stm/issues/50)（完了） | 主鎖をたどる有界反復と、辺の切断後に到達可能性を調べる試行専用の探索領域。両方を [PR #51](https://github.com/ytakano/effect_stm/pull/51) で導入した。現行の[利用ガイド](../docs/shared.md#反復間で値を引き継ぐ)と[検証記録](../docs/shared_search_validation.md)を比較基準にする |
+| [#49](https://github.com/ytakano/effect_stm/issues/49)・[#50](https://github.com/ytakano/effect_stm/issues/50)（完了） | 主鎖をたどる有界反復と、辺の切断後に到達可能性を調べる試行専用の探索領域。両方を [PR #51](https://github.com/ytakano/effect_stm/pull/51) で導入した。現行の[利用ガイド](../docs/user/transactions.md#反復間で値を引き継ぐ)と[検証記録](../docs/shared_search_validation.md)を比較基準にする |
 | [#52](https://github.com/ytakano/effect_stm/issues/52)（方針変更を反映） | `u64` 集計、`Cursor` による主鎖探索、全値型の更新を実現する。原案の「ループごとに1変数、継続時の末尾代入が1回」は旧構文の検査に限定する。新構文では更新しない経路、複数変数、複数回の代入を許す |
 | [#53](https://github.com/ytakano/effect_stm/issues/53)（方針変更を反映） | 非共有の可変状態の宣言を統一する。原案は `let mut q = Queue::<u32, N>::new();` などを追加して `local` も残す。今回の案は **`local` に統一**し、容器用の `new()` 構文は追加しない。既存の `local` はそのまま利用できる |
 | [#46](https://github.com/ytakano/effect_stm/issues/46)・[#47](https://github.com/ytakano/effect_stm/issues/47) | #46 では、LV9 の試行専用配列と共有 Deque・Queue の要素を[配列値を介して相互にコピーする](shared_container_arrays.md#11-local-配列と配列値の相互変換)。共有要素の添字と部分更新は #47 で扱う |
@@ -31,7 +31,7 @@ LV8 で両 Issue の変更後の条件を判定する。LV9 は両 Issue から�
 | 統一 LV8 | shared の可変宣言は `local` に一本化する。`let` は不変の束縛として残す。動的反復は `Repeat` だけで表現する |
 | 最終版 LV9 | 配列・Queue・Stack・Vec にも既存の参照を含まない値型を認める。容量、初期化、操作、復元の対象を型ごとに確定する |
 
-以下は最終版の DSL の例。現行コンパイラで実行できる例は[利用ガイド](../docs/shared.md)にある。
+以下は最終版の DSL の例。現行コンパイラで実行できる例は[利用ガイド](../docs/user/shared.md)にある。
 
 ### 2.1 主鎖の探索と集計
 
@@ -203,7 +203,7 @@ let answer = or_else({
 `queue: Queue<Cursor, 1024>` は3,074語で、両者の合計は11,266語となる。
 列挙型や構造体の既定値をゼロ埋めから推測しない。
 
-- [現行の操作](../docs/shared.md#試行だけに使う作業領域)の引数・結果のうち要素だけを `T` に置き換える。
+- [現行の操作](../docs/user/transactions.md#試行だけに使う作業領域)の引数・結果のうち要素だけを `T` に置き換える。
   長さと添字は `u32` のまま。`Vec` の添字は現在長、配列の添字は N 未満とする。
   `Full`、`Empty`、`Stm(Fault::OutOfBounds)`、残件時の `Limit` を区別する。
 - [実行時の容器](../crates/stm/src/containers/local.rs)は要素番号から検査付きで語位置を求める。
@@ -233,7 +233,7 @@ let answer = or_else({
   同時に有効な分岐の H の合計の最大を含める。動的反復回数を一時語数に掛けない。
 - 外側・内側の上限を I、J、ループ外・外側固有・内側1回の費用を E、B、C とすると、
   1試行の本体は上記の転送・分岐費用込みで O(E + I(B + JC))。最大 A 試行なら1要求はその A 倍以内。
-  待機と区画追加による再投入上限 U、G も含める場合は[最大 A(1+U+G) 試行](../docs/shared.md#資源の見積もり)で見積もる。
+  待機と区画追加による再投入上限 U、G も含める場合は[最大 A(1+U+G) 試行](../docs/user/resource_limits.md#資源の見積もり)で見積もる。
   N セルの共有ストアに局所変数用のセルは増えない。ログ容量 R、W の探索・再検証や CAS はバックエンド別に数える。
   Global Lock では試行内の初期化・退避もロック保持時間に含まれる。
 - P ワーカー、モジュール内の最大 `LOCAL_WORDS` を M とすると、作業配列は合計 `4PM` バイト。
@@ -294,5 +294,5 @@ LV8 は構文上の破壊的変更として告知し、旧宣言へのエラー�
   LV9 では要素幅と容量を変えて初期化と操作の時間を分ける。理論上限、実測値、未測定箇所を区別して記録する。
 - ターゲット側に影響する段階で `x86_64-unknown-none` と `aarch64-unknown-none` の該当構成を確認する。
   検査は[第9.3節](rust_stm_implementation_plan.md#93-ciと測定のコマンド仕様)から選び、
-  長時間の網羅探索は明示依頼時に限る。完了時に [docs/shared.md](../docs/shared.md) と検証記録から
+  長時間の網羅探索は明示依頼時に限る。完了時に [docs/shared.md](../docs/user/shared.md) と検証記録から
   新しい構文、移行例、最終的な制約と測定条件をたどれるようにする。

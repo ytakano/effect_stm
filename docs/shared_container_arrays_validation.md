@@ -1,6 +1,6 @@
 # 共有 Deque・Queue の配列値の検証記録
 
-[#46 の仕様](../plan/shared_container_arrays.md)と[利用例](shared.md#配列をまとめてキューに渡す)に対応する。
+[#46 の仕様](../plan/shared_container_arrays.md)と[利用例](user/containers.md#配列をまとめてキューに渡す)に対応する。
 配列1件の符号化幅は最大4,096語（16 KiB）。`u8`・`u16` も各1語で、
 それぞれ最大4,096要素（データ量4 KiB・8 KiB）になる。コンテナ全体の容量は別に指定する。
 

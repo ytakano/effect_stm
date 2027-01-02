@@ -1,7 +1,7 @@
 # 非同期タスクからの要求委譲
 
 同じストアを使うタスクが競合したときに、残りの試行を別のワーカーに渡せます。
-[同期版](../crates/stm-delegation/README.md)と同じく、まず自分で実行します。
+[同期版](../../crates/stm-delegation/README.md)と同じく、まず自分で実行します。
 委譲が成立すると、依頼したタスクは返信が届くまで実行権を返します。
 担当者は自分の要求と引き受けた要求をそれぞれ独立に確定します。
 
@@ -142,8 +142,8 @@ async fn main() {
   条件登録直後の再確認も1回分です。返信待ちの再 poll は再投入に含めません。
 - 自動拡張では `AsyncGrowthStatus::Complete` の場合も `user.error` と最後の取引結果を確認します。
   `ResubmissionLimit` は拡張用の再投入上限、`Failure(status)` は管理失敗です。
-  公開や取消しが失敗したら返された権利を使って[回復](shared.md#ホストでの拡張と回復)してください。
-  [実行例と境界試験](../crates/stm-conformance/tests/async_growth.rs)では区画追加後の休止と復旧を確認できます。
+  公開や取消しが失敗したら返された権利を使って[回復](growth.md#ホストでの拡張と回復)してください。
+  [実行例と境界試験](../../crates/stm-conformance/tests/async_growth.rs)では区画追加後の休止と復旧を確認できます。
 - `user_counts` と `management_counts` は各処理の試行数・競合数を u128 で集計します。
   `user.stats` は全要求の試行数・競合数を u64 で飽和させ、条件待ちに伴う再投入・休止・起床を記録します。
   `resubmissions` は拡張に伴う再投入だけを数えます。
@@ -166,5 +166,5 @@ async fn main() {
 `no_std` では64ビット atomic、アロケータと `delegation` feature が必要です。
 `db.with_waiters(&conditions)` とは別に、ビルダーの `reply_port(&replies)` に
 `max_delegates` 枠以上の専用ポートを渡します。非同期版に `yield_hook` は不要です。
-[Awkernel の接続手順](../ports/awkernel/README.md#非同期の要求委譲)と
-[設計・検証記録](../plan/async_delegation.md)を参照してください。
+[Awkernel の接続手順](../../ports/awkernel/README.md#非同期の要求委譲)と
+[委譲の契約と検査](../spec/delegation/README.md)を参照してください。

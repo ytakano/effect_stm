@@ -1,9 +1,9 @@
 # 共有状態 DSL の設計と移行計画
 
 **共有状態 DSL の実装と検証（SH1〜SH7）を完了した。**
-[利用ガイド](../docs/shared.md)に標準 API と移行例、[検証記録](../docs/shared_validation.md)に
+[利用ガイド](../docs/user/shared.md)に標準 API と移行例、[検証記録](../docs/shared_validation.md)に
 受入条件ごとの確認内容、資源差と未検証範囲をまとめた。低レベルの指定には
-[型付き Layout](../docs/typed_layout.md)と[コンテナ](transactional_containers.md)を参照する。
+[型付き Layout](../docs/user/advanced/typed_layout.md)と[コンテナ](transactional_containers.md)を参照する。
 続いて[小幅整数](dsl_small_integers.md)、[比較](dsl_comparison.md)、[浮動小数点](dsl_floating_point.md)を実装した。
 順序とブランチは[実装計画 第9.2節](rust_stm_implementation_plan.md#dsl-の値型拡張とマージ手順)を参照。
 
@@ -285,8 +285,8 @@ pub transaction register(value: u64) -> u32 {
   生成器やプログラムの異なる結果を同じ比較組に含めない。
 - **移植と利用者向け文書**　`ports/baremetal` と `ports/awkernel` では固定容量の標準 API を使い、
   ワークスペースと分けてビルドする。README、実装計画第2節、各クレートの利用例、移植例を新 API に合わせる。
-  `docs/shared.md` に最小構成、送金、実行時初期化、コンテナの合成、拡張と回復、状態回収、失敗理由、
-  資源の見積もりと移行表を掲載する。既存の[型付き Layout ガイド](../docs/typed_layout.md)は
+  `docs/user/shared.md` に最小構成、送金、実行時初期化、コンテナの合成、拡張と回復、状態回収、失敗理由、
+  資源の見積もりと移行表を掲載する。既存の[型付き Layout ガイド](../docs/user/advanced/typed_layout.md)は
   `explicit-layout` 利用者向けに整理する。履歴資料と過去の実測記録は当時の条件を残す。
 
 ## 6. 実装順と受入条件

@@ -1,7 +1,7 @@
 # 取引を解析して同時に書き込むセルの版をまとめる
 
 **固定長と拡張可能な `pub shared` で、全ての更新経路を調べてから版を共有する。**
-[利用方法](../docs/shared.md#一緒に書き込むセルで版を共有する)と
+[利用方法](../docs/user/shared.md#一緒に書き込むセルで版を共有する)と
 [実行例](../crates/effect-stm/examples/version_groups.rs)を用意した。
 `effect-stm` は64ビット版での自動推論を既定とし、`new_ungrouped()` または
 `builder().without_version_groups()` でセル別の版に戻せる。取引には注釈を付けず、呼出し側で添字の関係を保証する必要もない。

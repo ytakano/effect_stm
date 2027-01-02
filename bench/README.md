@@ -57,7 +57,7 @@ I19・I20 の[計時の比較と検査](evaluation/clock.md)には `stm-bench co
 [拡張4負荷](smoke-extended-32.toml)を測る場合は `--features version32` で両幅を組み込む。
 G05 では `collect` と `approve` の両方に `--version32` を指定する。
 方式名は共通で、`version_bits` と診断の有無から実行型を決める。両幅を比較するときは
-[専用の G05 手順と資源記録](../docs/version_width.md)に従う。
+[専用の G05 手順と資源記録](../docs/user/advanced/version_width.md)に従う。
 
 `build.version64` と `build.version32` はビルドの対応、`config.version_bits` は選択幅を表す。64ビット設定の実行 ID は
 `v64-` で始まる。`schedule.backends` に実行型の `measured_id`、適用した幅 `backend_version_bits`、

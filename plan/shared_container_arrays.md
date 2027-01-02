@@ -3,7 +3,7 @@
 [Issue #46](https://github.com/ytakano/effect_stm/issues/46) では `[T; L]` を一つの値として扱う。
 固定容量では既存のリング、拡張時は既存の区画プールを使う。**幅の大きな配列は1ノードに1個だけ置き、
 区画内のノード数も語数から決める**。これにより最初の push のためにグラフ全体の連続領域を確保せずに済む。
-実装済み。関連する[利用例](../docs/shared.md#配列をまとめてキューに渡す)と[検証記録](../docs/shared_container_arrays_validation.md)を参照。
+実装済み。関連する[利用例](../docs/user/containers.md#配列をまとめてキューに渡す)と[検証記録](../docs/shared_container_arrays_validation.md)を参照。
 
 ## 1. 利用例と範囲
 

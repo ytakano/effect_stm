@@ -123,7 +123,7 @@ done
 ## 非同期の要求委譲
 
 `delegation` feature を指定すると、`asynchronous::jobs` の2キューと
-[所有型の AsyncRuntime](../../docs/async_delegation.md) を利用できます。
+[所有型の AsyncRuntime](../../docs/user/async_delegation.md) を利用できます。
 64ビット atomic とアロケータを使います。タスク生成時にはストアを所有する
 ランタイムを `alloc::sync::Arc` で共有し、各タスクの中でワーカーを登録します。
 

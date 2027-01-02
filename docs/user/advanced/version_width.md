@@ -1,6 +1,6 @@
 # 版幅の選択と比較
 
-[バックエンドの型](../crates/stm-backends/README.md#版幅を型で選ぶ)でストアごとに管理語の幅を固定する。
+[バックエンドの型](../../../crates/stm-backends/README.md#版幅を型で選ぶ)でストアごとに管理語の幅を固定する。
 既定は64ビット。固定長・区画版とも、共有値は1セル32ビット、メモリ順序は `SeqCst`。
 [保守](rebase.md)でも同じ幅のまま全利用者を停止する。測定中は保守しない。
 
@@ -10,11 +10,11 @@
   旧32ビット型のレイアウトや上限が必要なら、`version32` を有効にして
   `effect_stm::backends::{SsStm32, Tl232}` などを使う。TL2 は別途 `tl2` を選択する。
 - `effect-stm` で32ビット版だけを使う場合は `default-features = false, features = ["ss-pair-ro", "version32"]`。
-  [従来の探索](../crates/effect-stm/README.md#セル別-ss-stm-のログ探索)には `ss-stm` を選べる。
+  [従来の探索](../../../crates/effect-stm/README.md#セル別-ss-stm-のログ探索)には `ss-stm` を選べる。
   版幅を指定せず方式だけを選ぶ場合は64ビットになる。別の依存が32ビットを要求する構成では、
   通常名を使う側も `version64` を明示すると両幅が有効になる。型名ごとの幅は変わらない。
 - 64ビット版は64ビット atomic を必要とする。32ビット版の固定容量ストアでは32ビット atomic で動作する。
-  [M55 の独立した起動例](../ports/baremetal/boards/README.md)では単一コア・特権実行時に限り、
+  [M55 の独立した起動例](../../../ports/baremetal/boards/README.md)では単一コア・特権実行時に限り、
   既定機能を無効にし `version64,emulated-atomic64` と最終バイナリの割り込み禁止による補完を選べる。
   `alloc`、`delegation`、`std`、`version-groups` はネイティブの64ビット atomic を必要とする。
 - 版幅が変わるとストア、作業領域、区画の型やサイズ、`Backend::ID` が変わる。
@@ -32,10 +32,10 @@ x86_64 Linux、rustc 1.99.1、release ビルドで両幅を実測した。単位
 | SS-STM の `Scratch<16,16>` | 656 | 912 |
 | TL2 の送金用 `Context<16,8>` | 400 | 592 |
 
-[SS-STM の計測例](../bench/ss-stm/README.md)では、`small` のスタック使用量は両幅とも
+[SS-STM の計測例](../../../bench/ss-stm/README.md)では、`small` のスタック使用量は両幅とも
 直接実行で424バイト、`worker_run` で968バイトだった。これは特定の実行経路の観測値であり、
 大容量のログを初期化する場合も含めた上限は別途確認する。
-[TL2 の型サイズ](../bench/evaluation/resources/README.md)は `layout.csv` で確認できる。
+[TL2 の型サイズ](../../../bench/evaluation/resources/README.md)は `layout.csv` で確認できる。
 
 版幅は型で決まり、1試行中のログ走査、再検証、CAS の回数は幅選択によって増えない。
 セル数 N、ログ容量 R・W、ワーカー数 P に対し、固定長ストアは O(N)、作業領域の合計は
@@ -43,7 +43,7 @@ O(P(R+W+1)) のままである。1試行の処理量の上限を T、試行上�
 
 ## 同じ実行ファイルでの短縮試験
 
-[通常の収集・判定手順](../bench/README.md#証跡の収集と判定)に従い、両ビルドで別々に証跡を確認する。
+[通常の収集・判定手順](../../../bench/README.md#証跡の収集と判定)に従い、両ビルドで別々に証跡を確認する。
 `--version32` 付きでは通常版が標準13型と拡張各5型の処理率・遅延の計66経路、
 診断版が標準と拡張各5型の計25経路になる。Global Lock は両幅共通である。
 
@@ -85,7 +85,7 @@ done
 
 両幅とも通常版が120・280・96行、診断版が120・96行で、全組の検査と集計に成功することを確認する。
 DCTL・DCOTL のある設定では `writer_id_bits` も版幅に合わせる。
-この2方式の比較には版と ID の両方の変更が含まれる。[ID 単独の比較](../bench/exhaustion/README.md)では版幅を64に固定する。
+この2方式の比較には版と ID の両方の変更が含まれる。[ID 単独の比較](../../../bench/exhaustion/README.md)では版幅を64に固定する。
 形式8では両側で各型の実幅を検査し、`version_bits`・`writer_id_bits` 以外の設定、配置（周波数標本を除く）、ビルドと G05 の記録をそろえる。
 比較スクリプトは両方を再検査し、全予定行が各出力先にそろう場合だけ比較する。親から行を継承した部分再測定は拒否する。
 同じ方式、負荷、モード、ワーカー数、試行上限、seed と実行順で、入力とプログラムを照合する。
@@ -113,7 +113,7 @@ cargo +stable run --locked --release -p stm-conformance --features version32 --e
 | Multiverse | 32804 / 65608 | 4 / 8 | 32 / 64 | 4 / 8 | 536 / 600 | 552 / 616 | 32 / 40 |
 
 Scratch と Tx の整列はすべて8。1区画 M セルの配列にはパディング込みのセルサイズを M 倍して使う。
-例えば DCTL の64ビット型では M=64 で1536バイト。表・世代履歴・予約分は[所有者の予算](../crates/stm-host/README.md#型付きリストのメモリ費用)に別途含める。
+例えば DCTL の64ビット型では M=64 で1536バイト。表・世代履歴・予約分は[所有者の予算](../../../crates/stm-host/README.md#型付きリストのメモリ費用)に別途含める。
 `geometry.scratch` は1個分。通常版はワーカーごとに1個、診断版はカウンタ付きのものを
 bank で3個、ring と list8 で2個、bit-flip と array-sum8 で1個ずつ保持する。
 
@@ -158,6 +158,6 @@ bank で3個、ring と list8 で2個、bit-flip と array-sum8 で1個ずつ保
 
 両幅の理論上限は同じ。1試行の共通探索は読取り r 回、書込み w 回で O(r(R+W)+wW)。
 固定長の CAS 回数は TL2 が W+1、NOrec が2、DCTL 系が W+2、2PLSF が6+5W、Multiverse が9以下。
-[方式別の検証・ロック範囲](../crates/stm-backends/README.md)と区画表の借用・解放の回数も維持する。
+[方式別の検証・ロック範囲](../../../crates/stm-backends/README.md)と区画表の借用・解放の回数も維持する。
 1試行の上限を T とすると最大 A 試行の1要求は O(AT)、固定長の共有領域は O(N)、
 P ワーカーの作業領域は O(P(R+W+1))。保守時の走査と停止待ちは[別に数える](rebase.md#対応と費用)。

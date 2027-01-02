@@ -3,7 +3,7 @@
 [Issue #48](https://github.com/ytakano/effect_stm/issues/48) の設計案。調査対象は
 [`07bcc63`](https://github.com/ytakano/effect_stm/tree/07bcc63a341a75c45c684a238e3d5c940042b5fb)。
 段階9までの実装と第9節の比較を完了した。以下は設計時の検討と受入条件を残した記録である。
-現在の API と制限は[利用手順](../docs/ss_growing_logs.md)、実装上の選択と試験範囲は
+現在の API と制限は[利用手順](../docs/user/advanced/ss_growing_logs.md)、実装上の選択と試験範囲は
 [検証記録](../docs/ss_growing_logs_validation.md)、処理率・遅延・メモリは
 [短縮比較](../docs/ss_growing_logs_bench.md)を参照。
 
@@ -25,7 +25,7 @@
 - Issue の 40,000,016 B は別リビジョンの arm64 で仮定した容量の型サイズである。
   32ワーカーすべてがその上限まで拡張して保持すれば、ログ本体だけで約1.28 GB を使い、さらに管理領域が要る。
   長い取引の頻度と、それを経験するワーカー数を分けて評価する。
-- 対象はワーカーの読取・書込ログ。共有セル、区画の管理用ログ、[ローカル作業領域](../docs/shared.md#試行だけに使う作業領域)、
+- 対象はワーカーの読取・書込ログ。共有セル、区画の管理用ログ、[ローカル作業領域](../docs/user/transactions.md#試行だけに使う作業領域)、
   [分岐退避](or_else.md)、ストア構築時の配列は別に見積もる。DSL の反復上限、命令予算、
   静的なログ上限、プログラムハッシュを変えない。
 

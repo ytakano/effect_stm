@@ -1,7 +1,7 @@
 # shared DSL の世代付き参照と明示的な解放（#54）
 
 [Issue #54](https://github.com/ytakano/effect_stm/issues/54) の実装仕様。
-[利用ガイド](../docs/shared.md#共有ノードの確保と解放)と[検証記録](../docs/shared_node_references_validation.md)を参照。
+[利用ガイド](../docs/user/containers.md#共有ノードの確保と解放)と[検証記録](../docs/shared_node_references_validation.md)を参照。
 [共有状態 DSL](shared.md) に固定容量の型付き Pool を追加する。
 **各ノードに入辺数を持たせ、辺を張り替える取引がその数も更新する。**
 `free` はその時点で入辺が0本の場合に限って成功する。入辺を探すために他のノードを走査する必要がない。
@@ -149,7 +149,7 @@ L を容量、C を要素の符号化語数、F を参照フィールド数、H 
 
 いずれも通常の失敗として伝える。入辺が残る場合に待機や競合再試行を行わない。
 公開の [Failure](../crates/stm/src/containers/mod.rs) は網羅可能な列挙型なので、
-新しいケースを追加すると全ケースを列挙している Rust 利用側には修正が要る。[移行手順](../docs/shared.md#明示レイアウトからの移行)を参照。
+新しいケースを追加すると全ケースを列挙している Rust 利用側には修正が要る。[移行手順](../docs/user/shared.md#明示レイアウトからの移行)を参照。
 低レベル DSL の `Fault` と `free` の契約は維持する。
 
 ## 4. 並行実行と中止

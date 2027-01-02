@@ -6,7 +6,7 @@
 
 ## 共有状態の照合
 
-[標準 API](../../docs/shared.md) は同じ宣言を `stm_compiler::containers::compile` で再構築し、
+[標準 API](../../docs/user/shared.md) は同じ宣言を `stm_compiler::containers::compile` で再構築し、
 [containers::Model](src/containers.rs) に宣言順の型付き初期値を `with_initial` で渡す。
 コンテナは空から始め、`publish` で公開区画数を反映する。取引中は論理値の複製を更新し、成功時にだけ確定する。
 [生成コードとの照合](../stm-conformance/tests/shared_model.rs)は両方の命令予算経路で同じ入力を使う。
@@ -34,7 +34,7 @@ Indexed の番号配列、Bitmap と HierarchicalBitmap の各段は区画末尾
 [位置の計算](src/pool.rs) は生成器やホストの配置関数を使わず、各語が表す先頭ノードから
 所属区画を求める。予約済みの帯の幅は最大容量から、参照可能な番号とビットは実行中に読んだ公開数から求める。
 未使用の帯も最大スロットの検査に含める。
-[参照フィールド](../../plan/node_references.md)を含むノードの幅を C 語とすると、状態を加えた幅は 1+C 語。
+[参照フィールド](../../docs/spec/containers/README.md)を含むノードの幅を C 語とすると、状態を加えた幅は 1+C 語。
 FreeList と WorkerFreeList は空きノードの最終語を次の空き番号に使う。
 
 試行を再開するたびに空き数の初回観測値と候補を取り直す。空き0での確保失敗では

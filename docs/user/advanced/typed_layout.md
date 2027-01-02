@@ -1,6 +1,6 @@
 # 型付き Layout の使い方
 
-通常の値・配列・コンテナは [`pub shared` の利用ガイド](shared.md)を参照。
+通常の値・配列・コンテナは [`pub shared` の利用ガイド](../shared.md)を参照。
 このページは、領域ハンドル、ノードの参照や空き管理方式を明示する `explicit-layout` 用のガイドである。
 
 取引を定義する `stm_module!` と同じモジュールの `Stm::<B>::with_layout` に初期値を渡す。
@@ -112,21 +112,21 @@ fn main() -> Result<(), Error> {
   同じモジュールの検証済みの純粋な補助関数。補助関数は引数と結果が `u32` で、
   ループや別の呼出しを含まない直線的な計算に限る。
 
-[入れ子と早期終了の実例](../crates/stm-workloads/src/long.rs)、
-[上限の計算法](../plan/long_transactions.md)、[検証結果](long_transactions_validation.md)を参照。
+[入れ子と早期終了の実例](../../../crates/stm-workloads/src/long.rs)、
+[反復と命令予算](../../spec/dsl/README.md)、[検証結果](../../long_transactions_validation.md)を参照。
 
 ## 小幅整数の領域
 
-`Fixed` の要素、Arena・Pool の値フィールドでも[標準 API と同じ整数型](shared.md#816ビット整数)を使える。
+`Fixed` の要素、Arena・Pool の値フィールドでも[標準 API と同じ整数型](../shared.md#816ビット整数)を使える。
 `i8` と `u8` は下位8ビット、`i16` と `u16` は下位16ビットだけを使い、1値を1セルに置く。
 通常 TIR のノードでは全語の読取後に未使用の上位ビットを検査する。不正な語は `OutOfBounds` になる。
 `pub store` の取引でも整数の検査付き変換、シフト、ビット演算を使える。
-[固定領域、Arena、Pool の取引例](../crates/stm-conformance/tests/differential/small_dsl.rs)を参照。
+[固定領域、Arena、Pool の取引例](../../../crates/stm-conformance/tests/differential/small_dsl.rs)を参照。
 
 ## 浮動小数点を格納する
 
 `Fixed`、`Arena`、`Pool`、`SegmentedPool` の要素や、各要素のフィールドに
-[`f32` と `f64`](shared.md#浮動小数点) を使える。固定長・区画版とも確保直後の値は +0 である。
+[`f32` と `f64`](../shared.md#浮動小数点) を使える。固定長・区画版とも確保直後の値は +0 である。
 `f64` の1要素は下位32ビット、上位32ビットの順に2セルを占める。
 添字は要素単位で、片方の語を `Var<u32>` として取り出せない。
 
@@ -163,7 +163,7 @@ fn main() -> Result<(), effect_stm::Error> {
 
 `pub store` では `Var<f32>` と `Var<f64>` も使える。列の要素と TreeMap の値には浮動小数点を含む値を置ける。
 TreeMap と TreeSet のキーには全順序が必要である。
-[配置ごとの検証と実行環境](floating_point_validation.md)も参照。
+[配置ごとの検証と実行環境](../../floating_point_validation.md)も参照。
 
 ## 値の比較
 
@@ -182,11 +182,11 @@ TreeMap と TreeSet のキーには全順序が必要である。
 | コンテナの `SymbolId`、`FixedStr<N>` | 同一辞書の登録順、同一容量の UTF-8 バイト列順 | 可 |
 | 参照、参照を含むノード、単位型 | 比較不可。参照の同一性には `same_ref` 等の専用操作を使う | 不可 |
 
-[入れ子の例](../crates/stm-conformance/tests/differential/comparison_dsl.rs)では Fixed の要素を
+[入れ子の例](../../../crates/stm-conformance/tests/differential/comparison_dsl.rs)では Fixed の要素を
 そのまま比較する。初期化式の順序や未使用領域を判定に使わない。
 宣言順を変えるとキーの順序やタグも変わり得るため、旧データを論理値に戻してから移行し、木を再構築する。
 汎用コードで `T: Codec` に暗黙に要求していた比較の境界は、等値なら `+ PartialEq`、木のキーなら
-`+ Ord` と明記する。[標準 API の比較と移行方法](shared.md#比較と木のキー)も参照。
+`+ Ord` と明記する。[標準 API の比較と移行方法](../shared.md#比較と木のキー)も参照。
 
 ## 構造体をまとめて更新する
 
@@ -234,7 +234,7 @@ fn main() -> Result<(), Error> {
 ```
 
 この例では1口座に3語を使う。ログの上限は語数で指定する。格納語を `Var<u32>` として取り出す操作はない。
-複数の固定長領域を使う例は [ring](../crates/stm-workloads/src/ring.rs) を参照。
+複数の固定長領域を使う例は [ring](../../../crates/stm-workloads/src/ring.rs) を参照。
 
 ## Arena のルートとリンク
 
@@ -264,7 +264,7 @@ fn main() -> Result<(), effect_stm::Error> {
 ## 固定長 Pool
 
 ノードを取引内で確保・解放するには `Pool<L, T, M>` を使う。長さ L と管理方式 M は配置に含める。
-[Single](../crates/stm-workloads/src/pools.rs) は `Pool<1, Node, FreeList>` を持つ。
+[Single](../../../crates/stm-workloads/src/pools.rs) は `Pool<1, Node, FreeList>` を持つ。
 満杯時の `WouldBlock` でノードは増えず、解放後は再び確保できる。
 
 ```rust
@@ -288,7 +288,7 @@ fn main() -> Result<(), Error> {
 
 ## 区画版 Pool と明示的な自動拡張
 
-[seglist::List](../crates/stm-workloads/src/seglist.rs) には `SegmentedPool<2, 1, Node, FreeList>` がある。
+[seglist::List](../../../crates/stm-workloads/src/seglist.rs) には `SegmentedPool<2, 1, Node, FreeList>` がある。
 最大2区画、各1ノードで、最初は0区画とする。`requirements` で構築前に共有予算を見積もる。
 通常の `run` は区画を追加しない。`run_with_growth` は束縛した取引を実行し、実際の確保で不足した場合にだけ
 取引外で再確認、予約、準備、公開を行う。別のワーカーが空きを戻していれば追加を省く。
@@ -325,12 +325,12 @@ fn main() {
 `Complete` でも利用者の取引が中止された可能性があるので `user.result` を確認する。
 上の例は単独実行での成功経路を検査する。運用時は公開失敗で返る `prepared` を再公開または取り消し、
 取消しが完了しなければ `pending` を保管する。管理操作、再開方法、上限の詳細は
-[ホスト側の手順](../crates/stm-host/README.md#空き不足からの拡張と再投入) を参照。
+[ホスト側の手順](../../../crates/stm-host/README.md#空き不足からの拡張と再投入) を参照。
 
 ## 旧 API からの移行
 
 以下は生のセル位置を使っていたコードを `explicit-layout` に移す場合の対応表である。
-標準 API に移る場合は [共有状態の宣言と移行例](shared.md)を参照。
+標準 API に移る場合は [共有状態の宣言と移行例](../shared.md)を参照。
 
 | 旧 API | 移行先 |
 |---|---|
@@ -347,4 +347,4 @@ fn main() {
 区画版で固定部があるときは `Result<…Values, GrowthError>` で回収する。Pool 内部の管理語は含まない。
 Pool だけの配置では DSL の取引で内容を読む。
 
-[実装計画と受入条件](../plan/typed_layout.md) ・ [検証結果](typed_layout_validation.md)
+[配置と参照の仕様](../../spec/containers/README.md) ・ [検証結果](../../typed_layout_validation.md)

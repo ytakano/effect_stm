@@ -7,7 +7,7 @@
 
 ## 実行例
 
-[最小構成](shared.md#最小構成)の依存関係で、以下を `src/main.rs` として実行できる。
+[最小構成](getting-started.md#最小構成)の依存関係で、以下を `src/main.rs` として実行できる。
 試行上限を1にしても、緊急用が空なら通常用の仕事を取り出せる。
 
 ```rust
@@ -96,7 +96,7 @@ fn main() {
 仮書込みの読戻しや区画表の開始時検査だけでは待てず、`EmptyReadSet` になる。
 切替自体は試行数、競合数、`WaitStats::retries`、再投入数を増やさない。
 
-[試行内の値変数](shared.md#反復間で値を引き継ぐ)は、両枝のどちらかで変更し得るものだけを退避する。
+[試行内の値変数](transactions.md#反復間で値を引き継ぐ)は、両枝のどちらかで変更し得るものだけを退避する。
 フィールドの更新でも変数全体を保存する。対象が合計 H 語なら入口で保存と最大2回の復元のために
 3H を課金する。試行専用の配列・容器を持つ取引では、補助関数を介しても `or_else` は使えない。
 
@@ -104,5 +104,5 @@ fn main() {
 生成された取引の `K`、`READ_BOUND`、`WRITE_BOUND` と、退避領域を含む `TEMP_WORDS` を確認する。
 既定の `Context<B>` はモジュール内の全取引を実行できる容量を取る。
 固定長・区画版の全7方式で利用できる。外部方式では選択式を使う取引の試行型に
-[`BranchWrites`](../crates/stm-spi/src/attempt_log.rs) が必要になる。
-[仕様と上限の計算](../plan/or_else.md)、[検証と測定結果](or_else_validation.md)も参照。
+[`BranchWrites`](../../crates/stm-spi/src/attempt_log.rs) が必要になる。
+[仕様と上限の計算](../spec/waiting/README.md)、[検証と測定結果](../or_else_validation.md)も参照。

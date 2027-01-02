@@ -43,16 +43,16 @@ fn main() -> Result<(), Failure> {
 
 | 必要なこと | 使う API |
 |---|---|
-| 初期値を実行時に渡す | [`with_initial` と `Initial`](../../docs/shared.md#送金と実行時初期化) |
-| 試行回数や命令予算を制限する | [`db.worker_with(policy)`](../../docs/shared.md#試行上限の変更と実行結果の確認) |
-| 試行回数や競合理由を調べる | [`bind` と `run` の返すレポート](../../docs/shared.md#試行上限の変更と実行結果の確認) |
-| ワーカーごとに読取・書込ログを拡張する | [`builder().log_growth::<R, W>(limits)`](../../docs/ss_growing_logs.md) |
-| コンテナを動的に拡げる | [`#[growable]` と `new()`](../../docs/shared.md#ホストでの拡張と回復) |
-| 条件の成立を待つ | [`builder().waiters(n).build()` と `worker.wait()` または `worker.wait_async()`](../../docs/retry.md) |
-| 競合時に要求を委譲する | [`builder().delegation(n).build()`](../../docs/async_delegation.md) |
+| 初期値を実行時に渡す | [`with_initial` と `Initial`](../../docs/user/shared.md#送金と実行時初期化) |
+| 試行回数や命令予算を制限する | [`db.worker_with(policy)`](../../docs/user/transactions.md#試行上限の変更と実行結果の確認) |
+| 試行回数や競合理由を調べる | [`bind` と `run` の返すレポート](../../docs/user/transactions.md#試行上限の変更と実行結果の確認) |
+| ワーカーごとに読取・書込ログを拡張する | [`builder().log_growth::<R, W>(limits)`](../../docs/user/advanced/ss_growing_logs.md) |
+| コンテナを動的に拡げる | [`#[growable]` と `new()`](../../docs/user/growth.md#ホストでの拡張と回復) |
+| 条件の成立を待つ | [`builder().waiters(n).build()` と `worker.wait()` または `worker.wait_async()`](../../docs/user/retry.md) |
+| 競合時に要求を委譲する | [`builder().delegation(n).build()`](../../docs/user/async_delegation.md) |
 
 既定の SS-STM では、動的拡張に `alloc`、条件待ちと委譲に `std` を使います。
-設定は[組み合わせられます](../../docs/async_delegation.md#ワーカーで拡張と待機と委譲を組み合わせる)。
+設定は[組み合わせられます](../../docs/user/async_delegation.md#ワーカーで拡張と待機と委譲を組み合わせる)。
 動的拡張か委譲を使うときは `db.worker()?` で作成します。
 これらの追加機能を使う場合、構築エラーは `client::SetupError`、取引のエラーは `client::ExecutionError` です。
 
@@ -123,7 +123,7 @@ Cargo が他の依存元の feature を統合すると、短縮が再び有効�
   ノードの確保や解放で複数の管理用セルに触れる場合は、各セルの読書きを記録します。
 - `std` で待機や委譲を有効にしても同じ取引を使えます。読取り専用の取引や、条件分岐で
   書込みをしなかった取引は待機者を起こしません。固定長の選択通知では取引本体が読んだ
-  セルを使います。区画版は[全員に通知](../../docs/retry.md)し、各待機者が条件を再確認します。
+  セルを使います。区画版は[全員に通知](../../docs/user/retry.md)し、各待機者が条件を再確認します。
 - `version-groups` を使う64ビット版では、同じ版を共有する別のセルを区別します。
   読取りの記録と選択通知には実際のセル番号を使い、版の検査とロック取得はグループごとに行います。
   `.without_version_groups()` で版共有を外しても `ss-pair-ro` は使えます。
@@ -135,7 +135,7 @@ Cargo が他の依存元の feature を統合すると、短縮が再び有効�
 ### 版共有の既定値と無効化
 
 64ビット版 SS-STM の `new()`、`with_initial(...)`、`builder()` は既定で
-[一緒に書き込む語の版を共有](../../docs/shared.md#一緒に書き込むセルで版を共有する)します。
+[一緒に書き込む語の版を共有](../../docs/user/shared.md#一緒に書き込むセルで版を共有する)します。
 コンパイラが固定長の共有値と `#[growable]` のノードを調べます。
 共有できる組がないときは従来の `SsStm` を使います。条件待機と委譲でも同じ既定値です。
 
@@ -183,25 +183,25 @@ effect-stm = { path = "../crates/effect-stm", default-features = false, features
 `Stm<B>` と `Context<B>` の方式に `Controlled<SsStm32, BoardIrq>` のような型を指定できます。
 `BoardIrq` はポートが実装する `LocalControl` です。通常の `SsStm32` は制御を追加しません。
 2PLSF の制御には `2plsf` の `TwoPlsfNoWait` または `TwoPlsfNoWait32` を使います。
-[制御の選択と前提](../../ports/baremetal/README.md)と[各方式の保護区間](../../plan/baremetal_execution_control.md)を確認してください。
+[制御の選択と前提](../../ports/baremetal/README.md)と[各方式の保護区間](../../docs/spec/backends/execution_control.md)を確認してください。
 
 ## 実行環境と追加機能
 
 | feature | 利用できる機能 |
 |---|---|
 | `alloc` | `effect_stm::alloc` で区画の追加、回収、動的コンテナを管理 |
-| `std` | `alloc` と `delegation`、[待機ポート](../../docs/retry.md) `effect_stm::host::HostWait` |
-| `delegation` | `alloc` と[同期](../stm-delegation/README.md)・[非同期](../../docs/async_delegation.md)の要求委譲。`no_std` でも `Runtime` と `AsyncRuntime` を利用可能 |
-| `version64`（既定） | [64ビット版管理](../../docs/version_width.md)の標準型と `Wide` 別名 |
+| `std` | `alloc` と `delegation`、[待機ポート](../../docs/user/retry.md) `effect_stm::host::HostWait` |
+| `delegation` | `alloc` と[同期](../stm-delegation/README.md)・[非同期](../../docs/user/async_delegation.md)の要求委譲。`no_std` でも `Runtime` と `AsyncRuntime` を利用可能 |
+| `version64`（既定） | [64ビット版管理](../../docs/user/advanced/version_width.md)の標準型と `Wide` 別名 |
 | `version32` | 32ビット版管理の型を追加 |
 | `emulated-atomic64` | [M55 の特権・単一コア限定の追加構成](../../ports/baremetal/boards/README.md)。固定長の `version64` と最終バイナリでの明示設定が必要 |
 | `version-groups`（既定） | [固定長と拡張ストアの版共有](#版共有の既定値と無効化)。既定の版幅が32ビットのときは明示指定でのみ64ビット版の推論を使用 |
-| `explicit-layout` | [明示レイアウト](../../docs/typed_layout.md) と領域ハンドル |
+| `explicit-layout` | [明示レイアウト](../../docs/user/advanced/typed_layout.md) と領域ハンドル |
 | `free-list`、`indexed`、`bitmap`、`hierarchical-bitmap`、`worker-free-list` | 明示レイアウトの Pool の空き管理方式 |
 
 `alloc`、`std`、`delegation`、`version64`、`version-groups` は64ビット atomic 対応環境向けです。
 `alloc` だけを追加する場合は実行環境のアロケータを使います。既定の SS-STM で
-[`#[growable]` による自動拡張](../../docs/shared.md#ホストでの拡張と回復) を利用できます。
+[`#[growable]` による自動拡張](../../docs/user/growth.md#ホストでの拡張と回復) を利用できます。
 
 ```toml
 effect-stm = { path = "../crates/effect-stm", features = ["alloc"] }
@@ -219,7 +219,7 @@ effect-stm = { path = "../crates/effect-stm", features = ["delegation"] }
 
 ホストで SS-STM の待機と要求委譲を使う場合は `std` を指定します。
 `delegation(n)` を指定したときだけ、ビルダーが委譲用のランタイムを作ります。
-[動的ストアでの委譲例](../../docs/shared.md#動的ストアで要求を委譲する)では `worker.run_with_growth` を使います。
+[動的ストアでの委譲例](../../docs/user/growth.md#動的ストアで要求を委譲する)では `worker.run_with_growth` を使います。
 
 ```toml
 effect-stm = { path = "../crates/effect-stm", features = ["std"] }

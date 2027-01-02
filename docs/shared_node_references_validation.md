@@ -1,6 +1,6 @@
 # 共有ノードの検証記録（#54）
 
-[利用例](shared.md#共有ノードの確保と解放)と[実装仕様](../plan/shared_node_references.md)に対応する。
+[利用例](user/containers.md#共有ノードの確保と解放)と[実装仕様](../plan/shared_node_references.md)に対応する。
 対象は固定容量の `Pool<T,L>` と、その宣言を指す共有ルートと参照欄である。
 
 ## 正しさと失敗時の状態

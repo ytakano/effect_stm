@@ -139,7 +139,7 @@ array-sum8 が18/24。走査数だけから処理時間の内訳は求められ�
 - 実装は `cf691ff3ef7b96a63188926e50ffcef112793445` の `crates`（木 `4e708b53c61e89857b04880b2540d9f4c119664a`）。
   固定長・区画版とも32・64ビット、SeqCst、線形探索、従来の生成規則と予算検査を維持する。
   再検証、時計、再試行、保守の契約に変更はない。候補のパッチは実験用コピーにのみ適用した。
-- Rust 1.99.1 stable、[VW4 の release ビルド](../../docs/version_width.md)。
+- Rust 1.99.1 stable、[VW4 の release ビルド](../../docs/user/advanced/version_width.md)。
   Cargo.lock の SHA-256 は `cf591b1574eba720ac09019c0d675948827cd0edf30cee64c238120bf4ed3752`、
   generator_id は `aea5b32a0e6245c44436986257ad46b55cf7c58129902034faa25c2bb554948d`。
   G05 確認済みの `results/opt/final-wide/stm-bench` と `results/opt/final-diagnostic/stm-bench` を再使用した。

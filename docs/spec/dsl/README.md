@@ -1,6 +1,6 @@
 # DSL とコード生成
 
-[仕様一覧](../README.md) · [共有状態の構文例](../../shared.md) · [明示レイアウト](../../typed_layout.md)
+[仕様一覧](../README.md) · [共有状態の構文例](../../user/shared.md) · [明示レイアウト](../../user/advanced/typed_layout.md)
 
 ## 検証と生成の境界
 

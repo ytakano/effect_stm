@@ -162,7 +162,7 @@ pub transaction sum8(a: Array<8, u32>) -> u32 {
   各領域へのアクセス回数を反復上限まで数え、下記のログ上限を再検証する。
 - `for i in 0..bounded(n, MAX)` は0回を許し、`n > MAX` なら `OutOfBounds` で試行を中止する。
   `if 条件 { break; }` は現在の引継ぎ値と先行する仮書込を保ってその反復を抜ける。
-  入れ子は2段まで。[実行例と予算](../docs/typed_layout.md#長い取引と命令予算)を参照。
+  入れ子は2段まで。[実行例と予算](../docs/user/advanced/typed_layout.md#長い取引と命令予算)を参照。
   `pub shared`、`pub store`、補助関数内の反復は従来の規則を維持する。
 
 ## 4a. 固定長Arenaと参照型

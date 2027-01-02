@@ -2,9 +2,9 @@
 
 アプリケーションでは [`effect-stm` の feature](../effect-stm/README.md#バックエンドを選ぶ) で方式を選ぶ。
 例えば `tl2` で `effect_stm::backends::Tl2` が使える。以下の表は内部クレート `stm-backends` の feature と64ビット版の型を示す。
-[`pub shared`](../../docs/shared.md) から生成された `Stm` に型を渡す。
+[`pub shared`](../../docs/user/shared.md) から生成された `Stm` に型を渡す。
 ストア作成後は同じ方式を使い、各ワーカーが自分の `Context` を使い回す。
-最初の3方式の手順は[実装計画 §5.1〜5.4](../../plan/rust_stm_implementation_plan.md#5-各バックエンドの実装仕様)、
+最初の3方式の手順は[方式別の現行仕様](../../docs/spec/backends/README.md)、
 試験は[履歴検査と再生](../stm-conformance/README.md)、計測は[短縮試験と G05](../../bench/README.md)を参照。
 
 | feature | 型 | 診断用の型 |
@@ -21,8 +21,8 @@
 
 `all-backends` で全方式を選べる。通常の計測では診断用の型を使わない。
 版管理語の幅 b は既定で64ビット。[32ビット版を明示的に選ぶ](#版幅を型で選ぶ)こともできる。
-[方式ごとの上限](../../plan/version_width.md#2-幅をそろえる情報)と
-[実際の配置](../../docs/version_width.md#vw3-の資源記録)も参照。
+[版幅の選択](../../docs/user/advanced/version_width.md)と
+[実際の配置](../../docs/user/advanced/version_width.md#vw3-の資源記録)も参照。
 以下の例は `stm`、`stm-workloads` と、各方式の feature を有効にした `stm-backends` を使用する。
 `stm-workloads` の標準の `bank` と `loops` は1,024セルを持つ。`explicit-layout` は不要。
 最初の例では `dctl-bounded` を使い、作業領域を切り替えた後の再試行を確認する。
@@ -56,10 +56,10 @@ fn main() -> Result<(), Failure> {
 未完了のガードを破棄すると取得済みの資源を解放する。強制終了やガードの意図的なリークからの復旧は保証しない。
 
 全8方式の固定長版と区画版は [`BranchWrites`](../stm-spi/src/attempt_log.rs) に対応する。
-[`or_else`](../../docs/or_else.md) の切替では、整列前の書込ログの値と長さを復元する。
+[`or_else`](../../docs/user/or_else.md) の切替では、整列前の書込ログの値と長さを復元する。
 左の読取記録と検証義務を残し、ロックや参加状態は同じ試行の規則に従う。
 入口の書込数 p に対して保存と各復元は O(1+p)。復元は最大2回で、追加の共有アクセスや CAS はない。
-生成する退避配列の初期化には入口の静的上限分の費用を見込む。[方式別の注意点](../../plan/or_else.md#方式ごとの注意点)も参照。
+生成する退避配列の初期化には入口の静的上限分の費用を見込む。[分岐の復元規則](../../docs/spec/waiting/README.md)も参照。
 
 以下の計算量は理論上の上限で、CPU の停止や OS の待ち時間を含まない。
 各アトミック操作の完了を仮定し、読み書きを一体で行うアトミック操作も1ステップと数える。
@@ -74,7 +74,7 @@ CPU がその操作を実現するために要する命令数や実時間の上�
 
 上表の全8方式の通常型、`SsStmBase` と、Global Lock を除く7方式の診断型が
 [`SegmentedBackend`](../stm-spi/src/segmented.rs) を実装する。
-アロケータと64ビット atomic がある環境では [`#[growable]` と `effect_stm::alloc::Host`](../../docs/shared.md#ホストでの拡張と回復) を使う。
+アロケータと64ビット atomic がある環境では [`#[growable]` と `effect_stm::alloc::Host`](../../docs/user/growth.md#ホストでの拡張と回復) を使う。
 固定部 N₀ セルと、幅 M セルの公開済み K 区画を論理的に連結し、N = N₀ + KM とする。
 区画 j の位置 i はスロット N₀ + jM + i で、読取、重複判定、候補値の観測、ロック順に同じ番号を使う。
 共有時計や登録表を使う方式ではそれらを固定部に1組だけ置き、全領域の操作を一つのログで確定する。
@@ -197,9 +197,9 @@ cargo +stable test --locked -p stm-conformance --test visibility rebase
   途中で失敗すれば元の版で解放する。成功時は値をすべて書き戻してから、各版を2増やして解放する。
 - 同じセルを1要求で何度書いても1コミットで版の増加は2。初期値0から既定で最大 2⁶³−1 回、
   32ビット版では 2³¹−1 回の成功更新が可能。次は `VersionExhausted` で終了し、周回しない。
-  [排他的な `rebase`](../../docs/rebase.md) は全セルのロック解除を確認後、版だけを0に戻す。
+  [排他的な `rebase`](../../docs/user/advanced/rebase.md) は全セルのロック解除を確認後、版だけを0に戻す。
 
-`SsStm` と `SsStm32` は[対象取引](../../plan/ss_stm.md#3-ss-stm-の試行とバックオフ)に限り、
+`SsStm` と `SsStm32` は[対象取引](../../docs/spec/backends/ss_stm.md)に限り、
 実行者の競合履歴から再試行前の待機を決める。最終試行も履歴に数える。
 1試行のログ走査と検証はセル操作 T 回に対して O(T(R+W))、整列は O(W log(W+1))。
 ロック中の CAS は最大 W 回、全ロックの取得後は O(R+W)。1要求の追加スピンは最大 64(A−1) 回。
@@ -219,7 +219,7 @@ cargo +stable test --locked -p stm-conformance --test visibility rebase
    仮書込み先の最大セル番号を超えたときに重複探索を省く。分岐の復元時には最大番号も復元する。
 3. `ss-pair-ro` は区画版でも上記の探索を使い、通常探索で見つけた既読セルも元の版で検査する。
    静的な書込み上限が0なら実際の空ログを確認して確定を短縮する。
-   単一読取りと後続の書込みは [実行時の確認](../../plan/ss_stm.md#固定長セル別版のログ探索) を経て短縮する。
+   単一読取りと後続の書込みは [実行時の確認](../../docs/spec/backends/ss_stm.md) を経て短縮する。
    区画表の世代を既に読んでいる場合も、その版を検証してから新しい観測を返す。
 
 診断型では `Backend::scan_details` がログごとの呼出数・調査項目数、実際の位置一致数、
@@ -229,10 +229,10 @@ cargo +stable test --locked -p stm-conformance --test visibility rebase
 
 ### 固定長・区画ストアでの版の共有
 
-`effect-stm` は既定で `version-groups` を有効にし、[共有状態 DSL のコンストラクター](../../docs/shared.md#一緒に書き込むセルで版を共有する)が
+`effect-stm` は既定で `version-groups` を有効にし、[共有状態 DSL のコンストラクター](../../docs/user/shared.md#一緒に書き込むセルで版を共有する)が
 コンパイラの解析結果に応じて `GroupedSsStm<M>` または `SsStm` を選ぶ。いずれも64ビット版。
 `GroupedSsStmWithCounters<M>` では CAS、検証回数、検証とログ探索で調べた項目数を別に取得できる。
-[`ss-pair-ro` を併用](../../plan/ss_stm.md#区画版待機版共有のログ探索)すると、
+[`ss-pair-ro` を併用](../../docs/spec/backends/ss_stm.md)すると、
 単一読取りと後続の書込み、読取り専用確定、論理セルと群の再探索を短縮する。
 版の対応は生成するストア型と初期化で固定し、`rebase` でも変えない。
 区画内では `NODE_HEADS` が1ノード内の相対位置を表す。空なら各語が自身の版を使う。
@@ -245,7 +245,7 @@ cargo +stable test --locked -p stm-conformance --test visibility rebase
 1セルずつ読み書きし、既読の検証、ロック取得、解放は代表ごとに行う。
 既に観測した版を使う場合も、値を読んだ後で最初の版との一致を確認する。
 仮書込み、`or_else` の復元、選択通知、容量判定の単位は論理セルのままである。
-[推論条件、逐次化点と資源上限](../../plan/ss_version_groups.md)も参照。
+[推論条件、逐次化点と資源上限](../../docs/spec/backends/ss_stm.md)も参照。
 
 ## 区画版の SS-STM
 
@@ -791,7 +791,7 @@ cargo +stable test --locked -p stm-backends --no-default-features --features mul
 
 ## 固定長ストアの実行制御
 
-[方式ごとの取得・復元位置と費用](../../plan/baremetal_execution_control.md)に従い、
+[方式ごとの保護区間](../../docs/spec/backends/execution_control.md)に従い、
 `Controlled<B, C>` は固定長ストアの試行にだけガードを保持する。制御の有無で方式 ID は変わらない。
 2PLSF の制御付き経路は `TwoPlsfNoWait`（32ビットは `TwoPlsfNoWait32`）を選ぶ。
 通常の `TwoPlsf` から順位の発行と追加ポーリングを除いた別方式で、ID は `2plsf-no-wait` 系になる。

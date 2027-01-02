@@ -2,7 +2,7 @@
 
 [SH1〜SH7 の受入条件](../plan/shared.md#6-実装順と受入条件)を 2026年12月22日（日本時間）に確認した。
 検証した実装は `3849ae34ce08968b2d6b44e30f1e7b9636c2157a`、移行前の比較元は `1ee9352`。
-以後の SH7 の変更はこの記録と文書の更新である。使い方は[利用ガイド](shared.md)を参照。
+以後の SH7 の変更はこの記録と文書の更新である。使い方は[利用ガイド](user/shared.md)を参照。
 
 標準の送金では、両 API で共有ストアとワーカー別作業領域のサイズ、セルの操作列が一致した。
 一方、戻り値と実行中のスタック使用量は増えた。コンテナの自動ログ容量は、同じモジュールに
@@ -17,7 +17,7 @@
 | SH3 | [固定容量と混在構成](../crates/stm-conformance/tests/shared_model.rs)を[独立した論理モデル](../crates/stm-reference/tests/shared.rs)と照合した。Queue、Deque、List、Map、Set の容量1と N、同時充足、超過、満杯時の置換・重複、木の分割・併合、複合取引の後段失敗を含む。 |
 | SH4 | [区画の拡張と回収](../crates/stm-conformance/tests/shared_storage.rs)で、初期0・上限・超過、両端に空きのあるブロック、固定部と拡張部の空き管理、公開済み区画の境界、予約・公開・取消しの権利、末尾回収・保守・再追加を検査した。通常の `run` で追加せず、空き回復、バイト予算と再投入上限を確認した。 |
 | SH5 | [独立した利用クレート](../crates/stm-conformance/tests/visibility.rs)で標準と明示指定を分離した。方式選択だけでは旧構文・ハンドル・明示配置を利用できず、`explicit-layout` 有効時は別モジュールで両 API を使える。標準5負荷と拡張4負荷の結果は[測定条件の移行](#測定条件の移行)に示す。 |
-| SH6 | [利用ガイド](shared.md)の4例、[保守](rebase.md)、[ジョブ登録例](../crates/stm-conformance/examples/dispatch.rs)、[型付き Layout](typed_layout.md)の5例、[実装計画](../plan/rust_stm_implementation_plan.md)第2節の例、[適合性試験の説明](../crates/stm-conformance/README.md)の6例を独立したクレートで実行した。必要な例に限りホストと低レベル機能を追加した。 |
+| SH6 | [利用ガイド](user/shared.md)の4例、[保守](user/advanced/rebase.md)、[ジョブ登録例](../crates/stm-conformance/examples/dispatch.rs)、[型付き Layout](user/advanced/typed_layout.md)の5例、[実装計画](../plan/rust_stm_implementation_plan.md)第2節の例、[適合性試験の説明](../crates/stm-conformance/README.md)の6例を独立したクレートで実行した。必要な例に限りホストと低レベル機能を追加した。 |
 | SH7 | 下記の構成別の検査、正しさ・安全性と性能・計算量の独立レビュー、G05 と短縮試験を完了した。 |
 
 ### 回帰試験とビルド
@@ -233,7 +233,7 @@ cargo +stable run --locked --release -p stm-conformance --features version64 \
 全予定 ID の順序と件数が一致し、欠落・重複・不一致・除外は0件。別ディレクトリに再集計した
 `paired.csv`、`summary.csv`、`report.md` もバイト単位で一致した。
 標準3方式と7方式の入力20ファイルが一致した。
-[版幅比較](version_width.md#同じ実行ファイルでの短縮試験)では両幅の入力ファイルを照合し、
+[版幅比較](user/advanced/version_width.md#同じ実行ファイルでの短縮試験)では両幅の入力ファイルを照合し、
 Global Lock を除き処理率と遅延で各80・240・64対、診断で80・64対の計912対を検査した。
 
 ## 独立レビューと修正
@@ -260,7 +260,7 @@ Global Lock を除き処理率と遅延で各80・240・64対、診断で80・64
 
 ## 低レベル用途と残る検証範囲
 
-- [明示配置](typed_layout.md)は、領域や Arena の所属、世代付き Pool、特定の空き管理方式、
+- [明示配置](user/advanced/typed_layout.md)は、領域や Arena の所属、世代付き Pool、特定の空き管理方式、
   ブロック幅・木の形状、過去の測定条件と互換性を検査するために残した。`stm/macros` に
   `stm/explicit-layout` を追加し、旧負荷には `stm-workloads/explicit-layout` と
   `stm_workloads::explicit`、I18 の構成には `stm-bench/explicit-layout` を使う。

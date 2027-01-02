@@ -52,7 +52,7 @@ pub transaction replace(a: Arena<2, Node>, x: Reading) -> Reading {
 
 ## ストアの予約と配置
 
-[型付き Layout](../docs/typed_layout.md) から構築する。以下は別々のストアで、型名は生成モジュールから取り込んだものとする。
+[型付き Layout](../docs/user/advanced/typed_layout.md) から構築する。以下は別々のストアで、型名は生成モジュールから取り込んだものとする。
 
 ```rust
 let empty = NodeInit { item: Reading { id: 0, value: 0 }, next: None };

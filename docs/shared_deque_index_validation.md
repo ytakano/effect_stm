@@ -1,6 +1,6 @@
 # 共有 Deque の添字アクセスと部分更新の検証記録
 
-[仕様と受入条件](../plan/shared_deque_index.md)に沿って、[利用例](shared.md#deque-の一部だけを読み書きする)の
+[仕様と受入条件](../plan/shared_deque_index.md)に沿って、[利用例](user/containers.md#deque-の一部だけを読み書きする)の
 部分更新、失敗時の復元、位置解決の費用を確認した。数値はローカルの短時間測定で、性能の保証には使わない。
 
 ## 正しさ

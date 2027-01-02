@@ -64,7 +64,7 @@ SS-STM の直接実行と I20 系列 A に[時計検査と比較の CLI](../benc
 
 標準 API は `effect-stm` の[共有状態 DSL](shared.md) を使う。各方式が同じ取引を実行し、共有状態は
 ストアのインスタンスに属する。利用者は型と論理容量を決め、生成器が物理配置とログ上限を決める。
-[利用ガイド](../docs/shared.md)に依存関係、固定容量とホスト構成の例を示す。
+[利用ガイド](../docs/user/shared.md)に依存関係、固定容量とホスト構成の例を示す。
 
 ### 2.1 利用者が書くトランザクション
 
@@ -113,8 +113,8 @@ fn main() -> Result<(), Failure> {
 - `bind` と `run` を直接使うと、`stm::containers::Report` から結果、初回を含む試行回数、競合回数と理由、不足情報を取得できる。
   成功時だけ `Ok` になる。通知や I/O は取引外で行う。
 - `#[growable]` のあるコンテナにはホストの所有者とバイト予算を使う。通常の `run` は区画を増やさない。
-  [run_with_growth](../docs/shared.md#ホストでの拡張と回復) は取引外で空きを再確認し、追加・再投入の上限を守る。
-- [型付き Layout](../docs/typed_layout.md)、`pub store`、ハンドル、Arena や各 Pool の明示指定は
+  [run_with_growth](../docs/user/growth.md#ホストでの拡張と回復) は取引外で空きを再確認し、追加・再投入の上限を守る。
+- [型付き Layout](../docs/user/advanced/typed_layout.md)、`pub store`、ハンドル、Arena や各 Pool の明示指定は
   `stm/macros` と `stm/explicit-layout` を有効にした別モジュールで使う。旧ワークロードの入口は
   `stm-workloads/explicit-layout` を有効にした `stm_workloads::explicit` である。
 
@@ -364,7 +364,7 @@ L1〜L5 の新形式では、静的に保持する命令数の上限256と、実
 
 共有値は1セル32ビット、版管理語の既定は64ビット。TL2 の最大版は `2^63 - 1`、NOrec の最大偶数は `2^64 - 2`。
 `version32` で追加する32ビット型の上限はそれぞれ `2^31 - 1`、`2^32 - 2`。TL2 では中止した試行の予約も消費する。
-[排他的リセット](counter_rebase.md)と[版幅選択](../docs/version_width.md)を組み合わせる。
+[排他的リセット](counter_rebase.md)と[版幅選択](../docs/user/advanced/version_width.md)を組み合わせる。
 
 RB1〜RB5 で32ビット版に保守 API を追加した。[Issue #9](segmented_pool.md#5-実装順とマージ条件) で固定長と区画版の両方が TL2・NOrec・Multiverse・2PLSF・DCTL・DCOTL の保守に対応した。I10A で区画版の空き管理5方式に対応し、I10 では[回収済み区画の世代履歴も保守で維持する](counter_rebase.md#3-区画追加の中断と再開)。VW1〜VW4 で64ビット版にも対応した。ストアの作成時に型で版幅を選び、共有値は両幅とも32ビットに保つ。Global Lock に版管理語はない。
 
@@ -953,7 +953,7 @@ Awkernel の動的拡張例では既定の SS-STM に `alloc` を選び、アロ
 
 ### 9.2 実装順
 
-[I27](typed_layout.md) に続いて[共有状態 DSL](shared.md) を実装し、[利用ガイド](../docs/shared.md)と[検証記録](../docs/shared_validation.md)を整備した。
+[I27](typed_layout.md) に続いて[共有状態 DSL](shared.md) を実装し、[利用ガイド](../docs/user/shared.md)と[検証記録](../docs/shared_validation.md)を整備した。
 [DSL の値型拡張](#dsl-の値型拡張とマージ手順)と[長い取引のための反復とレジスタ再利用](#長い取引のための反復とレジスタ再利用)を完了した。設計、実装、短縮試験、実機測定、再集計の完了を区別する。
 
 1. **実装と検証**　M6-3a → D1〜D4 → RB1〜RB5 → #9 → #10 → #11 → VW1〜VW4 → OPT1〜OPT5 → OPT6〜OPT10 → WM1〜WM2 → #18 → #24 → #21 → #27 → SH1〜SH7 → S1〜S4 → C1〜C5（#30）→ F1〜F6（#29）→ L1〜L5。両幅で区画をまたぐ取引と全利用者停止後の保守を検証する。VW4 の実装を保存し、`SeqCst` のまま各変更の効果を測る。OPT5 の結果を基に区画版 TL2 と DSL の特殊化を優先して再評価する。OPT10 で確定した実装を使って弱メモリ下の検証範囲を決める。
@@ -1054,7 +1054,7 @@ HX90 専用起動での本測定は後続工程で扱う。
 
 #### I27　Issue #27 の実装からマージ後の確認まで
 
-[Issue #27](https://github.com/ytakano/effect_stm/issues/27) の[段階別の受入条件](typed_layout.md#4-実装順と受入条件)に沿って専用ブランチで実装し、[移行例](../docs/typed_layout.md)と[検証結果](../docs/typed_layout_validation.md)をまとめた。
+[Issue #27](https://github.com/ytakano/effect_stm/issues/27) の[段階別の受入条件](typed_layout.md#4-実装順と受入条件)に沿って専用ブランチで実装し、[移行例](../docs/user/advanced/typed_layout.md)と[検証結果](../docs/typed_layout_validation.md)をまとめた。
 [PR #31](https://github.com/ytakano/effect_stm/pull/31) をマージし、[マージ後の手順](typed_layout.md#5-ブランチからマージ後の確認まで)に沿ってローカルの `main` への反映を確認した。
 
 #### DSL の値型拡張とマージ手順
@@ -1115,7 +1115,7 @@ L3 以降の共有アクセスと制御を含む[検証記録](../docs/long_tran
 
 #### 共有 Deque・Queue の固定長配列要素（#46）
 
-[仕様と受入条件](shared_container_arrays.md)に従い、[利用例](../docs/shared.md#配列をまとめてキューに渡す)と
+[仕様と受入条件](shared_container_arrays.md)に従い、[利用例](../docs/user/containers.md#配列をまとめてキューに渡す)と
 [検証記録](../docs/shared_container_arrays_validation.md)を追加した。
 
 | 完了 | タスク ／ 依存 | 完了条件 |
@@ -1126,7 +1126,7 @@ L3 以降の共有アクセスと制御を含む[検証記録](../docs/long_tran
 
 #### 共有 Deque の添字アクセスと部分更新（#47）
 
-[#47 の仕様と受入条件](shared_deque_index.md)に従い、[利用例](../docs/shared.md#deque-の一部だけを読み書きする)と
+[#47 の仕様と受入条件](shared_deque_index.md)に従い、[利用例](../docs/user/containers.md#deque-の一部だけを読み書きする)と
 [検証記録](../docs/shared_deque_index_validation.md)を追加した。
 
 | 完了 | タスク ／ 依存 | 完了条件 |
@@ -1137,7 +1137,7 @@ L3 以降の共有アクセスと制御を含む[検証記録](../docs/long_tran
 #### 共有ノードの世代付き参照と入辺管理（#54）
 
 [#54 の実装仕様](shared_node_references.md)に沿い、固定容量の型付き Pool と共有ルートを
-`pub shared` に追加した。[利用ガイド](../docs/shared.md#共有ノードの確保と解放)と
+`pub shared` に追加した。[利用ガイド](../docs/user/containers.md#共有ノードの確保と解放)と
 [検証記録](../docs/shared_node_references_validation.md)を参照。
 
 | 完了 | 作業単位 | 実装と検証 |
@@ -1150,7 +1150,7 @@ L3 以降の共有アクセスと制御を含む[検証記録](../docs/long_tran
 
 #### 条件待ちと非同期実行（#35）
 
-[実装仕様](retry.md)の RT1〜RT8 を[利用ガイド](../docs/retry.md)と
+[実装仕様](retry.md)の RT1〜RT8 を[利用ガイド](../docs/user/retry.md)と
 [検証記録](../docs/retry_validation.md)にまとめた。実機の割込みとスケジューラの検証範囲は移植先ごとに区別する。
 
 | 完了 | 作業単位と依存 | 実装内容 | 完了条件 |
@@ -1162,7 +1162,7 @@ L3 以降の共有アクセスと制御を含む[検証記録](../docs/long_tran
 
 #### 同じ試行で代替分岐を選ぶ `or_else`
 
-[仕様](or_else.md)、[利用ガイド](../docs/or_else.md)、[検証記録](../docs/or_else_validation.md)を参照。
+[仕様](or_else.md)、[利用ガイド](../docs/user/or_else.md)、[検証記録](../docs/or_else_validation.md)を参照。
 
 | 完了 | 作業単位と依存 | 実装内容 | 完了条件 |
 |---|---|---|---|
@@ -1213,13 +1213,13 @@ HX90 での本測定の順序は変更しない。
 [設計と受入条件](ss_growing_logs.md)に沿い、GL1〜GL4 で固定ストアと生成 API、
 GL5〜GL8 で区画と版共有、GL9〜GL11 で共通容量・実容量による要求委譲と条件待機、
 GL12〜GL14 で履歴検査、比較と利用手順を扱う。既定の固定容量方式を維持する。
-段階9までと比較を実装した。[利用手順](../docs/ss_growing_logs.md)、
+段階9までと比較を実装した。[利用手順](../docs/user/advanced/ss_growing_logs.md)、
 [受入条件と検査の対応](../docs/ss_growing_logs_validation.md)、
 [共通容量方式と実容量方式の比較](../docs/ss_growing_logs_bench.md)を参照する。
 
 #### 非同期要求委譲
 
-[設計・検証記録](async_delegation.md)と[利用ガイド](../docs/async_delegation.md)を参照する。
+[設計・検証記録](async_delegation.md)と[利用ガイド](../docs/user/async_delegation.md)を参照する。
 
 | 完了 | 作業単位 | マージ条件 |
 |---|---|---|
@@ -1327,7 +1327,7 @@ done
 委譲を選ばないターゲットに `stm-delegation` が入らず、選んでも `stm-host` や `std` が入らないことも確認する。
 上記に加え、[版幅ごとの検査](version_width.md#4-実装順とマージ条件)も行う。
 [両幅の試験コマンド](../crates/stm-conformance/README.md#版幅ごとの回帰試験)と
-[両幅の G05・短縮試験](../docs/version_width.md#同じ実行ファイルでの短縮試験)を参照。
+[両幅の G05・短縮試験](../docs/user/advanced/version_width.md#同じ実行ファイルでの短縮試験)を参照。
 依存検査はターゲットの通常依存を対象にする。G05の最終判定では計測・移植対象のリンクマップと逆アセンブリも調べる。
 Linux の短縮試験では[証跡の収集と判定](../bench/README.md#証跡の収集と判定)を行い、全7方式の確認後、承認した同じバイナリで3設定を実行する。
 

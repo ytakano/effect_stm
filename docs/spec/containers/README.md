@@ -1,6 +1,6 @@
 # 共有コンテナ、型付きノードと区画
 
-[仕様一覧](../README.md) · [共有状態の宣言例](../../shared.md) · [明示レイアウト](../../typed_layout.md)
+[仕様一覧](../README.md) · [共有状態の宣言例](../../user/shared.md) · [明示レイアウト](../../user/advanced/typed_layout.md)
 
 ## 共有状態と格納単位
 
@@ -12,7 +12,7 @@
 | `List<T,N>` | 両端操作と上限付き探索・挿入・削除。探索上限に達して判定できなければ `Limit` |
 | `Map<K,V,N>`、`Set<K,N>` | 全順序を持つキーで検索し、回収時はキー順。新規追加なら `true`。満杯でも既存キーの置換や重複挿入は成功して `false` |
 
-Deque の添字は先頭からの位置で、固定の ID ではない。書込みでは外側の添字、配列内の添字、値を順に一度ずつ評価し、その時点で位置を調べる。現在長または内側の配列長を超えるアクセスは `OutOfBounds`。要素の暗黙追加はない。固定版はリングを使い、拡張版で添字を使う場合は固定部にノード索引を持つ。[配列値](../../../crates/stm-conformance/tests/shared_arrays.rs)と[位置の再計算](../../../crates/stm-conformance/tests/shared_deque_index.rs)の試験を参照。
+Deque の添字は先頭からの位置を表し、先頭要素の削除で後続の位置が変わる。書込みでは外側の添字、配列内の添字、値を順に一度ずつ評価し、その時点で位置を調べる。現在長または内側の配列長以上の添字によるアクセスは `OutOfBounds`。要素の暗黙追加はない。固定版はリングを使い、拡張版で添字を使う場合は固定部にノード索引を持つ。[配列値](../../../crates/stm-conformance/tests/shared_arrays.rs)と[位置の再計算](../../../crates/stm-conformance/tests/shared_deque_index.rs)の試験を参照。
 
 ## 共有 Pool の参照
 

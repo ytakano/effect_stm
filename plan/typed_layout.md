@@ -11,7 +11,7 @@
 
 ## 1. 公開 API
 
-[実行できる移行例](../docs/typed_layout.md)と[段階別の検証記録](../docs/typed_layout_validation.md)を参照。
+[実行できる移行例](../docs/user/advanced/typed_layout.md)と[段階別の検証記録](../docs/typed_layout_validation.md)を参照。
 `stm_module!` の通常の取引と補助関数の両方で、共有領域の要素型を必須にする。
 省略時に `u32` を補う互換構文は残さない。要素型が欠けている箇所でマクロが診断し、修正例を表示する。
 

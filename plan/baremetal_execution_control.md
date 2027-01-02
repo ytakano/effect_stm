@@ -141,10 +141,10 @@ Multiverse は奇数化後の失敗でも `cleanup` が終わるまで制御を�
 
 ### M55 の64ビット版は独立した追加機能とする
 
-[通常の版幅選択](../docs/version_width.md)では、Global Lock を除く `version64` に
+[通常の版幅選択](../docs/user/advanced/version_width.md)では、Global Lock を除く `version64` に
 `target_has_atomic = "64"` が必要である。M55 では既定 feature を無効にし、明示的に
 `ss-stm,version32` などを選ぶ。共有値は引き続き1セル32ビットで、
-[DSL の u64](../docs/shared.md) は2セルを使う。64ビット値の利用だけなら版幅を広げる必要はない。
+[DSL の u64](../docs/user/shared.md) は2セルを使う。64ビット値の利用だけなら版幅を広げる必要はない。
 
 M55 専用バイナリから `version64` と `emulated-atomic64` を明示した場合だけ、
 [64ビット版の AtomicVersion](../crates/stm-backends/src/wide.rs) に

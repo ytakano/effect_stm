@@ -2,6 +2,7 @@
 
 | 目的 | 入口 |
 |---|---|
+| アプリケーションを書く | [利用ガイド](user/README.md)で[最小例](user/getting-started.md)を動かし、[取引の仕組み](user/concepts.md)と[失敗時の扱い](user/errors.md)を確認する |
 | ライブラリを開発する | [開発ガイド](developer/README.md)で対象クレート、守るべき性質、変更別の検査を選ぶ |
 | 実装が守る契約を確認する | [現行仕様](spec/README.md)で DSL、並行制御、SPI、待機と委譲の各規則を調べる |
 | 適合性や並行履歴を調べる | [試験と反例の再生](../crates/stm-conformance/README.md)、[履歴の縮小](../crates/stm-conformance/trim_history.md) |
