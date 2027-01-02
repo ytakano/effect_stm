@@ -49,6 +49,98 @@ macro_rules! ends {
     };
 }
 
+// Generated code supplies the array length, element stride and field offset
+// in codec words. Only the projected type needs an encoding buffer.
+macro_rules! indexed {
+    () => {
+        fn projected_slot<U: Codec, const WIDTH: usize, const M: bool>(
+            &self,
+            tx: &mut Tx<'_, impl Attempt, M>,
+            index: u32,
+            inner: Option<(u32, usize, usize)>,
+            offset: usize,
+        ) -> Result<usize> {
+            let len = self.len(tx)?;
+            tx.tick()?;
+            if index >= len {
+                return Err(Fault::OutOfBounds.into());
+            }
+            let (start, stride) = if let Some((j, count, stride)) = inner {
+                tx.tick()?;
+                if j as usize >= count {
+                    return Err(Fault::OutOfBounds.into());
+                }
+                if count.checked_mul(stride) != Some(T::WORDS) {
+                    return Err(Failure::Invalid);
+                }
+                // The checked product and j < count bound this multiplication.
+                (j as usize * stride, stride)
+            } else {
+                (0, T::WORDS)
+            };
+            if WIDTH == 0
+                || WIDTH != U::WORDS
+                || offset.checked_add(WIDTH).is_none_or(|end| end > stride)
+            {
+                return Err(Failure::Invalid);
+            }
+            self.item_slot(tx, index as usize, len)?
+                .checked_add(start + offset)
+                .ok_or(Failure::Invalid)
+        }
+
+        #[doc(hidden)]
+        pub fn read_word_at<const M: bool>(
+            &self,
+            tx: &mut Tx<'_, impl Attempt, M>,
+            index: u32,
+            inner: Option<(u32, usize, usize)>,
+            offset: usize,
+        ) -> Result<u32> {
+            let slot = self.projected_slot::<u32, 1, M>(tx, index, inner, offset)?;
+            tx.read(slot)
+        }
+
+        #[doc(hidden)]
+        pub fn write_word_at<const M: bool>(
+            &self,
+            tx: &mut Tx<'_, impl Attempt, M>,
+            index: u32,
+            inner: Option<(u32, usize, usize)>,
+            offset: usize,
+            value: u32,
+        ) -> Result<()> {
+            let slot = self.projected_slot::<u32, 1, M>(tx, index, inner, offset)?;
+            tx.write(slot, value)
+        }
+
+        #[doc(hidden)]
+        pub fn read_at<U: Codec, const WIDTH: usize, const M: bool>(
+            &self,
+            tx: &mut Tx<'_, impl Attempt, M>,
+            index: u32,
+            inner: Option<(u32, usize, usize)>,
+            offset: usize,
+        ) -> Result<U> {
+            let slot = self.projected_slot::<U, WIDTH, M>(tx, index, inner, offset)?;
+            tx.load_with_width::<U, WIDTH>(slot)
+        }
+
+        #[doc(hidden)]
+        pub fn write_at<U: Codec, const WIDTH: usize, const M: bool>(
+            &self,
+            tx: &mut Tx<'_, impl Attempt, M>,
+            index: u32,
+            inner: Option<(u32, usize, usize)>,
+            offset: usize,
+            value: U,
+        ) -> Result<()> {
+            let slot = self.projected_slot::<U, WIDTH, M>(tx, index, inner, offset)?;
+            tx.store_with_width::<U, WIDTH>(slot, value)
+        }
+    };
+}
+
 fn disjoint(a: usize, a_words: usize, b: usize, b_words: usize) -> Result<()> {
     let a_end = a.checked_add(a_words).ok_or(Failure::Invalid)?;
     let b_end = b.checked_add(b_words).ok_or(Failure::Invalid)?;
@@ -118,6 +210,19 @@ impl<T: Codec, const C: usize, const BUF: usize> Ring<T, C, BUF> {
             head + distance
         }
     }
+
+    // len() checked the full ring extent and the caller checked index < len.
+    fn item_slot<const M: bool>(
+        &self,
+        tx: &mut Tx<'_, impl Attempt, M>,
+        index: usize,
+        _len: u32,
+    ) -> Result<usize> {
+        let position = Self::offset(self.head(tx)?, index);
+        Ok(self.base + 2 + position * T::WORDS)
+    }
+
+    indexed!();
 
     fn push<const M: bool>(
         &self,
@@ -291,16 +396,28 @@ impl Chain {
     }
 }
 
-/// A deque of B-element circular blocks in the shared pool. Only the two
-/// outer blocks can be partially full. No operation relocates a live item.
-#[derive(Clone, Copy)]
-pub struct Deque<T, const B: usize, const MAX: u32 = { u32::MAX }, const BUF: usize = 64>(
-    Chain,
-    PhantomData<T>,
-);
+mod index;
 
-impl<T: Codec, const B: usize, const MAX: u32, const BUF: usize> Deque<T, B, MAX, BUF> {
-    pub const HEADER: usize = Chain::HEADER;
+/// A deque of B-element circular blocks in the shared pool. Only the two
+/// outer blocks can be partially full. A nonzero Q reserves a ring of block
+/// IDs for indexed accesses. No operation relocates a live item.
+#[derive(Clone, Copy)]
+pub struct Deque<
+    T,
+    const B: usize,
+    const MAX: u32 = { u32::MAX },
+    const BUF: usize = 64,
+    const Q: usize = 0,
+>(Chain, PhantomData<T>);
+
+impl<T: Codec, const B: usize, const MAX: u32, const BUF: usize, const Q: usize>
+    Deque<T, B, MAX, BUF, Q>
+{
+    pub const HEADER: usize = if Q == 0 {
+        Chain::HEADER
+    } else {
+        (Chain::HEADER + 2).saturating_add(Q)
+    };
     pub const NODE: usize = Chain::LINKS.saturating_add(Ring::<T, B, BUF>::HEADER);
 
     pub const fn new(base: usize) -> Self {
@@ -310,13 +427,29 @@ impl<T: Codec, const B: usize, const MAX: u32, const BUF: usize> Deque<T, B, MAX
     pub fn len<const M: bool>(&self, tx: &mut Tx<'_, impl Attempt, M>) -> Result<u32> {
         if B == 0
             || B > u32::MAX as usize
+            || Self::NODE == usize::MAX
             || Self::NODE > tx.layout.width
             || T::WORDS == 0
             || T::WORDS > BUF
         {
             return Err(Failure::Invalid);
         }
-        self.0.len(tx)
+        if Q != 0
+            && (Q > u32::MAX as usize
+                || Self::HEADER == usize::MAX
+                || self
+                    .0
+                    .base
+                    .checked_add(Self::HEADER)
+                    .is_none_or(|end| end > tx.layout.prefix))
+        {
+            return Err(Failure::Invalid);
+        }
+        let len = self.0.len(tx)?;
+        if Q != 0 && len > MAX {
+            return Err(Failure::Invalid);
+        }
+        Ok(len)
     }
 
     fn block(node: Node) -> Ring<T, B, BUF> {
@@ -353,6 +486,9 @@ impl<T: Codec, const B: usize, const MAX: u32, const BUF: usize> Deque<T, B, MAX
         // Pool allocation clears the ring header, even when reusing a node.
         block.push(tx, end, value)?;
         self.0.extend(tx, node, end)?;
+        if Q != 0 {
+            self.index_push(tx, len, end, node.id)?;
+        }
         tx.write(self.0.base, new_len)
     }
 
@@ -374,6 +510,9 @@ impl<T: Codec, const B: usize, const MAX: u32, const BUF: usize> Deque<T, B, MAX
         if pop {
             tx.tick()?;
             if block.len(tx)? == 0 {
+                if Q != 0 {
+                    self.index_pop(tx, len, end, id)?;
+                }
                 self.0.detach(tx, node)?;
                 tx.free(self.0.base, id)?;
             }
@@ -599,6 +738,7 @@ impl<T: Codec, const MAX: u32> List<T, MAX> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod indexed_deque;
 
     struct Scratch<const N: usize>([u32; N]);
 
@@ -633,6 +773,89 @@ mod tests {
             *values = scratch.0;
         }
         result
+    }
+
+    #[test]
+    fn indexed_ring_projects_wrapped_items_and_rolls_back_partial_writes() -> Result<()> {
+        type Items = Ring<[u64; 3], 3>;
+        const L: Layout = Layout::new(Items::HEADER, 0, 1);
+        let mut values = [0; L.words()];
+        L.initialize(&mut values);
+        let ring = Items::new(0);
+        let last = Some((2, 3, 2));
+        let bounds = Failure::Stm(Fault::OutOfBounds);
+        run(&mut values, L, u32::MAX, |tx| {
+            assert_eq!(ring.read_at::<u64, 2, _>(tx, 0, last, 0), Err(bounds));
+            ring.push_front(tx, [1, 2, 3])?;
+            assert_eq!(ring.read_at::<u64, 2, _>(tx, 1, last, 0), Err(bounds));
+            ring.push_back(tx, [4, 5, 6])?;
+            ring.write_at::<u64, 2, _>(tx, 1, last, 0, u64::MAX)?;
+            ring.write_at::<u32, 1, _>(tx, 1, last, 1, 0)?;
+            assert_eq!(ring.read_at::<u64, 2, _>(tx, 1, last, 0)?, u32::MAX as u64);
+            assert_eq!(ring.pop_front(tx)?, [1, 2, 3]);
+            assert_eq!(
+                ring.read_at::<[u64; 3], 6, _>(tx, 0, None, 0)?,
+                [4, 5, u32::MAX as u64]
+            );
+            Ok(())
+        })?;
+        let before = values;
+        // Two header reads, four checks, two data words.
+        assert_eq!(
+            run(&mut values, L, 7, |tx| ring
+                .write_at::<u64, 2, _>(tx, 0, last, 0, 7)),
+            Err(Failure::Stm(Fault::Budget))
+        );
+        assert_eq!(values, before);
+        assert_eq!(
+            run(&mut values, L, u32::MAX, |tx| {
+                ring.write_at::<u64, 2, _>(tx, 0, last, 0, 7)?;
+                ring.write_at::<u64, 2, _>(tx, 0, Some((3, 3, 2)), 0, 8)
+            }),
+            Err(bounds)
+        );
+        assert_eq!(values, before);
+        run(&mut values, L, 8, |tx| {
+            ring.write_at::<u64, 2, _>(tx, 0, last, 0, 7)
+        })?;
+        assert!(sequence::<[u64; 3]>(&values, L, 0, Sequence::Ring(3)).eq([[4, 5, 7]]));
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_ring_rejects_invalid_projection_widths_and_offsets() -> Result<()> {
+        type Items = Ring<[u64; 3], 1>;
+        const L: Layout = Layout::new(Items::HEADER, 0, 1);
+        let mut values = [0; L.words()];
+        L.initialize(&mut values);
+        let ring = Items::new(0);
+        run(&mut values, L, u32::MAX, |tx| ring.push_back(tx, [1, 2, 3]))?;
+        let before = values;
+        run(&mut values, L, u32::MAX, |tx| {
+            for (inner, offset) in [
+                (Some((0, 3, 2)), 1),
+                (Some((0, 3, 3)), 0),
+                (Some((0, usize::MAX, 2)), 0),
+                (None, usize::MAX),
+                (None, 5),
+            ] {
+                assert_eq!(
+                    ring.write_at::<u64, 2, _>(tx, 0, inner, offset, 9),
+                    Err(Failure::Invalid)
+                );
+            }
+            assert_eq!(
+                ring.read_at::<u64, 1, _>(tx, 0, None, 0),
+                Err(Failure::Invalid)
+            );
+            assert_eq!(
+                ring.write_at::<(), 0, _>(tx, 0, None, 0, ()),
+                Err(Failure::Invalid)
+            );
+            Ok(())
+        })?;
+        assert_eq!(values, before);
+        Ok(())
     }
 
     #[test]

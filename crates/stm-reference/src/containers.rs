@@ -419,6 +419,26 @@ impl Sequence {
             PopFront | PopBack => return self.pop(op.method == PopFront),
             PeekFront => return list.front().cloned().ok_or(Failure::Empty),
             PeekBack => return list.back().cloned().ok_or(Failure::Empty),
+            DequeRead { inner, field } | DequeWrite { inner, field } => {
+                let bounds = Failure::Stm(Fault::OutOfBounds);
+                let mut target = list.get_mut(args[0].word()? as usize).ok_or(bounds)?;
+                if inner {
+                    let Value::Array(values) = target else {
+                        return Err(Failure::Invalid);
+                    };
+                    target = values.get_mut(args[1].word()? as usize).ok_or(bounds)?;
+                }
+                if let Some(i) = field {
+                    let Value::Struct { fields, .. } = target else {
+                        return Err(Failure::Invalid);
+                    };
+                    target = fields.get_mut(i).ok_or(Failure::Invalid)?;
+                }
+                if matches!(op.method, DequeRead { .. }) {
+                    return Ok(target.clone());
+                }
+                *target = args[1 + usize::from(inner)].clone();
+            }
             Contains => {
                 let found = list.iter().take(limit).any(|v| v.dsl_eq(args[0]));
                 if !found && limit < list.len() {

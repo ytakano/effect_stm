@@ -2,6 +2,9 @@
 //! but have disjoint headers, node identifiers and payload widths.
 use super::*;
 
+// Length, two endpoint IDs, index head and number of occupied index slots.
+const INDEX_HEADER_WORDS: u32 = 5;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shared {
     pub kind: Kind,
@@ -33,6 +36,14 @@ pub(super) fn pool_words((prefix, capacity, payload): (u32, u32, u32)) -> Option
 }
 
 impl Field {
+    /// Number of generation-tagged IDs after the extended deque header.
+    pub fn index_capacity(&self) -> Option<u32> {
+        if !matches!(self.kind, Kind::VecDeque(..)) {
+            return None;
+        }
+        self.header.checked_sub(INDEX_HEADER_WORDS)
+    }
+
     pub(super) fn new(
         definitions: &Definitions,
         kind: Kind,
@@ -127,16 +138,37 @@ struct Pool {
 
 impl Store {
     pub fn shared(definitions: Definitions, declarations: &[Shared]) -> Option<Self> {
+        Self::shared_indexed(definitions, declarations, &[])
+    }
+
+    /// Reserve an ID ring only for growable deques selected by declaration index.
+    pub fn shared_indexed(
+        definitions: Definitions,
+        declarations: &[Shared],
+        indexed: &[usize],
+    ) -> Option<Self> {
         if declarations.is_empty() || declarations.len() > MAX_CELLS || !definitions.is_valid() {
             return None;
+        }
+        let mut needs_index = [false; MAX_CELLS];
+        for &i in indexed {
+            let decl = declarations.get(i)?;
+            if decl.initial.is_none() || !matches!(decl.kind, Kind::RingDeque(..)) {
+                return None;
+            }
+            needs_index[i] = true;
         }
         let mut fields = Vec::with_capacity(declarations.len());
         let (mut fixed, mut grow) = (Pool::default(), Pool::default());
         let (mut prefix, mut initial) = (0u32, 0u32);
         let mut growable_arrays = false;
-        for &decl in declarations {
+        for (i, &decl) in declarations.iter().enumerate() {
             let kind = decl.physical_kind(&definitions)?;
-            let field = Field::new(&definitions, kind, prefix, Some(decl))?;
+            let mut field = Field::new(&definitions, kind, prefix, Some(decl))?;
+            let nodes = kind.nodes(decl.capacity);
+            if needs_index[i] {
+                field.header = INDEX_HEADER_WORDS.checked_add(nodes)?;
+            }
             prefix = prefix.checked_add(field.header)?;
             let pool = if let Some(i) = decl.initial {
                 growable_arrays |= matches!(kind, Kind::VecDeque(Ty::Array(..), _));
@@ -145,7 +177,7 @@ impl Store {
             } else {
                 &mut fixed
             };
-            pool.count = pool.count.checked_add(kind.nodes(decl.capacity))?;
+            pool.count = pool.count.checked_add(nodes)?;
             pool.width = pool.width.max(field.node);
             fields.push(field);
         }

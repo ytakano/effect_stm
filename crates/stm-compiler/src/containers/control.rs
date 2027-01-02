@@ -96,7 +96,7 @@ impl<'a> Builder<'a> {
         store: &'a Store,
         fields: &'a HashMap<Ident, usize>,
         helpers: &'a HashMap<Ident, Function>,
-    ) -> Result<(Transaction, Vec<Ty>)> {
+    ) -> Result<(Lowered, BTreeSet<usize>)> {
         let mut builder = Self::new(store, fields, Some(helpers));
         let parse = |builder: &mut Self| {
             builder.output = f.result;
@@ -127,7 +127,13 @@ impl<'a> Builder<'a> {
                 return Err(original);
             }
         }
-        builder.finish(id, f.params.iter().map(|(_, t)| *t).collect())
+        let lowered = Lowered {
+            name: id,
+            args: f.params.iter().map(|(_, t)| *t).collect(),
+            output: f.result,
+            code: builder.code,
+        };
+        Ok((lowered, builder.indexed))
     }
 
     fn leave_scope(&mut self, scope: usize) {
@@ -510,39 +516,64 @@ impl<'a> Builder<'a> {
         Ok(register)
     }
 
+    fn shared_index(&mut self, args: ParseStream, depth: usize, len: u32) -> Result<(usize, Span)> {
+        let index;
+        let brackets = bracketed!(index in args);
+        let span = brackets.span.open();
+        let r = self.value_expr(&index, 0, depth)?;
+        self.expect(r, WORD, span)?;
+        if !index.is_empty() {
+            return Err(index.error("expected one index"));
+        }
+        if self
+            .constants
+            .get(r)
+            .and_then(ConstantValue::integer)
+            .is_some_and(|n| n >= i128::from(len))
+        {
+            return Err(Error::new(span, "constant shared index out of bounds"));
+        }
+        Ok((r, span))
+    }
+
     pub(super) fn access(&mut self, id: Ident, input: ParseStream, depth: usize) -> Result<usize> {
         let args;
         parenthesized!(args in input);
         let field = self.field(&args)?;
-        let Kind::Value(t, count) = self.store.fields()[field].kind else {
-            return Err(Error::new(id.span(), "expected a shared value or array"));
-        };
+        let declaration = self.store.fields()[field].shared.unwrap();
         let mut operands = vec![];
-        if let Some(len) = count {
-            let index;
-            let brackets = bracketed!(index in args);
-            let r = self.value_expr(&index, 0, depth)?;
-            self.expect(r, WORD, brackets.span.open())?;
-            if !index.is_empty() {
-                return Err(index.error("expected one index"));
+        let t = match declaration.kind {
+            Kind::Value(item, count) => {
+                if let Some(len) = count {
+                    let (index, span) = self.shared_index(&args, depth, len)?;
+                    operands.push(self.push(Step::Index { field, index }, WORD, span)?);
+                }
+                item
             }
-            if self
-                .constants
-                .get(r)
-                .and_then(ConstantValue::integer)
-                .is_some_and(|n| n >= i128::from(len))
-            {
+            Kind::RingDeque(item, capacity) => {
+                if declaration.initial.is_some() {
+                    self.indexed.insert(field);
+                }
+                // A later operand can change the head or length. Keep only
+                // the logical indices until the call runs after all operands.
+                operands.push(self.shared_index(&args, depth, capacity)?.0);
+                if args.peek(syn::token::Bracket) {
+                    let Ty::Array(element, len) = item else {
+                        return Err(args.error("expected a Deque of arrays"));
+                    };
+                    operands.push(self.shared_index(&args, depth, len)?.0);
+                    Ty::Value(element)
+                } else {
+                    item
+                }
+            }
+            _ => {
                 return Err(Error::new(
-                    brackets.span.open(),
-                    "constant shared index out of bounds",
+                    id.span(),
+                    "expected a shared value, array or Deque",
                 ));
             }
-            operands.push(self.push(
-                Step::Index { field, index: r },
-                WORD,
-                brackets.span.open(),
-            )?);
-        }
+        };
         let projection = if args.peek(Token![.]) {
             args.parse::<Token![.]>()?;
             let member = name(&args)?;
@@ -562,13 +593,29 @@ impl<'a> Builder<'a> {
         } else {
             None
         };
-        let method = if id == "write" {
-            args.parse::<Token![,]>()?;
-            operands.push(self.value_expr(&args, 0, depth)?);
+        let write = id == "write";
+        let method = if matches!(declaration.kind, Kind::RingDeque(..)) {
+            let inner = operands.len() == 2;
+            if write {
+                Method::DequeWrite {
+                    inner,
+                    field: projection,
+                }
+            } else {
+                Method::DequeRead {
+                    inner,
+                    field: projection,
+                }
+            }
+        } else if write {
             projection.map_or(Method::Write, Method::WriteField)
         } else {
             projection.map_or(Method::Read, Method::ReadField)
         };
+        if write {
+            args.parse::<Token![,]>()?;
+            operands.push(self.value_expr(&args, 0, depth)?);
+        }
         if !args.is_empty() {
             return Err(args.error("unexpected shared access operand"));
         }

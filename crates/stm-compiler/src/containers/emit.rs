@@ -296,13 +296,17 @@ fn container(store: &Store, field: usize) -> TokenStream {
             } else {
                 quote!(Ring)
             };
-            let buffer = t.array_words(store.definitions()).map(|n| {
-                let n = n as usize;
-                quote!(,#n)
-            });
+            let buffer = t.array_words(store.definitions()).map(|n| n as usize);
+            let params = if let Some(index) = field.index_capacity() {
+                let index = index as usize;
+                let buffer = buffer.unwrap_or(64);
+                quote!(,#buffer,#index)
+            } else {
+                buffer.map(|n| quote!(,#n)).unwrap_or_default()
+            };
             let t = value(t);
             let c = c as usize;
-            quote!(__c::#name::<#t,#c #limit #buffer>::new(#base))
+            quote!(__c::#name::<#t,#c #limit #params>::new(#base))
         }
         Kind::List(t) => {
             let t = value(t);
@@ -401,7 +405,13 @@ fn value_access(
     }
 }
 
-fn call(store: &Store, op: Operation, operands: &[usize], access: WordAccess) -> TokenStream {
+fn call(
+    store: &Store,
+    op: Operation,
+    operands: &[usize],
+    access: WordAccess,
+    rt: &TokenStream,
+) -> TokenStream {
     use Method::*;
     let mut args = operands
         .iter()
@@ -417,6 +427,45 @@ fn call(store: &Store, op: Operation, operands: &[usize], access: WordAccess) ->
     }
     let region = select(store, op.field);
     let method = ident(match op.method {
+        DequeRead { inner, .. } | DequeWrite { inner, .. } => {
+            let (target, stride, offset) = store.deque_target(op).unwrap();
+            let offset = offset as usize;
+            let src = container(store, op.field);
+            let outer = &args[0];
+            let inner = if inner {
+                let Kind::RingDeque(Ty::Array(_, len), _) = field.shared.unwrap().kind else {
+                    unreachable!()
+                };
+                let index = &args[1];
+                let len = len as usize;
+                let stride = stride as usize;
+                quote!(#rt::__core::option::Option::Some((#index,#len,#stride)))
+            } else {
+                quote!(#rt::__core::option::Option::None)
+            };
+            let write = matches!(op.method, DequeWrite { .. });
+            let method = if target == super::WORD {
+                let method = ident(if write {
+                    "write_word_at"
+                } else {
+                    "read_word_at"
+                });
+                quote!(#method)
+            } else {
+                let method = ident(if write { "write_at" } else { "read_at" });
+                let width = target.words(store.definitions()).unwrap() as usize;
+                let target = ty(target, store.definitions());
+                quote!(#method::<#target,#width,_>)
+            };
+            let value = write.then(|| {
+                let value = args.last().unwrap();
+                quote!(,#value)
+            });
+            return quote!({
+                #region
+                #src.#method(tx,#outer,#inner,#offset #value)?
+            });
+        }
         ReadField(_) | WriteField(_) => unreachable!(),
         Read => {
             let read = access.read();
@@ -620,11 +669,11 @@ fn step(
         }
         Step::Literal(v) => crate::generate::literal(v, quote!(__p)),
         Step::Call(op, ref operands) => {
-            let ordinary = call(store, op, operands, WordAccess::Ordinary);
+            let ordinary = call(store, op, operands, WordAccess::Ordinary, rt);
             if matches!(metadata.access, WordAccess::Ordinary) {
                 ordinary
             } else {
-                let fast = call(store, op, operands, metadata.access);
+                let fast = call(store, op, operands, metadata.access, rt);
                 quote!({
                     if <<S::Storage as __c::Storage>::Backend as #rt::Backend>::SINGLE_WORD_HINT {
                         #fast
@@ -922,6 +971,7 @@ fn unique_write(store: &Store, code: &[Step], slot: &mut Option<usize>) -> bool 
             unique_write(store, left, slot) && unique_write(store, right, slot)
         }
         Step::Match { arms, .. } => arms.iter().all(|arm| unique_write(store, arm, slot)),
+        Step::Call(op, _) if matches!(op.method, Method::DequeWrite { .. }) => false,
         Step::Call(op, _) if matches!(op.method, Method::Write | Method::WriteField(_)) => {
             direct_words(store, *op).is_some_and(|words| {
                 words.len() == 1 && *slot.get_or_insert(words.start) == words.start

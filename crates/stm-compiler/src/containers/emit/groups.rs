@@ -85,6 +85,7 @@ struct Analysis {
     mode: Mode,
     unknown_value_method: bool,
     writes_nodes: bool,
+    partial_writes: nodes::PartialWrites,
     alternative: bool,
     region: usize,
     accesses: Vec<Access>,
@@ -186,8 +187,9 @@ impl Analysis {
                     } else if matches!(store.fields()[op.field].kind, Kind::Value(..)) && !read {
                         // Future value operations may write only part of a group.
                         self.unknown_value_method = true;
-                    } else {
-                        self.writes_nodes |= nodes::writes_data(store, op);
+                    } else if nodes::writes_data(store, op) {
+                        self.writes_nodes = true;
+                        self.partial_writes.record(op);
                     }
                     Ty::Unit
                 }
@@ -444,7 +446,7 @@ fn infer_with(m: &Module, mode: Mode) -> Plan {
 
     let mut plan = Plan::default();
     if mode != Mode::Rlar && analysis.writes_nodes {
-        plan.node_heads = nodes::infer(&m.store).unwrap_or_default();
+        plan.node_heads = nodes::infer(&m.store, &analysis.partial_writes).unwrap_or_default();
     }
     let mut retained = BTreeSet::new();
     for family in families.into_values().filter(Family::has_pair) {

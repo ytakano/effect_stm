@@ -58,11 +58,26 @@ fn destinations(store: &Store, code: &[Step]) -> Vec<usize> {
                             container(dst);
                             container(op.field);
                         }
-                        PushFront | PushBack | PopFront | PopBack | Insert | Remove => {
+                        PushFront
+                        | PushBack
+                        | PopFront
+                        | PopBack
+                        | Insert
+                        | Remove
+                        | DequeWrite { .. } => {
                             container(op.field);
                         }
-                        Read | ReadField(_) | Len | PeekFront | PeekBack | Contains | At | Get
-                        | Range | RangeAt => {}
+                        Read
+                        | ReadField(_)
+                        | Len
+                        | PeekFront
+                        | PeekBack
+                        | Contains
+                        | At
+                        | Get
+                        | Range
+                        | RangeAt
+                        | DequeRead { .. } => {}
                     }
                 }
                 _ => {}
