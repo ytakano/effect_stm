@@ -11,6 +11,44 @@ pub trait Codec: Copy {
         true
     }
 }
+// Local copies borrow the input register and write directly into the worker slice.
+pub(super) fn encode_array<T: Codec, const L: usize>(values: &[T; L], out: &mut [u32]) {
+    if <[T; L]>::WORDS == 0 || out.len() != <[T; L]>::WORDS {
+        return;
+    }
+    for (value, words) in values.iter().zip(out.chunks_exact_mut(T::WORDS)) {
+        value.encode(words);
+    }
+}
+
+impl<T: Codec, const L: usize> Codec for [T; L] {
+    // Zero marks an invalid array width and is rejected before storage access.
+    const WORDS: usize = match T::WORDS.checked_mul(L) {
+        Some(n @ 1..=4096) => n,
+        _ => 0,
+    };
+
+    fn encode(self, out: &mut [u32]) {
+        encode_array(&self, out);
+    }
+
+    fn decode(input: &[u32]) -> Result<Self> {
+        if Self::WORDS == 0 || input.len() != Self::WORDS {
+            return Err(Failure::Invalid);
+        }
+        let (first, rest) = input.split_at(T::WORDS);
+        let mut values = [T::decode(first)?; L];
+        for (value, words) in values[1..].iter_mut().zip(rest.chunks_exact(T::WORDS)) {
+            *value = T::decode(words)?;
+        }
+        Ok(values)
+    }
+
+    fn valid(&self, symbols: u64) -> bool {
+        Self::WORDS != 0 && self.iter().all(|value| value.valid(symbols))
+    }
+}
+
 impl Codec for () {
     const WORDS: usize = 0;
     fn encode(self, _: &mut [u32]) {}
@@ -220,6 +258,43 @@ impl<'a, const N: usize> Symbols<'a, N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arrays_preserve_element_order_and_check_each_value() {
+        let input = [0x1234_5678_9abc_def0u64, 0xfedc_ba98_7654_3210];
+        let mut words = [0; 4];
+        input.encode(&mut words);
+        assert_eq!(words, [0x9abc_def0, 0x1234_5678, 0x7654_3210, 0xfedc_ba98]);
+        assert_eq!(<[u64; 2]>::decode(&words), Ok(input));
+        assert_eq!(<[u64; 2]>::decode(&words[..3]), Err(Failure::Invalid));
+        input.encode(&mut words[..3]);
+        assert_eq!(<[u64; 2]>::decode(&words), Ok(input));
+        assert_eq!(<[bool; 2]>::decode(&[0, 2]), Err(Failure::Invalid));
+        assert_eq!(<[u8; 0]>::decode(&[]), Err(Failure::Invalid));
+        assert_eq!(<[(); 1]>::decode(&[]), Err(Failure::Invalid));
+        let key = 1u64 << 32 | 2;
+        assert!([SymbolId(1, 0), SymbolId(1, 1)].valid(key));
+        assert!(![SymbolId(1, 0), SymbolId(1, 2)].valid(key));
+    }
+
+    #[test]
+    fn overflowing_array_width_is_rejected_before_decoding() {
+        #[derive(Clone, Copy)]
+        struct Huge;
+        impl Codec for Huge {
+            const WORDS: usize = usize::MAX / 2 + 2;
+            fn encode(self, _: &mut [u32]) {
+                unreachable!()
+            }
+            fn decode(_: &[u32]) -> Result<Self> {
+                unreachable!()
+            }
+        }
+        assert!(matches!(
+            <[Huge; 2]>::decode(&[0; 2]),
+            Err(Failure::Invalid)
+        ));
+    }
 
     #[test]
     fn float_codecs_preserve_all_bits_low_word_first() {
