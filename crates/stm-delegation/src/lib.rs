@@ -105,6 +105,13 @@ pub trait Adapter<E: Failure = Error>: Sync {
         None
     }
 
+    /// Check the leader's available scratch before running a peer's request.
+    /// Do not start any attempt here. Refusing hands the remaining budget
+    /// back to the issuer, which checks admission again in `run`.
+    fn can_execute(&self, _cx: &Self::Context, _request: Self::Request) -> bool {
+        true
+    }
+
     /// Bind and execute the fixed DSL call on this adapter's store.
     fn run(
         &self,
@@ -251,9 +258,16 @@ pub type RunReport<T, E = Error> = (Report<T, E>, Role);
 #[repr(align(128))]
 struct Lane(AtomicU64);
 
+// Only the dispatcher can return execution rights, and only before running
+// a peer. Neither a store failure nor a lost reply authorizes a local retry.
+enum Delivery<T> {
+    Completed(T),
+    NotStarted,
+}
+
 enum Message<R, T, E: Failure> {
     Pending(R),
-    Reply(Report<T, E>),
+    Reply(Delivery<Report<T, E>>),
 }
 
 #[repr(align(128))]
@@ -298,12 +312,12 @@ impl<R, T, E: Failure> Slot<R, T, E> {
         request
     }
 
-    fn send(&self, report: Report<T, E>) {
+    fn send(&self, report: Delivery<Report<T, E>>) {
         self.with_message(|message| *message = Some(Message::Reply(report)));
         self.ready.store(true, SeqCst);
     }
 
-    fn receive(&self, failed: &AtomicBool, yield_hook: fn()) -> Report<T, E> {
+    fn receive(&self, failed: &AtomicBool, yield_hook: fn()) -> Delivery<Report<T, E>> {
         loop {
             for _ in 0..SPINS {
                 if self.ready.load(SeqCst) {
@@ -594,6 +608,7 @@ impl<A: Adapter<E>, E: Failure> Group<A, E> {
         Ok(Worker {
             group: self,
             id,
+            last_not_started: false,
             #[cfg(feature = "wait-timing")]
             reply_wait: None,
             #[cfg(feature = "wait-timing")]
@@ -689,6 +704,7 @@ impl<A: Adapter<E>, E: Failure> Group<A, E> {
 pub struct Worker<'a, A: Adapter<E>, E: Failure = Error> {
     group: &'a Group<A, E>,
     id: Option<usize>,
+    last_not_started: bool,
     #[cfg(feature = "wait-timing")]
     reply_wait: Option<std::time::Duration>,
     #[cfg(feature = "wait-timing")]
@@ -800,6 +816,7 @@ impl<A: Adapter<E>, E: Failure> Worker<'_, A, E> {
         participate: bool,
     ) -> RunReport<A::Output, E> {
         let group = self.group;
+        self.last_not_started = false;
         assert!(!group.failed.load(SeqCst), "poisoned delegation group");
         // A normal call from a destructor during an unrelated unwind must
         // leave the group usable, even though the thread is panicking.
@@ -859,14 +876,23 @@ impl<A: Adapter<E>, E: Failure> Worker<'_, A, E> {
         #[cfg(feature = "wait-timing")]
         let alternate = (!core::ptr::eq(lane, &group.lanes[primary].0))
             .then_some(matches!(admission, Admission::Member(_)));
-        let outcome = self.finish(cx, request, lane, admission);
+        let outcome = self.try_finish(cx, request, lane, admission);
         #[cfg(feature = "wait-timing")]
         {
             self.reply_wait = start.map(|instant| instant.elapsed());
             // A different lane is selected only for a single append CAS.
             self.alternate = alternate;
         }
-        outcome
+        outcome.unwrap_or_else(|prefix| {
+            self.last_not_started = true;
+            assert!(!group.failed.load(SeqCst), "poisoned delegation group");
+            // Admission is checked inside run. Never reopen recruitment or
+            // include this local execution in the time waiting for a peer.
+            let report = group
+                .adapter
+                .run(cx, request, group.policy(group.limit - 1));
+            self.count_first(report, Role::Member(prefix))
+        })
     }
 
     fn route(&self, primary: usize, request: A::Request) -> (&AtomicU64, Admission) {
@@ -917,23 +943,27 @@ impl<A: Adapter<E>, E: Failure> Worker<'_, A, E> {
         }
     }
 
-    fn finish(
+    // Err returns the admission prefix only after an explicit handback.
+    fn try_finish(
         &self,
         cx: &mut A::Context,
         request: A::Request,
         lane: &AtomicU64,
         admission: Admission,
-    ) -> RunReport<A::Output, E> {
+    ) -> Result<RunReport<A::Output, E>, Batch> {
         let group = self.group;
         let policy = group.policy(group.limit - 1);
-        let (mut report, role) = match admission {
+        let (report, role) = match admission {
             Admission::Solo => (group.adapter.run(cx, request, policy), Role::Solo),
-            Admission::Member(prefix) => (
-                group
+            Admission::Member(prefix) => {
+                let delivery = group
                     .slot(self.delegate_id())
-                    .receive(&group.failed, group.yield_hook),
-                Role::Member(prefix),
-            ),
+                    .receive(&group.failed, group.yield_hook);
+                match delivery {
+                    Delivery::Completed(report) => (report, Role::Member(prefix)),
+                    Delivery::NotStarted => return Err(prefix),
+                }
+            }
             Admission::Leader => {
                 #[cfg(test)]
                 runtime::handoff::after_election(lane);
@@ -955,7 +985,11 @@ impl<A: Adapter<E>, E: Failure> Worker<'_, A, E> {
                     for peer in current.ids().skip(1) {
                         let slot = group.slot(peer);
                         let input = slot.take_request();
-                        slot.send(group.adapter.run(cx, input, policy));
+                        slot.send(if group.adapter.can_execute(cx, input) {
+                            Delivery::Completed(group.adapter.run(cx, input, policy))
+                        } else {
+                            Delivery::NotStarted
+                        });
                     }
                     batch = recruitment.next();
                 }
@@ -967,8 +1001,12 @@ impl<A: Adapter<E>, E: Failure> Worker<'_, A, E> {
                 (own, role)
             }
         };
-        // Each caller adds its own failed initial attempt after any handoff.
-        assert!(report.attempts < group.limit && report.conflicts <= report.attempts);
+        Ok(self.count_first(report, role))
+    }
+
+    // Each caller adds its own failed initial attempt after any handoff.
+    fn count_first(&self, mut report: Report<A::Output, E>, role: Role) -> RunReport<A::Output, E> {
+        assert!(report.attempts < self.group.limit && report.conflicts <= report.attempts);
         report.attempts += 1;
         report.conflicts += 1;
         (report, role)

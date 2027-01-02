@@ -1,8 +1,8 @@
 //! Bounded recruitment and asynchronous reply delivery.
 
 use super::{
-    Admission, AtomicBool, AtomicU64, Batch, BatchLayout, ConfigError, Delegation, Lane, MAX_TURNS,
-    Recruitment, Role, SeqCst, Turns, WorkerError, allocate,
+    Admission, AtomicBool, AtomicU64, Batch, BatchLayout, ConfigError, Delegation, Delivery, Lane,
+    MAX_TURNS, Recruitment, Role, SeqCst, Turns, WorkerError, allocate,
     asynchronous::{AsyncConfigError, AsyncError},
 };
 use alloc::vec::Vec;
@@ -21,7 +21,7 @@ type Reply<S> = Request<Report<<S as AsyncStore>::Reply, <S as AsyncStore>::Fail
 
 enum Message<S: AsyncStore> {
     Pending(S::Request),
-    Reply(Reply<S>),
+    Reply(Delivery<Reply<S>>),
 }
 
 #[repr(align(128))]
@@ -56,7 +56,7 @@ impl<S: AsyncStore> Slot<S> {
         input
     }
 
-    fn take_reply(&self) -> Reply<S> {
+    fn take_reply(&self) -> Delivery<Reply<S>> {
         let Some(Message::Reply(reply)) = self.message.try_with(Option::take).unwrap() else {
             unreachable!("missing delegated reply")
         };
@@ -190,7 +190,7 @@ impl<S: AsyncStore, D: Delegation, P: WakerPort<Q>, const Q: usize> Engine<S, D,
         cx: &mut S::Context,
         packet: Prepared<S::Request>,
         participate: bool,
-    ) -> Result<(Reply<S>, Role), AsyncError> {
+    ) -> Result<(Reply<S>, Role, bool), AsyncError> {
         let mut member = None;
         poll_fn(move |task| {
             self.protect(|| {
@@ -201,7 +201,7 @@ impl<S: AsyncStore, D: Delegation, P: WakerPort<Q>, const Q: usize> Engine<S, D,
                             return Poll::Ready(Err(AsyncError::Poisoned));
                         }
                         let prefix = match self.start(*id, cx, packet, participate) {
-                            Ok(done) => return Poll::Ready(Ok(done)),
+                            Ok((reply, role)) => return Poll::Ready(Ok((reply, role, false))),
                             Err(prefix) => prefix,
                         };
                         // The worker cannot release this ID even if the future
@@ -227,10 +227,23 @@ impl<S: AsyncStore, D: Delegation, P: WakerPort<Q>, const Q: usize> Engine<S, D,
                 let failed = self.failed();
                 let slot = &self.slots[peer];
                 if slot.finished.load(SeqCst) {
-                    let reply = slot.take_reply();
+                    let delivery = slot.take_reply();
                     receiver.consumed = true;
                     *id = Some(peer);
-                    Poll::Ready(Ok((reply, Role::Member(receiver.prefix))))
+                    let role = Role::Member(receiver.prefix);
+                    match delivery {
+                        Delivery::Completed(reply) => Poll::Ready(Ok((reply, role, false))),
+                        Delivery::NotStarted => {
+                            // Detach before running locally. Only a live receiver
+                            // may execute, under the original remaining budget.
+                            drop(member.take());
+                            if self.failed() {
+                                return Poll::Ready(Err(AsyncError::Poisoned));
+                            }
+                            let reply = self.retry(cx, packet.request);
+                            Poll::Ready(Ok((reply, role, true)))
+                        }
+                    }
                 } else if failed {
                     Poll::Ready(Err(AsyncError::Poisoned))
                 } else {
@@ -322,7 +335,12 @@ impl<S: AsyncStore, D: Delegation, P: WakerPort<Q>, const Q: usize> Engine<S, D,
                     *word = batch.word;
                     for peer in batch.ids().skip(1) {
                         let slot = &self.slots[peer];
-                        let reply = self.retry(cx, slot.take_request());
+                        let input = slot.take_request();
+                        let reply = if S::can_execute(cx, input) {
+                            Delivery::Completed(self.retry(cx, input))
+                        } else {
+                            Delivery::NotStarted
+                        };
                         slot.put(Message::Reply(reply));
                         if !self.finish_side(peer) {
                             self.replies.port().wake(peer);

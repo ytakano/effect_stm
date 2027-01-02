@@ -9,6 +9,19 @@ use std::{
 };
 use stm::ConflictReason;
 
+impl<A: Adapter<E>, E: Failure> Worker<'_, A, E> {
+    // Tests that stage admissions manually expect every peer to run.
+    fn finish(
+        &self,
+        cx: &mut A::Context,
+        request: A::Request,
+        lane: &AtomicU64,
+        admission: Admission,
+    ) -> RunReport<A::Output, E> {
+        self.try_finish(cx, request, lane, admission).unwrap()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Op {
     Read,
@@ -801,11 +814,11 @@ fn empty_observation_does_not_drop_a_racing_append_and_loser_runs_solo() {
     assert_eq!(lane.load(SeqCst), 0);
     assert!(recruitment.next().is_none());
     let slot = coordinator.slot(1);
-    slot.send(
-        coordinator
-            .adapter
-            .run(&mut cx, slot.take_request(), policy(2)),
-    );
+    slot.send(Delivery::Completed(coordinator.adapter.run(
+        &mut cx,
+        slot.take_request(),
+        policy(2),
+    )));
     assert_eq!(winner.finish(&mut cx, op, lane, joined).0.result, Ok(2));
     let (result, role) = loser.finish(&mut cx, Op::Add(0, 10), lane, lost);
     assert_eq!((result.result, role), (Ok(12), Role::Solo));
@@ -916,17 +929,60 @@ fn reply_sent_between_last_poll_and_poison_is_preserved() {
     let slot = Slot::<Op, u32>::default();
     let failed = AtomicBool::new(false);
     assert!(!slot.ready.load(SeqCst));
-    slot.send(Report {
+    slot.send(Delivery::Completed(Report {
         result: Ok(42),
         attempts: 1,
         conflicts: 0,
-    });
+    }));
     failed.store(true, SeqCst);
     let unexpected_yield = || panic!("poison must skip the yield hook");
     slot.after_spin(&failed, unexpected_yield);
-    assert_eq!(slot.receive(&failed, unexpected_yield).result, Ok(42));
+    assert!(matches!(
+        slot.receive(&failed, unexpected_yield),
+        Delivery::Completed(Report { result: Ok(42), .. })
+    ));
     assert!(!slot.ready.load(SeqCst));
     assert!(slot.message.try_lock().unwrap().is_none());
+}
+
+#[test]
+fn poison_after_handback_forbids_a_local_retry() {
+    static WAITING: AtomicBool = AtomicBool::new(false);
+    static RESUME: AtomicBool = AtomicBool::new(false);
+    let group = group(2, 3).with_yield_hook(|| {
+        WAITING.store(true, SeqCst);
+        let start = Instant::now();
+        while !RESUME.load(SeqCst) {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::yield_now();
+        }
+    });
+    let leader = group.worker().unwrap();
+    let mut member = group.worker().unwrap();
+    let lane = &group.lanes[0].0;
+    let op = Op::Add(0, 1);
+    assert!(matches!(leader.admit(lane, op), Admission::Leader));
+    let mut cx = Context {
+        conflict: Some(1),
+        ..Context::default()
+    };
+    thread::scope(|scope| {
+        let job = scope.spawn(|| member.run(&mut cx, op, true));
+        let start = Instant::now();
+        while !WAITING.load(SeqCst) {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::yield_now();
+        }
+        let slot = group.slot(1);
+        assert_eq!(slot.take_request(), op);
+        slot.send(Delivery::NotStarted);
+        group.failed.store(true, SeqCst);
+        RESUME.store(true, SeqCst);
+        assert!(job.join().is_err());
+    });
+    assert_eq!(cx.calls, [(op, policy(1))]);
+    assert_eq!(group.adapter.value.load(SeqCst), 0);
+    assert!(!group.slot(1).ready.load(SeqCst));
 }
 
 #[test]

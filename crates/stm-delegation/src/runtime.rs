@@ -166,6 +166,10 @@ impl<S: Store, D: Delegation> Adapter<S::Failure> for Generated<S, D> {
         S::conflict_slot(cx)
     }
 
+    fn can_execute(&self, cx: &Self::Context, request: Self::Request) -> bool {
+        S::can_execute(cx, request.request)
+    }
+
     fn run(
         &self,
         cx: &mut Self::Context,
@@ -304,6 +308,18 @@ impl<S: Store, D: Delegation> RuntimeWorker<'_, S, D> {
     #[doc(hidden)]
     pub fn context_mut(&mut self) -> &mut S::Context {
         &mut self.context
+    }
+
+    /// Borrow the store used to prepare packets for this worker.
+    #[doc(hidden)]
+    pub fn store(&self) -> &S {
+        &self.worker.group.adapter.store
+    }
+
+    /// Whether the last submission was handed back before any peer attempt.
+    #[doc(hidden)]
+    pub fn last_not_started(&self) -> bool {
+        self.worker.last_not_started
     }
 
     /// Submit a packet prepared for this store. A capacity restriction can

@@ -176,8 +176,14 @@ pub trait Store: Sync {
     fn context(&self) -> Self::Context;
     /// Optional physical slot of a conflict, invalidated by the next begin.
     fn conflict_slot(cx: &Self::Context) -> Option<usize>;
+    /// Whether a leader's scratch can service this peer without growing.
+    /// This check must not start an attempt. On refusal the issuer retains
+    /// its remaining budget and checks admission again through `run`.
+    fn can_execute(_cx: &Self::Context, _request: Self::Request) -> bool {
+        true
+    }
     /// Run an immutable packet with the supplied policy.
-    /// Reject a packet from another store before starting any attempt.
+    /// Check store identity and admission before starting any attempt.
     fn run(
         &self,
         cx: &mut Self::Context,

@@ -33,6 +33,8 @@ struct Script {
 #[derive(Clone, Copy, PartialEq)]
 enum Input {
     Direct,
+    Handback,
+    Closed,
     Leader,
     Update,
     Condition,
@@ -54,6 +56,11 @@ impl AsyncStore for Script {
     }
     fn conflict_slot(_: &u32) -> Option<usize> {
         None
+    }
+
+    fn can_execute(cx: &u32, request: Input) -> bool {
+        assert_eq!(*cx, 2);
+        !matches!(request, Input::Handback | Input::Closed)
     }
 
     fn request(domain: &Domain<Self>, cx: &mut u32, request: Input, policy: Policy) -> Reply<Self> {
@@ -92,13 +99,20 @@ impl AsyncStore for Script {
             script.resume.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
             Ok(42)
         } else {
-            assert_eq!(*cx, 3, "the leader must use its own scratch");
+            if matches!(request, Input::Handback | Input::Closed) {
+                assert_eq!(*cx, 2, "only the issuer can resume this call");
+                if request == Input::Closed {
+                    return stm::dispatch::rejected(Error::WouldBlock);
+                }
+            } else {
+                assert_eq!(*cx, 3, "the leader must use its own scratch");
+            }
             script.executed.fetch_add(1, SeqCst);
             match request {
                 Input::Condition => Err(Error::WouldBlock),
-                Input::Update => Ok(99),
+                Input::Update | Input::Handback => Ok(99),
                 Input::Panic => panic!("test unwind during delegation"),
-                Input::Leader | Input::Direct => unreachable!(),
+                Input::Leader | Input::Direct | Input::Closed => unreachable!(),
             }
         };
         Request {
@@ -183,6 +197,7 @@ enum Timing {
     Replace,
     DropBefore,
     DropAfter,
+    PoisonAfter,
 }
 
 fn handoff(input: Input, timing: Timing) {
@@ -211,7 +226,7 @@ fn handoff(input: Input, timing: Timing) {
             let mut cx = 0;
             let packet = Prepared::new(Input::Leader, 1, &[0]);
             let future = engine.issue(&mut leader, &mut cx, packet, true);
-            let Poll::Ready(Ok((own, Role::Leader(turns)))) =
+            let Poll::Ready(Ok((own, Role::Leader(turns), false))) =
                 poll(core::pin::pin!(future), &Arc::default())
             else {
                 panic!("the leader must complete in one poll")
@@ -252,15 +267,28 @@ fn handoff(input: Input, timing: Timing) {
                 drop(future);
                 return;
             }
+            if timing == Timing::PoisonAfter {
+                engine.failed.store(true, SeqCst);
+            }
             poll(future.as_mut(), &latest)
         };
-        if input == Input::Panic {
+        if input == Input::Panic || timing == Timing::PoisonAfter {
             assert!(matches!(result, Poll::Ready(Err(AsyncError::Poisoned))));
         } else {
-            let Poll::Ready(Ok((reply, Role::Member(prefix)))) = result else {
+            let Poll::Ready(Ok((reply, Role::Member(prefix), not_started))) = result else {
                 panic!("missing reply")
             };
             assert!(prefix.ids().eq([0, 1]));
+            assert_eq!(
+                not_started,
+                matches!(input, Input::Handback | Input::Closed)
+            );
+            if input == Input::Closed {
+                assert_eq!((reply.report.attempts, reply.report.conflicts), (1, 1));
+                assert_eq!(reply.report.result, Err(Error::WouldBlock));
+                assert_eq!(reply.retry, None);
+                return;
+            }
             assert_eq!((reply.report.attempts, reply.report.conflicts), (3, 2));
             if input == Input::Condition {
                 assert_eq!(reply.report.result, Err(Error::WouldBlock));
@@ -271,12 +299,15 @@ fn handoff(input: Input, timing: Timing) {
             }
         }
     });
-    assert_eq!(scratch, 1);
-    assert_eq!(engine.store().executed.load(SeqCst), 1);
+    let returned = matches!(input, Input::Handback | Input::Closed);
+    let resumed = returned && matches!(timing, Timing::Early | Timing::Replace);
+    assert_eq!(scratch, 1 + u32::from(resumed));
+    let executed = !returned || (resumed && input != Input::Closed);
+    assert_eq!(engine.store().executed.load(SeqCst), u64::from(executed));
     assert!(engine.replies.port().target.lock().unwrap().is_none());
     assert_eq!(engine.replies.block(0).allocated.load(SeqCst), 0);
-    if input == Input::Panic {
-        assert!(engine.store().poisoned.load(SeqCst));
+    if engine.failed() {
+        assert_eq!(engine.store().poisoned.load(SeqCst), input == Input::Panic);
         assert_eq!(engine.register(), Err(WorkerError::Poisoned));
     } else {
         assert_eq!(engine.lanes[0].0.load(SeqCst), 0);
@@ -330,6 +361,20 @@ fn prepared_packet_can_opt_out_without_losing_issuer_history() {
         );
     }
     assert_eq!(*worker.context_mut(), 33);
+}
+
+#[test]
+fn only_live_members_resume_after_a_handback_and_recheck_admission() {
+    for timing in [
+        Timing::Early,
+        Timing::Replace,
+        Timing::DropBefore,
+        Timing::DropAfter,
+        Timing::PoisonAfter,
+    ] {
+        handoff(Input::Handback, timing);
+    }
+    handoff(Input::Closed, Timing::Replace);
 }
 
 #[test]
@@ -426,14 +471,14 @@ fn bounded_detach_and_reuse_histories() {
             }
         };
         let reply = |value| {
-            Message::Reply(Request {
+            Message::Reply(Delivery::Completed(Request {
                 report: Report {
                     result: Ok(value),
                     attempts: 2,
                     conflicts: 1,
                 },
                 retry: None,
-            })
+            }))
         };
         let mut old = Some(register());
         slot.put(Message::Pending(Input::Update));
@@ -463,7 +508,10 @@ fn bounded_detach_and_reuse_histories() {
         assert!(slot.take_request() == Input::Condition);
         slot.put(reply(42));
         assert!(!engine.finish_side(1));
-        assert_eq!(slot.take_reply().report.result, Ok(42));
+        let Delivery::Completed(reply) = slot.take_reply() else {
+            panic!("missing reply")
+        };
+        assert_eq!(reply.report.result, Ok(42));
         next.as_mut().unwrap().consumed = true;
         drop(next);
         engine.release(1);
