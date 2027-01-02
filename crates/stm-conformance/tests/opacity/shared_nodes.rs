@@ -1,14 +1,12 @@
 //! Two independent sources share a target. Use a fresh backend image so
 //! the first attempted mutation starts with no earlier writer or clock.
-use super::{Event, Gate, Observed, Recorder, history, thread};
+use super::{Event, Gate, Observed, Recorder, fixture, history, thread};
 use stm::{
     Backend, Fault, Policy,
     containers::{Failure, Report},
 };
 use stm_backends::model::*;
 
-#[path = "../support/fixture.rs"]
-mod fixture;
 #[path = "../or_else_wait/image.rs"]
 mod image;
 

@@ -199,6 +199,7 @@ impl Graph {
 fn convert(err: RefFailure) -> Failure {
     match err {
         RefFailure::StillReferenced => Failure::StillReferenced,
+        RefFailure::Full => Failure::Full,
         RefFailure::Stm(f) => Failure::Stm(f),
         _ => panic!("unexpected failure {err:?}"),
     }
@@ -266,4 +267,93 @@ fn replay<B: Backend>(module: &stm_compiler::containers::Module) {
 fn c09_every_cell_matches_recounted_incoming_edges() {
     let module = stm_compiler::containers::compile(SOURCE.parse().unwrap()).unwrap();
     backends::for_backends!(fixed B => replay::<B>(&module));
+}
+
+#[path = "shared_nodes/costs.rs"]
+mod costs;
+#[path = "or_else/logged.rs"]
+mod logged;
+
+mod unreachable_graph {
+    use super::*;
+
+    fixture! {
+        pub mod isolated {
+            pub struct Node { next: Ref<Node> }
+            pub shared { p: Pool<Node, 2>, root: Ref<p> }
+            pub transaction run(mode: u32) -> bool {
+                if mode == 0 {
+                    let b = alloc(p);
+                    let a = alloc(p);
+                    write(root,b);
+                    write(p[a].next,b);
+                    return true;
+                }
+                if mode == 1 { return is_null(alloc(p)); }
+                let b = read(root);
+                write(root,null(p));
+                free(p,b);
+                true
+            }
+        }
+    }
+
+    #[test]
+    fn unreachable_nodes_keep_their_slot_and_edges() {
+        type B = Inspect<stm_backends::Tl2>;
+        let db = isolated::Stm::<B>::new().unwrap();
+        let mut cx = isolated::Context::<B>::new();
+        let module = stm_compiler::containers::compile(SOURCE.parse().unwrap()).unwrap();
+        let tx = &module.transactions[0];
+        let mut model = Model::new(&module.store);
+        for (mode, expected) in [
+            (0, Ok(true)),
+            (1, Err(Failure::Full)),
+            (2, Err(Failure::StillReferenced)),
+        ] {
+            let report = isolated::run::bind(&db, mode)
+                .unwrap()
+                .run(&mut cx, Policy::max_attempts(1).unwrap());
+            assert_eq!(report.result, expected);
+            let result = model.run(&tx.args, &tx.code, &[Value::U32(mode)]);
+            assert_eq!(result.map_err(convert), expected.map(Value::Bool));
+            assert_eq!(B::snapshot::<8>(), [0, 3, 2, 0, 3, 0, 5, 5]);
+        }
+    }
+}
+
+#[test]
+fn cut_a_cycle_before_freeing_its_nodes() {
+    use network::*;
+    let module = stm_compiler::containers::compile(SOURCE.parse().unwrap()).unwrap();
+    let tx = &module.transactions[0];
+    let mut model = Model::new(&module.store);
+    let db = Stm::<stm_backends::SsStm>::new().unwrap();
+    let mut cx = Context::<stm_backends::SsStm>::new();
+    let policy = Policy::max_attempts(1)
+        .unwrap()
+        .with_instruction_budget(change::K);
+    let blocked = Err(Failure::StillReferenced);
+    for (op, i, j, expected) in [
+        (0, 0, 0, Ok(42)),
+        (0, 1, 0, Ok(42)),
+        (1, 0, 1, Ok(42)), // X -> Y
+        (1, 1, 0, Ok(42)), // Y -> X
+        (5, 0, 0, blocked),
+        (5, 1, 0, blocked),
+        (1, 1, 3, Ok(42)), // Cut Y -> X.
+        (5, 0, 0, Ok(0)),  // Release X and its edge to Y.
+        (2, 1, 1, Ok(42)), // Y -> Y
+        (5, 1, 0, blocked),
+        (2, 1, 3, Ok(42)),
+        (5, 1, 0, Ok(0)),
+    ] {
+        let args = [Value::U32(op), Value::U32(i), Value::U32(j), Value::U64(42)];
+        let logical = model.run(&tx.args, &tx.code, &args);
+        assert_eq!(logical.map_err(convert), expected.map(Value::U64));
+        let actual = change::bind(&db, op, i, j, 42)
+            .unwrap()
+            .run(&mut cx, policy);
+        assert_eq!(actual.result, expected);
+    }
 }

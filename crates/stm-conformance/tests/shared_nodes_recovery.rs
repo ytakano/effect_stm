@@ -344,3 +344,89 @@ fn exact_allocation_logs_and_budget_include_initialization_and_local_checks() {
         reserve::<3, 5>(budget, Err(Failure::Stm(Fault::Budget)));
     }
 }
+
+#[test]
+fn metered_allocation_matches_the_observed_reference_at_every_cut() {
+    use stm_ir::containers::{Method, Operation, Store};
+    use stm_reference::containers::Observer;
+
+    struct Allocation {
+        remaining: u32,
+        accesses: Vec<Event>,
+    }
+
+    impl Observer for Allocation {
+        fn tick(&mut self) -> Result<(), Error> {
+            self.remaining = self
+                .remaining
+                .checked_sub(1)
+                .ok_or(Error::Stm(Fault::Budget))?;
+            Ok(())
+        }
+
+        fn operation(
+            &mut self,
+            _: &Store,
+            op: Operation,
+            _: &[&Value],
+            logical: &Result<Value, Error>,
+        ) -> Result<(), Error> {
+            match op.method {
+                Method::IsNull => return Ok(()),
+                Method::Alloc => assert_eq!(
+                    *logical,
+                    Ok(Value::Ref {
+                        pool: 0,
+                        slot: 1,
+                        generation: 1
+                    })
+                ),
+                _ => panic!("unexpected reserve operation {op:?}"),
+            }
+            // The first allocation consumes slot 1 and leaves slot 2 at the head.
+            for event in [
+                Event::Read(0, 1),
+                Event::Read(1, 0),
+                Event::Read(2, 2),
+                Event::Write(0, 2),
+                Event::Write(1, 3),
+                Event::Write(2, 0),
+                Event::Write(3, 0),
+                Event::Write(4, 0),
+            ] {
+                self.tick()?;
+                self.accesses.push(event);
+            }
+            Ok(())
+        }
+    }
+
+    let module = stm_compiler::containers::compile(SOURCE.parse().unwrap()).unwrap();
+    let tx = module
+        .transactions
+        .iter()
+        .find(|t| t.name == "reserve")
+        .unwrap();
+    let mut cx = Context::<Logged>::new();
+    for budget in 0..=graph::reserve::K {
+        let mut observer = Allocation {
+            remaining: budget,
+            accesses: Vec::new(),
+        };
+        let expected =
+            Model::new(&module.store).run_observed(&tx.args, &tx.code, &[], &mut observer);
+        let db = Stm::<Logged>::new().unwrap();
+        let (report, mut events) = logged::capture(|| {
+            graph::reserve::bind(&db)
+                .unwrap()
+                .run_metered(&mut cx, policy(1).with_instruction_budget(budget))
+        });
+        events.retain(|e| matches!(e, Event::Read(..) | Event::Write(..)));
+        let actual = report.result.map(Value::Bool).map_err(|e| match e {
+            Failure::Stm(f) => Error::Stm(f),
+            _ => panic!("unexpected reserve error {e:?}"),
+        });
+        assert_eq!(actual, expected, "budget={budget}");
+        assert_eq!(events, observer.accesses, "budget={budget}");
+    }
+}

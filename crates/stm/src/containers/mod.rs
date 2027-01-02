@@ -34,7 +34,9 @@ pub enum Failure {
     Invalid,
     Poisoned,
     Stm(Fault),
-    RetryLimit { last: crate::ConflictReason },
+    RetryLimit {
+        last: crate::ConflictReason,
+    },
 }
 impl core::fmt::Display for Failure {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {

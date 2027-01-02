@@ -2,7 +2,6 @@
 //! Only the workers are observed. Seed through the public API except for
 //! the adjustment fixtures, whose test module has no allocation operation.
 use super::*;
-#[cfg(feature = "model")]
 use crate::fixture;
 use crate::images::samples::{
     Context, Image, Packet, PacketNode, Sample, SampleNode, assign, fetch, inspect, publish,
@@ -10,9 +9,6 @@ use crate::images::samples::{
 };
 use crate::pool_oracle::{Scheme, Strategy, for_managers};
 use crate::sample_oracle::{Pair, Record, Request, Slot, Stack, sample_words};
-#[cfg(not(feature = "model"))]
-#[path = "../support/fixture.rs"]
-mod fixture;
 #[path = "../support/word_failures.rs"]
 mod support;
 use support::word_failures as adjust;

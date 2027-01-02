@@ -712,7 +712,6 @@ mod pool_races;
 #[path = "opacity/quota_races.rs"]
 mod quota_races;
 
-#[cfg(feature = "model")]
 #[path = "support/fixture.rs"]
 mod fixture;
 
