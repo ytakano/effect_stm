@@ -2,9 +2,12 @@
 """Build a standalone no_std image, then check its completion words through QMP."""
 
 import argparse
+import fcntl
+from functools import cache
 import json
 import os
 from pathlib import Path
+import re
 import select
 import subprocess
 import time
@@ -27,10 +30,52 @@ def run(*args, output=None, env=None):
         subprocess.run(args, check=True, env=env)
 
 
+@cache
+def versions(arch):
+    commands = [["rustc", "+stable", "-vV"], ["cargo", "+stable", "--version"]]
+    commands.extend([tool, "--version"] for tool in
+                    ("clang", "ld.lld", "llvm-objdump", f"qemu-system-{arch}"))
+    return {" ".join(cmd): subprocess.check_output(cmd, text=True).strip() for cmd in commands}
+
+
+def audit(tree, symbols, features):
+    for forbidden in ("stm-reference", "stm-compiler", "stm-ir", "stm-macros",
+                      "stm-host", "stm-alloc", "stm-delegation"):
+        if forbidden in tree:
+            raise RuntimeError(f"unexpected runtime dependency: {forbidden}")
+    if ("test-hooks" in tree) != ("boundaries" in features):
+        raise RuntimeError("unexpected test hook configuration")
+    emulated = bool({"emulated-atomic64", "boundaries"} & set(features))
+    if ("unsafe-assume-single-core" in tree) != emulated:
+        raise RuntimeError("unexpected single-core assumption")
+    if re.search(r"__rust_(?:alloc|dealloc|realloc)|alloc::alloc::|stm_backends::model::", symbols):
+        raise RuntimeError("unexpected allocator or model symbol")
+    if "probes" in features:
+        return
+    if any(name in symbols for name in ("stm_baremetal::control::", "irq_mask", "TICK_PCS")):
+        raise RuntimeError("unexpected control in a baseline image")
+    selected = set(features).intersection(BACKENDS)
+    names = {"global": "global-try", "ss-stm": "ss-stm"}
+    expected = {names.get(b, b + "-bounded") for b in selected}
+    lines = re.findall(r"stm-backends v[^\n]*?\[([^]]*)\]", tree)
+    options = {"version32", "version64", "emulated-atomic64"}
+    if not lines or any(set(line.split(",")) - options != expected for line in lines):
+        raise RuntimeError(f"unexpected backend selection: {lines}")
+    # DCTL and DCOTL are specializations in the same Rust module.
+    modules = {"dcotl": "dctl", "ss-stm": "ss_stm", "2plsf": "two_plsf"}
+    allowed = {modules.get(b, b) for b in selected}
+    for b in BACKENDS:
+        name = modules.get(b, b)
+        if name not in allowed and f"::{name}::" in symbols:
+            raise RuntimeError(f"unexpected backend module: {name}")
+
+
 def build(board, width, features):
     target, arch, _, cpu, _ = BOARDS[board]
     path = OUT / "images" / board / f"{width}-{'-'.join(features)}"
     path.mkdir(parents=True, exist_ok=True)
+    for stale in ("result.json", "samples.json"):
+        (path / stale).unlink(missing_ok=True)
     flags = ["--locked", "--manifest-path", ROOT / "Cargo.toml", "--target", target,
              "--features", ",".join([f"version{width}", *features])]
     env = dict(os.environ, CARGO_TARGET_DIR=str(OUT))
@@ -43,9 +88,6 @@ def build(board, width, features):
     tree = path / "dependencies.txt"
     run("cargo", "+stable", "tree", *flags, "--edges", "normal,no-proc-macro",
         "--format", "{p} [{f}]", output=tree, env=env)
-    for forbidden in ("stm-reference", "stm-compiler", "stm-ir", "stm-macros", "stm-host"):
-        if forbidden in tree.read_text():
-            raise RuntimeError(f"unexpected runtime dependency: {forbidden}")
     obj = path / "start.o"
     image = path / "board.elf"
     lib = OUT / target / "release" / "libstm_board.a"
@@ -54,8 +96,10 @@ def build(board, width, features):
     run(*cc, "-c", ROOT / board / "start.S", "-o", obj)
     run("ld.lld", "-T", ROOT / board / "link.ld", "--gc-sections", obj, lib,
         "-o", image, f"-Map={path / 'link.map'}")
-    run("llvm-objdump", "-d", image, output=path / "assembly.txt")
+    options = ["--mcpu=cortex-m55"] if board == "m55" else []
+    run("llvm-objdump", "-d", *options, image, output=path / "assembly.txt")
     run("llvm-nm", "-n", "-S", "-C", image, output=path / "symbols.txt")
+    audit(tree.read_text(), (path / "symbols.txt").read_text(), features)
     if board == "x86_64":
         run("llvm-objcopy", "-O", "binary", image, path / "board.bin")
         image = path / "board.bin"
@@ -108,7 +152,7 @@ def samples(qmp, image):
         start = int(address, 16)
         if symbol in ("PROBE_INFO", "TICK_PCS"):
             locations[symbol] = start
-        if "stm_spi::Attempt>::" in symbol:
+        if "::multiverse::Tx" in symbol and "stm_spi::Attempt>::" in symbol:
             for suffix, region in [("read", "body"), ("write", "body"), ("commit", "commit")]:
                 if f"Attempt>::{suffix}" in symbol:
                     ranges[region].append(range(start, start + int(size, 16)))
@@ -131,6 +175,8 @@ def check(board, image, expected, probes=False):
            "2" if probes and arch != "arm" else "1",
            "-display", "none", "-serial", "null", "-monitor", "none",
            "-qmp", "stdio", "-no-reboot", "-kernel", image]
+    metadata = dict(versions=versions(arch), qemu=list(map(str, cmd)), expected=expected)
+    (image.parent / "run.json").write_text(json.dumps(metadata, indent=2) + "\n")
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as proc:
         try:
             qmp = Monitor(proc)
@@ -143,6 +189,7 @@ def check(board, image, expected, probes=False):
                 raise RuntimeError(f"{image}: flags={flags:#x} expected={expected:#x} status={done:#x}")
             if probes:
                 samples(qmp, image)
+            (image.parent / "result.json").write_text(json.dumps(dict(flags=flags, status=done)) + "\n")
             print(f"PASS {board} {image.parent.name} flags={flags:#x}", flush=True)
             qmp.command("quit")
             proc.wait(timeout=3)
@@ -181,4 +228,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    # The static library path is shared across feature sets for each target.
+    OUT.mkdir(exist_ok=True)
+    with (OUT / "runner.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        main()
