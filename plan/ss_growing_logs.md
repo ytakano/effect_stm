@@ -2,7 +2,10 @@
 
 [Issue #48](https://github.com/ytakano/effect_stm/issues/48) の設計案。調査対象は
 [`07bcc63`](https://github.com/ytakano/effect_stm/tree/07bcc63a341a75c45c684a238e3d5c940042b5fb)。
-新たに提案する型名と API は仮称で、未実装である。
+段階9までの実装と第9節の比較を完了した。以下は設計時の検討と受入条件を残した記録である。
+現在の API と制限は[利用手順](../docs/ss_growing_logs.md)、実装上の選択と試験範囲は
+[検証記録](../docs/ss_growing_logs_validation.md)、処理率・遅延・メモリは
+[短縮比較](../docs/ss_growing_logs_bench.md)を参照。
 
 **固定ストアのセル別 SS-STM から実装できる。** 小さいログをワーカーに埋め込み、
 容量不足で試行が終了したら、不足した側だけにブロックを追加して同じ入力を再投入する。
