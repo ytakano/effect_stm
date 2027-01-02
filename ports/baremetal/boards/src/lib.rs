@@ -9,6 +9,8 @@ mod boundaries;
 compile_error!("emulated-atomic64 requires the privileged single-core M55 board");
 #[cfg(feature = "probes")]
 mod probes;
+#[cfg(all(feature = "probes", not(target_arch = "arm")))]
+mod smp;
 #[cfg(feature = "probes")]
 mod tasks;
 

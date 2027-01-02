@@ -82,7 +82,6 @@ long_mode:
     mov $low_top, %rsp
 #ifdef PROBES
     call init_interrupts
-    call start_secondary
     sti
 #endif
     call run_trials
@@ -140,6 +139,7 @@ stack_used:
 
 // The probe machine has exactly two CPUs with xAPIC IDs 0 and 1. QEMU
 // accepts INIT followed by one SIPI without a physical reset delay.
+.global start_secondary
 start_secondary:
     mov $ap_boot, %esi
     mov $AP_BASE, %edi
@@ -151,6 +151,7 @@ start_secondary:
     movl $0x4500, 0x300(%rdx)
     movl $0x01000000, 0x310(%rdx)
     movl $(0x4600 + (AP_BASE >> 12)), 0x300(%rdx)
+    xor %eax, %eax
     ret
 
 .code16

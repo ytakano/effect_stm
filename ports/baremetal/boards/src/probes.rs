@@ -64,10 +64,6 @@ extern "C" fn on_tick(pc: usize) {
     }
 }
 
-#[cfg(not(target_arch = "arm"))]
-#[unsafe(no_mangle)]
-extern "C" fn secondary_main() {}
-
 fn nested() -> bool {
     if masked() {
         return false;
@@ -107,6 +103,8 @@ fn sample() -> bool {
 pub(super) fn run() -> u32 {
     let flags =
         u32::from(nested()) | u32::from(sample()) << 1 | u32::from(super::tasks::run()) << 2;
+    #[cfg(not(target_arch = "arm"))]
+    let flags = flags | (u32::from(super::smp::run()) << 3);
     // SAFETY: The startup code painted the low stack before any calls.
     PROBE_INFO[1].store(unsafe { stack_used() }, SeqCst);
     flags

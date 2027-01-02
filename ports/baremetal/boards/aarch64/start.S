@@ -25,15 +25,6 @@ _start:
     cmp sp, x0
     b.hi 1b
 
-    // Publish the initialized image before PSCI CPU_ON via QEMU's HVC
-    // conduit. Only the boot CPU configures and receives interrupts.
-    dsb sy
-    ldr x0, =0xc4000003
-    mov x1, #1
-    adr x2, .Lsecondary
-    mov x3, #0
-    hvc #0
-    cbnz w0, .Lfailed
     bl .Lsetup_irq
 #endif
     bl run_trials
@@ -75,6 +66,18 @@ _start:
     .ltorg
 
 #ifdef PROBES
+.global start_secondary
+start_secondary:
+    // Publish the initialized image before PSCI CPU_ON via QEMU's HVC
+    // conduit. Only the boot CPU configures and receives interrupts.
+    dsb sy
+    ldr x0, =0xc4000003
+    mov x1, #1
+    adr x2, .Lsecondary
+    mov x3, #0
+    hvc #0
+    ret
+
 .Lsecondary:
     msr daifset, #0xf
     ldr x0, =__secondary_stack
