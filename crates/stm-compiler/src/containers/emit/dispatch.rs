@@ -58,7 +58,10 @@ fn destinations(store: &Store, code: &[Step]) -> Vec<usize> {
                             container(dst);
                             container(op.field);
                         }
-                        PushFront
+                        Alloc
+                        | Free
+                        | NodeWrite(_)
+                        | PushFront
                         | PushBack
                         | PopFront
                         | PopBack
@@ -67,7 +70,11 @@ fn destinations(store: &Store, code: &[Step]) -> Vec<usize> {
                         | DequeWrite { .. } => {
                             container(op.field);
                         }
-                        Read
+                        Null
+                        | IsNull
+                        | SameRef
+                        | NodeRead(_)
+                        | Read
                         | ReadField(_)
                         | Len
                         | PeekFront

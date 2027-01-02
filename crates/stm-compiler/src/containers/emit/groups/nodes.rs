@@ -80,6 +80,13 @@ pub(super) fn writes_data(store: &Store, op: Operation) -> bool {
         | Get
         | Range
         | RangeAt
+        | Alloc
+        | Free
+        | Null
+        | IsNull
+        | SameRef
+        | NodeRead(_)
+        | NodeWrite(_)
         | DequeRead { .. } => return false,
     };
     store.fields()[field]

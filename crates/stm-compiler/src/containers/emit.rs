@@ -3,6 +3,7 @@ mod dispatch;
 #[cfg(feature = "version-groups")]
 mod groups;
 mod local;
+mod nodes;
 mod storage;
 use super::{
     Api, Binary, CheckedModule, Kind, Method, Module, Operation, Step, Store, Transaction, Ty,
@@ -27,12 +28,13 @@ fn ty(t: Ty, defs: &Definitions) -> TokenStream {
             let name = crate::generate::scalar_ident(t);
             quote!(__p::#name)
         }
+        Ty::Ref(_) | Ty::Value(Type::NodeRef(_)) => quote!(__p::u32),
         Ty::SymbolId => quote!(__c::SymbolId),
         Ty::FixedStr(n) => {
             let n = n as usize;
             quote!(__c::FixedStr<#n>)
         }
-        Ty::Value(Type::Struct(i) | Type::Enum(i)) => {
+        Ty::Value(Type::Struct(i) | Type::Enum(i)) | Ty::Node(_, i) => {
             let name = ident(defs[i].name());
             quote!(super::#name)
         }
@@ -44,6 +46,9 @@ fn ty(t: Ty, defs: &Definitions) -> TokenStream {
 fn codec(i: usize, defs: &Definitions, rt: &TokenStream) -> TokenStream {
     let def = &defs[i];
     let name = ident(def.name());
+    if defs.has_refs(i) {
+        return nodes::record(i, defs, rt);
+    }
     let decl = crate::generate::declaration(defs, i, rt);
     let words = Ty::Value(match def {
         TypeDef::Struct(_) => Type::Struct(i),
@@ -321,7 +326,7 @@ fn container(store: &Store, field: usize) -> TokenStream {
             );
             quote!(__c::Tree::<#k,#v,#f,#h #limit>::new(#base))
         }
-        Kind::Var | Kind::Value(..) => unreachable!(),
+        Kind::Var | Kind::Value(..) | Kind::Pool(..) | Kind::Root(_) => unreachable!(),
     }
 }
 
@@ -425,6 +430,9 @@ fn call(
     if matches!(field.kind, Kind::Value(..)) {
         return value_access(store, op, &args, access);
     }
+    if matches!(field.kind, Kind::Pool(..) | Kind::Root(_)) {
+        return nodes::call(store, op, &args);
+    }
     let region = select(store, op.field);
     let method = ident(match op.method {
         DequeRead { inner, .. } | DequeWrite { inner, .. } => {
@@ -466,7 +474,8 @@ fn call(
                 #src.#method(tx,#outer,#inner,#offset #value)?
             });
         }
-        ReadField(_) | WriteField(_) => unreachable!(),
+        ReadField(_) | WriteField(_) | Alloc | Free | Null | IsNull | SameRef | NodeRead(_)
+        | NodeWrite(_) => unreachable!(),
         Read => {
             let read = access.read();
             return quote!(tx.#read(#base)?);
@@ -714,7 +723,7 @@ fn step(
         } => {
             let constructor = ty(t, store.definitions());
             let (path, def) = match t {
-                Ty::Value(Type::Struct(id)) => {
+                Ty::Value(Type::Struct(id)) | Ty::Node(_, id) => {
                     (constructor, store.definitions().structure(id).unwrap())
                 }
                 Ty::Value(Type::Enum(id)) => {

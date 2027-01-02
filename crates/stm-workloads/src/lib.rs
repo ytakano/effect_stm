@@ -23,3 +23,6 @@ pub use calibration_transactions::calibration;
 #[path = "search.rs"]
 mod search_transactions;
 pub use search_transactions::{search, wide_search};
+
+mod shared_graph;
+pub use shared_graph::graph;
