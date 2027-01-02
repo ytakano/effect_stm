@@ -260,3 +260,9 @@ mod growth {
         check::<Tl2>();
     }
 }
+
+#[path = "shared_deque_index/graph.rs"]
+mod graph_tests;
+
+#[path = "shared_deque_index/reuse.rs"]
+mod reuse;

@@ -979,10 +979,122 @@ fn recycled_nodes_respect_every_owners_write_boundaries() {
 }
 
 #[test]
-fn indexed_deques_disable_groups_for_the_entire_reusable_pool() {
-    let fields = quote!(#[growable] d: Deque<Record, 8>, #[growable] other: List<u64, 4>);
-    let ordinary = node_plan(fields.clone(), quote!(other.push_back(1u64);));
-    assert!(!ordinary.is_empty());
-    let indexed = node_plan(fields, quote!(other.push_back(1u64); write(d[0].x, 1);));
-    assert!(indexed.is_empty());
+fn indexed_writes_split_only_independently_writable_deque_parts() {
+    let fields = quote!(#[growable] d: Deque<[Record; 2], 1>);
+    let heads = |effect: TokenStream| node_plan(fields.clone(), effect);
+    assert!(heads(quote!(read(d[0][0].y);)).is_empty());
+    let whole = [0, 1, 2, 3, 4, 5, 5, 5, 5, 5, 5, 11, 12];
+    assert_eq!(
+        heads(quote!(d.push_back([item; 2]); read(d[0][1].x);)),
+        whole
+    );
+    assert_eq!(heads(quote!(write(d[0], [item; 2]);)), whole);
+    assert_eq!(
+        heads(quote!(write(d[0][1], item);)),
+        [0, 1, 2, 3, 4, 5, 5, 5, 8, 8, 8, 11, 12]
+    );
+    let parts = [0, 1, 2, 3, 4, 5, 6, 6, 8, 9, 9, 11, 12];
+    assert_eq!(heads(quote!(write(d[0][1].y, item.y);)), parts);
+    assert_eq!(
+        heads(quote! {
+            d.push_back([item; 2]);
+            write(d[0], [item; 2]);
+            write(d[0][0], item);
+            write(d[0][0].x, 1);
+            write(d[0][0].y, 2u64);
+        }),
+        parts
+    );
+}
+
+#[test]
+fn indexed_cuts_apply_to_every_slot_and_to_other_owners_of_the_same_node() {
+    let heads = node_plan(
+        quote! {
+            #[growable] d: Deque<[Record; 2], 3>,
+            #[growable] other: Queue<u32, 2>,
+        },
+        quote! {
+            d.push_back([item; 2]);
+            write(d[0][1].x, 1);
+            other.push_back(2);
+        },
+    );
+    // The shorter owner's second item ends midway through the first y.
+    assert_eq!(&heads[..8], [0, 1, 2, 3, 4, 5, 6, 7]);
+    for start in [8, 11, 14, 17, 20] {
+        assert_eq!(&heads[start..start + 3], [start, start + 1, start + 1]);
+    }
+    assert_eq!(&heads[23..], [23, 24]);
+    // A single-word projection can also remove the last possible group.
+    assert!(
+        node_plan(
+            quote!(#[growable] d: Deque<[u32; 4], 2>),
+            quote!(write(d[0][0], 1);),
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn indexed_fields_in_helpers_and_alternatives_leave_metadata_and_rlar_ungrouped() {
+    let m = compile(quote! {
+        pub mod m {
+            pub struct Row { a: u32, b: u64, c: u32, d: u32 }
+            pub shared {
+                #[growable] rows: Deque<Row, 2>,
+                prefix: u64,
+                fixed: Deque<Row, 1>,
+            }
+            fn update(i: u32) -> u32 { write(rows[i].b, 1u64); i }
+            pub transaction run(i: u32) -> u32 {
+                write(prefix, 1u64);
+                write(fixed[0].c, i);
+                or_else({retry();}, {update(i)})
+            }
+        }
+    })
+    .unwrap();
+    for mode in [Mode::Writers, Mode::Legacy, Mode::Rlar] {
+        let plan = infer_with(&m, mode);
+        assert_eq!(plan.fixed, [(7, 7), (8, 7)]);
+        assert!(plan.repeated.is_empty());
+        if mode == Mode::Rlar {
+            assert!(plan.node_heads.is_empty());
+        } else {
+            // Both boundaries of b must be cut. The unprojected c and d
+            // fields may still share a version in each slot.
+            assert_eq!(
+                plan.node_heads,
+                [0, 1, 2, 3, 4, 5, 6, 6, 8, 8, 10, 11, 11, 13, 13, 15, 16]
+            );
+        }
+    }
+}
+
+#[test]
+fn indexed_projections_from_different_owners_intersect_and_unknown_ones_disable_sharing() {
+    let mut m = compile(quote! {
+        pub mod m {
+            pub struct A { first: u32, second: u64, third: u32 }
+            pub struct B { first: u64, second: u32, third: u32 }
+            pub shared {
+                #[growable] a: Deque<A, 1>,
+                #[growable] b: Deque<B, 1>,
+            }
+            pub transaction one(i: u32) -> u32 { write(a[i].first, i); i }
+            pub transaction two(i: u32) -> u32 { write(b[i].first, 1u64); i }
+        }
+    })
+    .unwrap();
+    // Different widths for the same field ordinal split both prefixes.
+    assert_eq!(infer(&m).node_heads, [0, 1, 2, 3, 4, 5, 6, 7, 7, 9, 10]);
+    let Step::Call(op, _) = &mut m.transactions[0].code[1] else {
+        panic!("expected indexed write");
+    };
+    op.method = Method::DequeWrite {
+        inner: false,
+        field: Some(10),
+    };
+    assert!(infer(&m).node_heads.is_empty());
 }

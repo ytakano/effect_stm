@@ -185,3 +185,128 @@ mod grouped {
         });
     }
 }
+
+// One node, one array, two independently mutable sites. Check each prefix
+// of the reader even if either participant subsequently aborts.
+mod indexed {
+    use super::*;
+    stm::stm_module! {
+        pub mod cells {
+            pub struct Site { tag:u32, peer:u64 }
+            pub shared {
+                epoch:u32=0,
+                #[growable(initial=1)] d:Deque<[Site;2],1>,
+            }
+            pub transaction seed()->u32 {
+                d.push_back([Site {tag:0,peer:0u64};2]);
+                d.len()
+            }
+            pub transaction change(cancel:bool)->u32 {
+                write(d[0][1].peer,8589934593u64);
+                write(d[0][0].tag,17);
+                write(epoch,1);
+                if cancel {abort(8);}
+                1
+            }
+            pub transaction inspect(cancel:bool)->u32 {
+                let n=read(epoch);
+                let v=read(d[0][1].peer);
+                let a=read(d[0][0]);
+                if n==0 {
+                    if v!=0u64 {abort(9);}
+                    if a.tag!=0 {abort(9);}
+                }
+                if n==1 {
+                    if v!=8589934593u64 {abort(9);}
+                    if a.tag!=17 {abort(9);}
+                }
+                if cancel {abort(7);}
+                n
+            }
+        }
+    }
+
+    fn image(budget: u64, changed: bool) -> [u32; 34] {
+        let mut cells = [0; 34];
+        // Epoch, extended header including the sole generation-tagged ID,
+        // 14 pool words, then the node with owner at offset 11.
+        cells[..7].copy_from_slice(&[u32::from(changed), 1, 3, 3, 0, 1, 3]);
+        cells[7 + 4] = 1;
+        for slot in [7 + 7, 7 + 11] {
+            cells[slot] = budget as u32;
+            cells[slot + 1] = (budget >> 32) as u32;
+        }
+        cells[21] = 3;
+        cells[24] = 1;
+        cells[32] = 1;
+        if changed {
+            cells[26] = 17;
+            cells[30..32].copy_from_slice(&[1, 2]);
+        }
+        cells
+    }
+
+    fn run<B: SegmentedBackend>() {
+        use cells::*;
+        let p = Policy::max_attempts(1)
+            .unwrap()
+            .with_instruction_budget(u32::MAX);
+        assert_eq!((FIXED_CELLS, CELLS), (21, 34));
+        schedules(|first, stop, abort| {
+            let builder = Stm::<Observed<B>>::hosted(stm_host::Host);
+            let budget = builder.maximum_bytes().unwrap();
+            let db = builder.budget(budget).new().unwrap();
+            let mut cx = Context::<Observed<B>>::new();
+            assert_eq!(
+                instrument::request(false, || seed::bind(&db).unwrap().run(&mut cx, p)).result,
+                Ok(1)
+            );
+            let (commit, finished, _) = overlap(
+                image(budget, false),
+                image(budget, true),
+                first,
+                stop,
+                abort,
+                |id| {
+                    let mut cx = Context::<Observed<B>>::new();
+                    instrument::request(false, || {
+                        if id == 0 {
+                            change::bind(&db, abort[0]).unwrap().run(&mut cx, p)
+                        } else {
+                            inspect::bind(&db, abort[1])
+                                .unwrap()
+                                .run_metered(&mut cx, p)
+                        }
+                    })
+                },
+            );
+            let v = db.into_values().unwrap();
+            let [a, b] = v.d().next().unwrap();
+            assert_eq!(
+                (v.epoch, a.tag, b.peer),
+                if commit {
+                    (1, 17, 8_589_934_593)
+                } else {
+                    (0, 0, 0)
+                }
+            );
+            assert_eq!((a.peer, b.tag), (0, 0));
+            finished
+        });
+    }
+
+    #[test]
+    fn indexed_field_updates_preserve_aborted_observations() {
+        run::<stm_backends::SsStm>();
+        run::<stm_backends::Tl2>();
+        #[cfg(feature = "version-groups")]
+        {
+            use stm_spi::VersionGroups;
+            assert_eq!(
+                cells::__VersionGroups::NODE_HEADS,
+                [0, 1, 2, 3, 4, 5, 6, 6, 8, 9, 9, 11, 12]
+            );
+            run::<stm_backends::GroupedSsStm<cells::__VersionGroups>>();
+        }
+    }
+}
