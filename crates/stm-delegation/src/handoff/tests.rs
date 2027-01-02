@@ -32,6 +32,7 @@ struct Script {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Input {
+    Direct,
     Leader,
     Update,
     Condition,
@@ -58,6 +59,22 @@ impl AsyncStore for Script {
     fn request(domain: &Domain<Self>, cx: &mut u32, request: Input, policy: Policy) -> Reply<Self> {
         let script = domain.store();
         *cx += 1;
+        if request == Input::Direct {
+            assert_eq!(
+                policy,
+                Policy::max_attempts(3).unwrap().with_instruction_budget(71)
+            );
+            return Request {
+                report: Report {
+                    result: Err(Error::RetryLimit {
+                        last: ConflictReason::Begin,
+                    }),
+                    attempts: 3,
+                    conflicts: 3,
+                },
+                retry: None,
+            };
+        }
         let first = *cx == 1;
         let limit = if first { 1 } else { 2 };
         assert_eq!(
@@ -81,7 +98,7 @@ impl AsyncStore for Script {
                 Input::Condition => Err(Error::WouldBlock),
                 Input::Update => Ok(99),
                 Input::Panic => panic!("test unwind during delegation"),
-                Input::Leader => unreachable!(),
+                Input::Leader | Input::Direct => unreachable!(),
             }
         };
         Request {
@@ -273,6 +290,46 @@ fn handoff(input: Input, timing: Timing) {
         }
         assert_eq!(engine.register(), Ok(None));
     }
+}
+
+#[test]
+fn prepared_packet_can_opt_out_without_losing_issuer_history() {
+    let store = Script {
+        elected: channel().0,
+        resume: Mutex::new(channel().1),
+        executed: AtomicU64::new(0),
+        poisoned: AtomicBool::new(false),
+    };
+    let port = Port {
+        storage: WaitStorage::new(),
+        target: Mutex::new(None),
+        early: None,
+        wake_sent: channel().0,
+        wait_for_wake: Mutex::new(channel().1),
+    };
+    let runtime = crate::AsyncRuntime::builder(store)
+        .max_delegates(2)
+        .max_attempts(3)
+        .instruction_budget(71)
+        .reply_port(port)
+        .build()
+        .unwrap();
+    let mut worker = runtime.worker().unwrap();
+    assert!(core::ptr::eq(worker.domain().store(), runtime.store()));
+    let packet = Prepared::new(Input::Direct, 1, &[0]);
+    for i in 0..33 {
+        assert_eq!(worker.delegation_enabled(), i == 32);
+        let future = worker.issue_prepared(packet, false);
+        let Poll::Ready(Ok(request)) = poll(core::pin::pin!(future), &Arc::default()) else {
+            panic!("a direct packet must complete in one poll")
+        };
+        let (report, role) = request.report;
+        assert_eq!(
+            (report.attempts, report.conflicts, role),
+            (3, 3, Role::Solo)
+        );
+    }
+    assert_eq!(*worker.context_mut(), 33);
 }
 
 #[test]

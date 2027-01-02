@@ -296,10 +296,28 @@ impl<S: Store, D: Delegation> RuntimeWorker<'_, S, D> {
         &mut self,
         request: Prepared<S::Request>,
     ) -> RunReport<C::Output, S::Failure> {
-        let participate = self.delegation_enabled();
-        let (report, role) = self.worker.run(&mut self.context, request, participate);
-        self.selector.observe(&report, role);
+        let (report, role) = self.issue_prepared(request, true);
         (report.map(C::decode), role)
+    }
+
+    /// Access the issuer's scratch between submissions.
+    #[doc(hidden)]
+    pub fn context_mut(&mut self) -> &mut S::Context {
+        &mut self.context
+    }
+
+    /// Submit a packet prepared for this store. A capacity restriction can
+    /// disable delegation without bypassing the issuer's participation history.
+    #[doc(hidden)]
+    pub fn issue_prepared(
+        &mut self,
+        packet: Prepared<S::Request>,
+        allow_delegation: bool,
+    ) -> RunReport<S::Reply, S::Failure> {
+        let participate = allow_delegation && self.delegation_enabled();
+        let (report, role) = self.worker.run(&mut self.context, packet, participate);
+        self.selector.observe(&report, role);
+        (report, role)
     }
 }
 

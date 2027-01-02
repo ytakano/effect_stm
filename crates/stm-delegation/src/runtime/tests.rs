@@ -116,6 +116,35 @@ fn builder(db: &Db) -> RuntimeBuilder<&Db> {
 }
 
 #[test]
+fn capacity_filter_preserves_history_and_the_direct_attempt_budget() {
+    let db = Db(4);
+    let runtime = builder(&db).build().unwrap();
+    let mut worker = runtime.worker().unwrap();
+    let packet = Call(&db, Op::Exhaust).prepare(&&db).unwrap();
+    for _ in 0..32 {
+        assert!(!worker.delegation_enabled());
+        let (report, role) = worker.issue_prepared(packet, false);
+        assert_eq!((report.result, role), (Err(LIMIT), Role::Solo));
+    }
+    assert!(worker.delegation_enabled());
+    worker.context_mut().clear();
+    let packet = Call(&db, Op::Retry).prepare(&&db).unwrap();
+    for (allow, expected) in [(false, (1, 0)), (true, (2, 1))] {
+        let (report, role) = worker.issue_prepared(packet, allow);
+        assert_eq!((report.result, role), (Ok(42), Role::Solo));
+        assert_eq!((report.attempts, report.conflicts), expected);
+    }
+    assert_eq!(
+        *worker.context_mut(),
+        [
+            (Op::Retry, policy(8)),
+            (Op::Retry, policy(1)),
+            (Op::Retry, policy(7))
+        ]
+    );
+}
+
+#[test]
 fn selector_observes_only_its_own_completions_including_reads_and_failures() {
     let db = Db(4);
     let runtime = builder(&db).build().unwrap();
