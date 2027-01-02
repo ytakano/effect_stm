@@ -4,7 +4,7 @@
 割り当て区間、再現例は当時の構成に対応する。現行の [API と移行方法](../user/retry.md) および
 [選択的起床の検証と測定](selective_wakeup.md) を参照。
 
-[利用ガイド](../user/retry.md)の `poll`、`run_wait`、`run_async` を[実装仕様](../../plan/retry.md)に沿って検査した。
+[利用ガイド](../user/retry.md)の `poll`、`run_wait`、`run_async` を[実装仕様](../../plan/archive/retry.md)に沿って検査した。
 通常の `run` は待機登録を行わず、待機対応ストアで更新を確定した場合は同じストアで通知ビットが立っている全枠に通知する。
 対応する版数幅は6方式で32・64ビット、Global Lock は両構成で共通。
 
@@ -462,6 +462,6 @@ Global Lock・TL2・NOrec を個別に選び、x86_64 と AArch64 の `unknown-n
 
 実機への割込み配送、Awkernel 本体のスケジューラと接続した実行、Cortex-M55、
 Embassy、長時間の網羅探索は未検証。Tokio については後続の
-[非同期要求委譲の試験](../../plan/async_delegation.md#再現)で条件待ちと再開を確認した。
+[非同期要求委譲の試験](../../plan/archive/async_delegation.md#再現)で条件待ちと再開を確認した。
 通知側が停止し続ける場合や、
 実行可能になったタスクがスケジュールされない場合の進行は保証しない。

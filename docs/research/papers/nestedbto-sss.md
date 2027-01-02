@@ -4,7 +4,7 @@
 
 Ranjan・Kapoor・Peri、SSS 2025、著者公開原稿
 
-[論文索引](README.md) · [実装計画](../../../plan/rust_stm_implementation_plan.md) §6.3・§10 / 入れ子と代替分岐
+[論文索引](README.md) · [実装計画](../../../plan/archive/rust_stm_implementation_plan.md) §6.3・§10 / 入れ子と代替分岐
 
 手元の資料は `pdf/nestedbto-sss.pdf`。[取得元](https://raw.githubusercontent.com/RanjanNischay/ranjannischay.github.io/b07a5e9cad9c7fb0c62b2b78c4d63dccaeb77585/files/SSS_2025_main__.pdf)
 

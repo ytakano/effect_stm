@@ -4,7 +4,7 @@
 
 Attiya・Hans、TRANSACT 2012、予備版
 
-[論文索引](README.md) · [実装計画](../../../plan/rust_stm_implementation_plan.md) M3 / §6.3・履歴検査器
+[論文索引](README.md) · [実装計画](../../../plan/archive/rust_stm_implementation_plan.md) M3 / §6.3・履歴検査器
 
 手元の資料は `pdf/prefix.pdf`。[取得元](https://transact2012.cse.lehigh.edu/papers/attiya.pdf)
 

@@ -4,7 +4,7 @@
 
 Yang・Chen・Eide・Regehr、PLDI 2011
 
-[論文索引](README.md) · [実装計画](../../../plan/rust_stm_implementation_plan.md) M2 / §6.4・C09・G02–G04
+[論文索引](README.md) · [実装計画](../../../plan/archive/rust_stm_implementation_plan.md) M2 / §6.4・C09・G02–G04
 
 手元の資料は `pdf/csmith.pdf`。[取得元](https://users.cs.utah.edu/~regehr/papers/pldi11-preprint.pdf)
 

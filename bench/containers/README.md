@@ -1,6 +1,6 @@
 # I18　通常起動でのコンテナ比較
 
-[対象の API と容量契約](../../plan/transactional_containers.md)・[測定条件](manifest.json)・[全2,720条件の集計](summary.csv)
+[対象の API と容量契約](../../plan/archive/transactional_containers.md)・[測定条件](manifest.json)・[全2,720条件の集計](summary.csv)
 
 以下の表は I18 当時の実測記録である。現行の標準ビルドは64ビット版管理語を使う。対象は [共有状態 DSL](../../docs/user/shared.md) の
 8負荷で、4通りのワーカー数なら15,360行になる。木の最大子数は4、ログはモジュール上限に従う。

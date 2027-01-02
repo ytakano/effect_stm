@@ -3,7 +3,7 @@
 以下は旧プロトコル v1 の再現手順。[STAMP の本実験](../stamp/README.md)は専用の CLI を使う。
 [個別計時の比較と時計検査](clock.md)は別の CLI で実行し、予定表を共用しない。
 
-[仕様](../../plan/pool_evaluation.md)と[検証記録](../../docs/validation/pool_evaluation.md)を参照。
+[仕様](../../plan/archive/pool_evaluation.md)と[検証記録](../../docs/validation/pool_evaluation.md)を参照。
 Linux 上で `stm-bench pool` を使う。[設定](pool.toml)を基準に方式集合を選択する。各バックエンドで FreeList、Indexed、Bitmap、WorkerFreeList〈7〉、HierarchicalBitmap を比較する。
 通常の確保・解放を系列 A、管理者による区画の追加・回収を系列 B とする。
 

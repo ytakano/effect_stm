@@ -4,7 +4,7 @@
 
 Dalessandro・Spear・Scott、PPoPP 2010
 
-[論文索引](README.md) · [実装計画](../../../plan/rust_stm_implementation_plan.md) M5 / §5.3・C06–C07
+[論文索引](README.md) · [実装計画](../../../plan/archive/rust_stm_implementation_plan.md) M5 / §5.3・C06–C07
 
 手元の資料は `pdf/norec.pdf`。[取得元](https://www.cs.rochester.edu/u/scott/papers/2010_ppopp_NOrec.pdf)
 

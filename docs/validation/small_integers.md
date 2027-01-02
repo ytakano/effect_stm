@@ -1,6 +1,6 @@
 # 小幅整数 S1〜S4 の検証記録
 
-[仕様](../../plan/dsl_small_integers.md)と[センサーの更新例](../../crates/stm-workloads/src/telemetry.rs)に対応する。
+[仕様](../../plan/archive/dsl_small_integers.md)と[センサーの更新例](../../crates/stm-workloads/src/telemetry.rs)に対応する。
 基準は `d2b2a61`。Stable Rust 1.99.1、x86_64 Linux で検査した。
 
 ## 型と演算
@@ -77,7 +77,7 @@ cargo +stable run --locked --release -p stm-conformance --example value_resource
 target/release/examples/value_resources --timing
 ```
 
-[第9.3節](../../plan/rust_stm_implementation_plan.md#93-ciと測定のコマンド仕様)の書式、Clippy と
+[第9.3節](../../plan/archive/rust_stm_implementation_plan.md#93-ciと測定のコマンド仕様)の書式、Clippy と
 ワークスペース試験（983件）が成功した。通常版の差分試験106件と小幅整数16件は
 debug と release の両方で成功し、`version64` でも同じ122件が成功した。
 通常版の opacity は長時間の `exhaustive_` を除いて89件が成功した。

@@ -3,7 +3,7 @@
 ― 静的解析に基づく版の先読みと自動版共有 ―
 
 [日本語原稿の PDF](main.pdf)、[LaTeX ソース](main.tex)、[再現用資料](#再現用資料)を収録する。
-実験の定義は [評価計画](../../plan/paper_eval.md)、
+実験の定義は [評価計画](../../plan/archive/paper_eval.md)、
 専用機での実行手順、移植と検査の範囲、各指標の分母は
 [測定手順](../../bench/paper/README.md) を参照。
 
@@ -142,7 +142,7 @@ Bayes で52.4%、Intruder で45.3%減った。[通常版各36周](data/study/sum
 - [6.3節](related.tex#L56)では、値の格納単位と競合を検出する単位を分け、VGAT、RLAR と VG の共有条件を比べる。
   [表14](related.tex#L73)は、同時書込みだけが成り立つ例と、同時アクセスだけが成り立つ例を示す。
 
-[Issue #42](https://github.com/ytakano/effect_stm/issues/42) で[採用しなかった方法](../../plan/ss_version_groups.md#採用しなかった方法)のうち、
+[Issue #42](https://github.com/ytakano/effect_stm/issues/42) で[採用しなかった方法](../../plan/archive/ss_version_groups.md#採用しなかった方法)のうち、
 確定時だけの検証と分岐を区別しない版共有は第2節、配列の代表を示す定数表の大きさは第3節で扱う。
 [5.2節](discussion.tex#L42)では、呼出し側に同一添字の保証を求める場合や、取引ごとに異なる版を使う場合の問題を考察する。
 
@@ -209,7 +209,7 @@ make -C paper/ja regenerate PYTHON=python3
 図1で `"focus": true` を指定すると、`tx` の順に横2列、縦4段で描く。
 予備測定で完走した各方式の中央値を並べ、その中央値を基準値とする
 （`panels.tx.medians`、Vacation は8方式、ほかは9方式）。
-既定では基準値の2倍以上で、[評価計画の目盛の条件](../../plan/paper_eval.md#図表の作成)を満たす最小の上限を選ぶ。
+既定では基準値の2倍以上で、[評価計画の目盛の条件](../../plan/archive/paper_eval.md#図表の作成)を満たす最小の上限を選ぶ。
 例えば Intruder は基準値281 nsの2倍が562 nsとなり、上限は600 nsとなる。
 `"focus_limits_ns": {"yada": 500}` で、Yada だけは基準値の2倍に代えて500 nsを使う。
 GL と MV を除く7方式の上ひげは240〜401 nsの範囲にあり、いずれも表示範囲に収まる。
@@ -247,7 +247,7 @@ SS-STM の RO+RW と All で中央値が異なるのは1並列の K-means だけ
 
 [出典一覧](data/selection.csv)は論文404条件と[要求委譲の別資料](../../bench/paper/delegation.md)48条件の計452条件を収録している。
 論文の実験1〜4を取り出すには `experiment` 列が `1`、`2`、`3`、`5` の行を選ぶ。
-[測定計画](../../plan/paper_eval.md)と CSV の識別番号は測定時のまま維持している。
+[測定計画](../../plan/archive/paper_eval.md)と CSV の識別番号は測定時のまま維持している。
 
 | 掲載先 | 比較 | `experiment` | `figure` | 条件 | 図のファイル |
 |---|---|---:|---|---:|---|

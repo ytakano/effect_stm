@@ -1,6 +1,6 @@
 # shared のローカル変数と探索領域の短縮測定
 
-[移行計画第7節](../../../plan/shared_local_variables.md#7-実装順とマージ条件) の比較用。
+[移行計画第7節](../../../plan/archive/shared_local_variables.md#7-実装順とマージ条件) の比較用。
 リポジトリのルートから Linux x86-64 で実行する。CPU 番号は `CPU=...` で変更できる。
 
 ```sh

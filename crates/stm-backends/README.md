@@ -260,7 +260,7 @@ cargo +stable test --locked -p stm-conformance --test visibility rebase
 
 ## 論文評価用の固定長バックエンド
 
-[実験3・5](../../plan/paper_eval.md) では固定長の `pub shared` に
+[実験3・5](../../plan/archive/paper_eval.md) では固定長の `pub shared` に
 `Specialized<B, PF, RO, RW>` を渡す。3引数は独立した真偽値で、ID、共有領域、
 作業領域、再試行時のバックオフは元の方式 B と同じ。構成の識別には3引数も記録する。
 SS-STM の RO と RW には `ss-pair-ro` が必要になる。TL2 で PF は常に無効。

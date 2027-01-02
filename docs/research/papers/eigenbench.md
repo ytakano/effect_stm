@@ -4,7 +4,7 @@
 
 Hong ら、IISWC 2010
 
-[論文索引](README.md) · [実装計画](../../../plan/rust_stm_implementation_plan.md) M3・M6 / §7.1–7.3
+[論文索引](README.md) · [実装計画](../../../plan/archive/rust_stm_implementation_plan.md) M3・M6 / §7.1–7.3
 
 手元の資料は `pdf/eigenbench.pdf`。[取得元](https://ppl.stanford.edu/papers/iiswc10.eigenbench.pdf)
 

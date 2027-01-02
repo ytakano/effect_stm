@@ -1,6 +1,6 @@
 # ワーカー別ログの検証記録
 
-[設計](../../plan/ss_growing_logs.md)の段階1〜9を実装し、[比較](ss_growing_logs_bench.md)を実施した。
+[設計](../../plan/archive/ss_growing_logs.md)の段階1〜9を実装し、[比較](ss_growing_logs_bench.md)を実施した。
 使用条件と各上限は[利用手順](../user/advanced/ss_growing_logs.md)にまとめた。
 
 ## 実装と検査の対応

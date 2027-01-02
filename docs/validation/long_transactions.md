@@ -1,6 +1,6 @@
 # 上限付きループとスロット再利用の検証
 
-[L1〜L5 の仕様](../../plan/long_transactions.md)と[利用例](../user/advanced/typed_layout.md#長い取引と命令予算)に対応する。
+[L1〜L5 の仕様](../../plan/archive/long_transactions.md)と[利用例](../user/advanced/typed_layout.md#長い取引と命令予算)に対応する。
 実装は `20ea96a`、診断の互換性と試験の追加までを含む検証対象は `b368a17`。
 Stable Rust 1.99.1、LLVM 23.1.1 を使った。
 
@@ -27,7 +27,7 @@ Stable Rust 1.99.1、LLVM 23.1.1 を使った。
 静的命令数には両分岐の命令を含め、`K` には一方の最長経路を使う。
 `mix64` と `mix32768` は同じ46命令・43スロットに収まり、反復上限の違いはハッシュに反映される。
 `I = 0, 64, 512, 4096, 32768` の全点で独立した `u64` の計算と返却値、更新後の全セルを照合した。
-その後、[I19 の Mutex 実装と短縮試験](controlled.md)を完了した。専用起動での時間測定と比較条件の確定は[後続の評価](../../plan/controlled_evaluation.md)に残る。
+その後、[I19 の Mutex 実装と短縮試験](controlled.md)を完了した。専用起動での時間測定と比較条件の確定は[後続の評価](../../plan/archive/controlled_evaluation.md)に残る。
 
 ## 入力検査、差分試験、並行実行
 
@@ -177,7 +177,7 @@ AArch64 は両幅とも272バイト。ループを一周してもスタックポ
 ## 再実行
 
 [ホスト試験のコマンド](../../crates/stm-conformance/README.md#長い取引)と
-[実装計画第9.3節](../../plan/rust_stm_implementation_plan.md#93-ciと測定のコマンド仕様)を使う。
+[実装計画第9.3節](../../plan/archive/rust_stm_implementation_plan.md#93-ciと測定のコマンド仕様)を使う。
 `model` を使う通常の試験は `-- --skip exhaustive_` を指定する。
 以下は Stable の両ターゲット、Python 3、Clang、LLD、LLVM ツールと両 CPU の QEMU を使う。
 

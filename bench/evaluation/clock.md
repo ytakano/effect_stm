@@ -1,6 +1,6 @@
 # I19 と I20 の個別計時の影響を測る
 
-[Issue #38 の計時仕様](../../plan/benchmark_clock.md)を検査する Linux 用の短縮実験。
+[Issue #38 の計時仕様](../../plan/archive/benchmark_clock.md)を検査する Linux 用の短縮実験。
 同じ入力を使って、一括計時だけの場合、全要求の遅延を測る場合、各人の要求の 1/8 を事前抽出する場合を比較する。
 [STAMP の本実験](../stamp/README.md)には専用 CLI で同じ時計検査を適用する。
 
@@ -37,7 +37,7 @@ cmp "$root/instant/summary.json" "$root/again.json"
 |---|---|---|
 | `smoke`（既定） | 1人非重複、または `--workers 2`〜`7` の W–W 100%。U=16、w=1、I=0 | STM 8方式（SS-STM を含む）× 試行上限1・8 と Mutex 2方式で18行 |
 | `compare` | 1人非重複 w=1、7人 W–W 100% w=1・16 | 各18行 |
-| `matrix` | [I19 の54条件](../../plan/controlled_evaluation.md#3-条件の選定と実行順) | 各18行 |
+| `matrix` | [I19 の54条件](../../plan/archive/controlled_evaluation.md#3-条件の選定と実行順) | 各18行 |
 | `pool` | I20 系列 A の均等・空き4件・上限8、7人、1・7・8バックエンド | バックエンドごとに空き管理5方式 |
 
 - `--suite pool` では `--backends legacy`（既定の7方式）、`ss-stm`（SS-STM 単独）、`all`（全8方式）を選ぶ。
@@ -46,7 +46,7 @@ cmp "$root/instant/summary.json" "$root/again.json"
 - `--repetitions` は1〜6。既定は smoke が1、ほかは6。seed 301〜306 に3系列の全6順列を割り当てる。
   各 seed の方式順、入力、測定件数を系列間でそろえる。抽出は各人の q 件から ⌊q/8⌋ 件を重複なく選ぶ。
 - `--requests` は各人8〜100,000件、8の倍数。既定は smoke が4,096件、pool は2,048件固定、
-  ほかは100,000件。matrix では指定値を[取引長別の件数表](../../plan/controlled_evaluation.md#固定要求数による測定)に対する上限とする。
+  ほかは100,000件。matrix では指定値を[取引長別の件数表](../../plan/archive/controlled_evaluation.md#固定要求数による測定)に対する上限とする。
   compare、matrix、pool には7ワーカー分の CPU が必要。matrix は最大17,496行になるため、まず smoke で試す。
 
 ## 計時と検査

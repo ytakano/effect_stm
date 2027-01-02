@@ -4,7 +4,7 @@
 
 Coccimiglio・Brown・Ravi、PPoPP 2026、保存版は arXiv v5
 
-[論文索引](README.md) · [実装計画](../../../plan/rust_stm_implementation_plan.md) M6 / §5・§7・§10
+[論文索引](README.md) · [実装計画](../../../plan/archive/rust_stm_implementation_plan.md) M6 / §5・§7・§10
 
 手元の資料は `pdf/multiverse.pdf`。[取得元](https://arxiv.org/pdf/2601.09735v5)
 

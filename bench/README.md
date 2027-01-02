@@ -3,11 +3,11 @@
 ## STAMP の評価
 
 [論文用の8アプリ最大規模評価](paper/README.md)は、固定入力の全処理を1反復とし、予熱を含む13,104周を実行する。
-[測定仕様](../plan/paper_eval.md)と[日本語原稿](../paper/ja/)を参照。
+[測定仕様](../plan/archive/paper_eval.md)と[日本語原稿](../paper/ja/)を参照。
 
 [STAMP 4アプリの本実験](stamp/README.md)は別の予定表を使用する。
-`bench/stamp/run.sh plan` で回数と時間を確認できる。[実施条件](../plan/experiment_schedule.md)と
-[時計検査](../plan/benchmark_clock.md)を参照。以下は従来の実験の再現手順。
+`bench/stamp/run.sh plan` で回数と時間を確認できる。[実施条件](../plan/archive/experiment_schedule.md)と
+[時計検査](../plan/archive/benchmark_clock.md)を参照。以下は従来の実験の再現手順。
 
 ## 既存の比較と短縮試験
 
@@ -17,7 +17,7 @@
 I19・I20 の[計時の比較と検査](evaluation/clock.md)には `stm-bench controlled clock` を使う。
 現行の I19（STM 7方式と Mutex 2方式）は
 [専用の CLI と短縮設定](evaluation/README.md)で実行する。
-[空き管理の最大40構成の代表測定と区画増減](../plan/pool_evaluation.md)には
+[空き管理の最大40構成の代表測定と区画増減](../plan/archive/pool_evaluation.md)には
 [Pool 専用の CLI と短縮手順](evaluation/pool.md)を使う。
 [生成コードと手書き Rust の比較](evaluation/codegen.md)は `stm-bench codegen` で実行する。
 [M6-3c の資源計測](evaluation/resources/README.md)は別ビルドで型サイズ、コード・静的領域、
@@ -27,8 +27,8 @@ I19・I20 の[計時の比較と検査](evaluation/clock.md)には `stm-bench co
 以下で「本測定」と呼ぶ `full = true` の手順は
 従来の固定9負荷の保存・再生用であり、主評価の完了判定には使わない。
 
-主評価では[ワーカー専用の記録領域](../plan/controlled_evaluation.md#計測中のデータ記録)を事前に確保して常駐させる。
-1 測定ごとに全ワーカーの完了後、メモリ上で検査して[集計値と検査結果](../plan/controlled_evaluation.md#測定ごとの保存内容)を保存する。
+主評価では[ワーカー専用の記録領域](../plan/archive/controlled_evaluation.md#計測中のデータ記録)を事前に確保して常駐させる。
+1 測定ごとに全ワーカーの完了後、メモリ上で検査して[集計値と検査結果](../plan/archive/controlled_evaluation.md#測定ごとの保存内容)を保存する。
 遅延は整数 ns ごとの度数を残す。入力列と要求別の記録は異常時だけ書き出し、保存と次の測定を重ねない。
 
 ## 短縮スイートと G05

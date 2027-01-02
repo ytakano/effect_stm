@@ -24,7 +24,7 @@ HX90（Ryzen 9 5900HX、SMT 無効）で STAMP の最大入力を使い、SS-STM
 | Single | 参加中に初回の試行が競合すると、主キーだけで委譲先を探す。 |
 | Multi | 主キーに加え、コンパイラが書込み先から求めた最大3個の候補も使う。 |
 
-Single と Multi は次の[参加判定と委譲手順](../../plan/ss_stm.md#5-参加判定と委譲の手順)を共用する。
+Single と Multi は次の[参加判定と委譲手順](../../plan/archive/ss_stm.md#5-参加判定と委譲の手順)を共用する。
 アプリごとの調整は行わなかった。
 
 1. 各ワーカーは直接実行から始める。32呼出しごとの競合数が2回連続で64件以上になると委譲に参加する。
@@ -125,7 +125,7 @@ Intruder で委譲が生じたのは Task だけであり、個別計時の有�
 
 ## 出典と図表の再生成
 
-[測定計画](../../plan/paper_eval.md)の実験4に従い、
+[測定計画](../../plan/archive/paper_eval.md)の実験4に従い、
 [出典一覧](../../paper/ja/data/selection.csv)で `experiment=4` の48条件を使用した。
 `figure=4` が Tx、`figure=5` が Task、`engine=ss` が Direct を表す。
 これらは測定時の識別番号で、[論文の番号との対応](../../paper/ja/README.md#データの区分)は別途示した。

@@ -4,7 +4,7 @@
 
 Urbán・Fazekas、ICSEA 2025
 
-[論文索引](README.md) · [実装計画](../../../plan/rust_stm_implementation_plan.md) M6 / §7・生成器と方式の比較
+[論文索引](README.md) · [実装計画](../../../plan/archive/rust_stm_implementation_plan.md) M6 / §7・生成器と方式の比較
 
 手元の資料は `pdf/lee.pdf`。[取得元](https://www.thinkmind.org/articles/icsea_2025_1_60_10048.pdf)
 

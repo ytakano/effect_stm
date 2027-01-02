@@ -4,7 +4,7 @@
 
 Pasqualin・Diener・Du Bois・Pilla、International Journal of Parallel Programming 2025。保存版は arXiv:2206.01359v2
 
-[論文索引](README.md) · [実装計画](../../../plan/rust_stm_implementation_plan.md) M6–M7 / §7.2・§8
+[論文索引](README.md) · [実装計画](../../../plan/archive/rust_stm_implementation_plan.md) M6–M7 / §7.2・§8
 
 手元の資料は `pdf/mapping.pdf`。[取得元](https://arxiv.org/pdf/2206.01359v2)
 

@@ -1,6 +1,6 @@
 # 固定長 STM の QEMU 起動試験
 
-[設計と方式ごとの保護区間](../../../plan/baremetal_execution_control.md)を3種類の仮想マシンで検査する。
+[設計と方式ごとの保護区間](../../../docs/spec/backends/execution_control.md)を3種類の仮想マシンで検査する。
 このディレクトリは専用の Cargo ワークスペース。共通の Rust コードは
 [送金](../src/lib.rs)、[固定長 Pool](src/lib.rs)、[制御](../src/control.rs)を使う。
 起動、例外入口、特権命令、専用スタックは各ボードの `start.S` と `link.ld` にある。

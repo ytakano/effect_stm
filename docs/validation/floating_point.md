@@ -1,6 +1,6 @@
 # 浮動小数点の検証記録（F1〜F6）
 
-[Issue #29 の受入条件](../../plan/dsl_floating_point.md#5-実装順と受入条件)に沿って、
+[Issue #29 の受入条件](../../plan/archive/dsl_floating_point.md#5-実装順と受入条件)に沿って、
 [共有状態](../user/shared.md#浮動小数点)と[明示レイアウト](../user/advanced/typed_layout.md#浮動小数点を格納する)を検査した。
 基準は比較をマージした `0f54c20`。再生コマンドは[検証クレート](../../crates/stm-conformance/README.md#浮動小数点と2語の観測)にまとめた。
 

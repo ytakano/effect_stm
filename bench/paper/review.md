@@ -26,7 +26,7 @@
   [作図](plot.py)が途中で失敗したときは、そこまでに出力した図を原稿に混ぜない。
   図表のどちらも出典一覧と元データの SHA-256 を検査する。
 
-[計算量の上限](../../plan/ss_version_groups.md#費用の上限)はコンパイル時の解析と実行時の処理を分ける。
+[計算量の上限](../../plan/archive/ss_version_groups.md#費用の上限)はコンパイル時の解析と実行時の処理を分ける。
 1試行の異なる書込み先の版数を H とすると、ロックの CAS は最大 H 回である。
 SS-STM が読取り中に行う既読版の再検証は観測した版数を G として O(G²)、
 TL2 は同じ版を使う場合も各読取りログに対して照合する。
@@ -130,7 +130,7 @@ RLAR（`ss-rlar`、`tl2-rlar`）、VG（`ss`、`tl2`）の6行とも中止と先
   [拡張版の定理3(1)](https://arxiv.org/pdf/1502.04908#page=8)による。前提は weak DAP、ICF TM-liveness、
   sequential TM-progress、weak invisible reads、opacity。取引全体の基本操作に対する下界であり、
   SS-STM 固有の再検証件数を求める式の導出には用いていない。
-- [Issue #42](https://github.com/ytakano/effect_stm/issues/42) の[採用しなかった方法](../../plan/ss_version_groups.md#採用しなかった方法)から、
+- [Issue #42](https://github.com/ytakano/effect_stm/issues/42) の[採用しなかった方法](../../plan/archive/ss_version_groups.md#採用しなかった方法)から、
   [途中で矛盾した値を使う例](../../paper/ja/method.tex#L63)、[異なる分岐間の偽競合](../../paper/ja/method.tex#L174)、
   [取引ごとに異なる版を照合すると更新を見落とす例](../../paper/ja/discussion.tex#L53)を確認した。
   [配列の版の割当て](../../paper/ja/implementation.tex#L17)で小さくしたのは生成する定数表であり、
@@ -379,7 +379,7 @@ Vacation で未完了のあった Multiverse と NOrec の値には、それぞ�
 
 ## 5方式の完了時間測定前の確認
 
-- [第6系列の計画](../../plan/paper_eval.md#実験2の5方式比較第6系列)について、
+- [第6系列の計画](../../plan/archive/paper_eval.md#実験2の5方式比較第6系列)について、
   正しさと計算量の観点から予定表、監査、保存と再開、集計を独立にレビューした。
   第5系列の通常版と同一の SHA-256 を事前に確認した。入力も第4系列の8件と照合した。
   [出典一覧の生成](publication.py)で、入力が一致しても第5・6系列の実行ファイルが違えば拒否する。

@@ -4,7 +4,7 @@
 
 Guerraoui・Kapałka、PPoPP 2008
 
-[論文索引](README.md) · [実装計画](../../../plan/rust_stm_implementation_plan.md) M3 / §6.3・C06–C07
+[論文索引](README.md) · [実装計画](../../../plan/archive/rust_stm_implementation_plan.md) M3 / §6.3・C06–C07
 
 手元の資料は `pdf/opacity.pdf`。[取得元](https://kapalka.eu/files/opacity-ppopp08.pdf)
 

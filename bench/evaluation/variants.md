@@ -1,6 +1,6 @@
 # D5a・WM3a の候補ビルドと G05
 
-[実装計画 §7.11〜7.12](../../plan/rust_stm_implementation_plan.md#711-メモリ順序の最適化の評価)の
+[実装計画 §7.11〜7.12](../../plan/archive/rust_stm_implementation_plan.md#711-メモリ順序の最適化の評価)の
 比較用バイナリを作る。Linux、Stable Rust、Python 3.11 以降、cargo-expand、
 GNU nm・objdump と LLD を使う。以下はリポジトリのルートから実行する。
 

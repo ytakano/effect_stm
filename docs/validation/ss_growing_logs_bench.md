@@ -1,6 +1,6 @@
 # SS-STM のワーカー別ログの短縮比較
 
-[比較の受入条件](../../plan/ss_growing_logs.md#9-併用時の上限と受入条件)に沿った
+[比較の受入条件](../../plan/archive/ss_growing_logs.md#9-併用時の上限と受入条件)に沿った
 [ホスト用の例](../../crates/stm-bench/examples/ss_growing_logs.rs)である。
 2027年1月2日に Ryzen 9 5900HX、x86_64 Linux、rustc 1.99.1 の release で各条件を1回実行した。
 CPU 固定や他ジョブの停止はしていない。資源と計数の確認を目的とし、速度差の有意性は評価していない。

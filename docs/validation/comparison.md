@@ -1,6 +1,6 @@
 # 比較規則 C1〜C5 の検証記録
 
-[仕様](../../plan/dsl_comparison.md)と[優先順位の変更例](../../crates/stm-workloads/src/priority.rs)に対応する。
+[仕様](../../plan/archive/dsl_comparison.md)と[優先順位の変更例](../../crates/stm-workloads/src/priority.rs)に対応する。
 基準は S1〜S4 をマージした `e938a4e`。Stable Rust 1.99.1、x86_64 Linux で検査した。
 
 ## 仕様と試験の対応

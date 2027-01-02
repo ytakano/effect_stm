@@ -4,7 +4,7 @@
 
 Dice・Shalev・Shavit、DISC 2006
 
-[論文索引](README.md) · [実装計画](../../../plan/rust_stm_implementation_plan.md) M4 / §5.2・C05–C07
+[論文索引](README.md) · [実装計画](../../../plan/archive/rust_stm_implementation_plan.md) M4 / §5.2・C05–C07
 
 手元の資料は `pdf/tl2.pdf`。[取得元](https://people.csail.mit.edu/shanir/publications/Transactional_Locking.pdf)
 

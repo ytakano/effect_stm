@@ -1,6 +1,6 @@
 # I27 の検証結果
 
-[Issue #27](https://github.com/ytakano/effect_stm/issues/27) の[受入条件](../../plan/typed_layout.md#4-実装順と受入条件)に対応する。
+[Issue #27](https://github.com/ytakano/effect_stm/issues/27) の[受入条件](../../plan/archive/typed_layout.md#4-実装順と受入条件)に対応する。
 実装は `055e53c`、比較元は `ea736b3`。x86_64 Linux、Stable Rust 1.99.1、Edition 2024 で検証した。
 アプリ側の変更は[移行例](../user/advanced/typed_layout.md)を参照。
 
@@ -23,7 +23,7 @@
 
 ## 回帰とビルド
 
-[第9.3節のコマンド](../../plan/rust_stm_implementation_plan.md#93-ciと測定のコマンド仕様)と
+[第9.3節のコマンド](../../plan/archive/rust_stm_implementation_plan.md#93-ciと測定のコマンド仕様)と
 [両版幅の検査](../../crates/stm-conformance/README.md#版幅ごとの回帰試験)を実施した。下の件数には構成間の重複がある。
 
 | 検査 | 結果 |

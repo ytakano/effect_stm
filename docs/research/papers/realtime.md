@@ -4,7 +4,7 @@
 
 El-Shambakey・Ravindran、SAC 2012
 
-[論文索引](README.md) · [実装計画](../../../plan/rust_stm_implementation_plan.md) M7 / §8・C10・§10
+[論文索引](README.md) · [実装計画](../../../plan/archive/rust_stm_implementation_plan.md) M7 / §8・C10・§10
 
 手元の資料は `pdf/realtime.pdf`。[取得元](https://ssrg.ece.vt.edu/papers/sac12.pdf)
 

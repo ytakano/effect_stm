@@ -1,12 +1,12 @@
 # EffectSTM の関連研究と関連ライブラリ
 
-2026年12月19日調査。[実装計画](../../plan/rust_stm_implementation_plan.md)の初版と第10節の拡張候補を対象とする。
+2026年12月19日調査。[実装計画](../../plan/archive/rust_stm_implementation_plan.md)の初版と第10節の拡張候補を対象とする。
 
 実装や検証を始める際は、[作業別の論文索引](papers/README.md)から該当する解説を参照できる。各解説には適用条件、原文のページ、保存版と取得元を記載した。
 
 **Rust でアクセス対象を静的に求める先例は [TORTIS](https://web.mit.edu/ha22286/www/papers/RTSS21.pdf) に、TL2 系と NOrec 系を共通 API で比較する先例は [optx-stm](https://docs.rs/crate/optx-stm/latest/source/README.md) にある。** EffectSTM はソフトウェアトランザクショナルメモリ（STM）のための専用言語（DSL）で、再実行してよい操作を限定する計画である。評価の焦点は、同じ取引をヒープ割り当てなしで複数の方式で実行し、ログの論理容量、試行上限、読み取りの整合性を共通の基準で比較できるかにある。
 
-以下は論文、仕様、公開 API、配布元の実装資料に基づく比較である。EffectSTM の[実装済みの7方式](../../crates/stm-backends/README.md)は、[標準5負荷の短縮試験](../../bench/README.md)で同じ取引と入力を使える。本測定と移植の進捗は[実装計画の完了欄](../../plan/rust_stm_implementation_plan.md#92-実装順)に示す。既存実装の独立監査や追試は行っていない。個別の資料で確認できない機能の有無や、この組み合わせの新規性は断定しない。
+以下は論文、仕様、公開 API、配布元の実装資料に基づく比較である。EffectSTM の[実装済みの7方式](../../crates/stm-backends/README.md)は、[標準5負荷の短縮試験](../../bench/README.md)で同じ取引と入力を使える。本測定と移植の進捗は[実装計画の完了欄](../../plan/archive/rust_stm_implementation_plan.md#92-実装順)に示す。既存実装の独立監査や追試は行っていない。個別の資料で確認できない機能の有無や、この組み合わせの新規性は断定しない。
 
 ## 近年の STM 研究（2023–2026年）
 
@@ -100,7 +100,7 @@ EffectSTM は Stable Rust 上で `stm_module!` が受理する構文を限定す
 | ライブラリ | 公開資料で確認できる設計 | 計画との比較 |
 |---|---|---|
 | [stm 0.4.0](https://docs.rs/stm/latest/stm/) | `atomically` にクロージャを渡し、`&mut Transaction` と `TVar` で操作を合成する。I/O を避けることや、エラーを `?` で伝播することを利用者に求める | 副作用の扱いを比較する基準。EffectSTM では任意の本体を渡す経路を閉じ、エラー伝播も生成する |
-| [fast-stm 0.7.1](https://docs.rs/fast-stm/latest/fast_stm/) | `stm` の派生。読み書きの記録に使うマップを `hash-registers` で変更できる。`wait-on-retry` で明示的な再試行時に変更を待つ | ログ表現と待機方針の両方が性能に影響する。[OPT2](../../plan/seq_cst_optimization.md) で固定長配列の線形探索と他の候補を比較し、方式間の測定では探索方法を統一する |
+| [fast-stm 0.7.1](https://docs.rs/fast-stm/latest/fast_stm/) | `stm` の派生。読み書きの記録に使うマップを `hash-registers` で変更できる。`wait-on-retry` で明示的な再試行時に変更を待つ | ログ表現と待機方針の両方が性能に影響する。[OPT2](../../plan/archive/seq_cst_optimization.md) で固定長配列の線形探索と他の候補を比較し、方式間の測定では探索方法を統一する |
 | [optx-stm 0.1.2](https://docs.rs/crate/optx-stm/latest/source/README.md) | `tx(mode, closure)` から `Global`（NOrec 系）、`PerObject`（TL2 系）、`Adaptive` を選ぶ。資料では読み書きの集合を `HashMap` で表す | **同名の Global に注意。** 同ライブラリでは共通版を使う方式を指す。計画の `global-try` は本体実行前からストア全体を排他する。計画ではストア生成時に方式を固定する |
 | [xstm 0.1.0](https://docs.rs/crate/xstm/latest) | TL2 を採用し、`TVar<T>` の値に `Copy` を要求する。再実行できる処理を書くよう案内している | 格納型の制約と並行読取の同期は別の論点。計画は共有値を `AtomicU32` に絞る |
 | [kovan-stm 0.2.3](https://docs.rs/kovan-stm/latest/kovan_stm/) | TL2 系の共通時計とコミット時ロックを使い、旧データの回収を Kovan の `retire` に委ねる | 初版ではセルを再利用せず、値を直接格納する。将来、参照先を差し替える設計に広げる際の比較対象 |

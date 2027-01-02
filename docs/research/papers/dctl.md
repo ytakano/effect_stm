@@ -4,7 +4,7 @@
 
 Ramalhete・Correia、PPoPP 2024
 
-[論文索引](README.md) · [実装計画](../../../plan/rust_stm_implementation_plan.md) M4・M6 / §2.4・§5.2・§7
+[論文索引](README.md) · [実装計画](../../../plan/archive/rust_stm_implementation_plan.md) M4・M6 / §2.4・§5.2・§7
 
 保存版は `pdf/dctl.pdf`（15頁、[ACM 掲載版](https://doi.org/10.1145/3627535.3638472)）。
 

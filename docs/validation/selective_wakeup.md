@@ -1,6 +1,6 @@
 # 選択的起床の検証と測定
 
-[利用例と移行手順](../user/retry.md)および[実装仕様 SW1〜SW10](../../plan/selective_wakeup.md)に対応する。
+[利用例と移行手順](../user/retry.md)および[実装仕様 SW1〜SW10](../../plan/archive/selective_wakeup.md)に対応する。
 比較元は導入前の `41e4a37` と、容量拡張後で全員通知の `8dc7ccf`（SW4）。
 選択的起床の測定版は `808575d`。いずれも実装ブランチのコミットを指定する。
 待機なしの経路、登録表が空の経路、待機者がいる経路を分けた。
@@ -335,7 +335,7 @@ python3 -B verification/retry/verify.py
 python3 -B verification/weak-memory/test_selective.py
 ```
 
-[実装計画の第9.3節](../../plan/rust_stm_implementation_plan.md#93-ciと測定のコマンド仕様)に沿って
+[実装計画の第9.3節](../../plan/archive/rust_stm_implementation_plan.md#93-ciと測定のコマンド仕様)に沿って
 書式、全機能の Clippy、ワークスペース、方式別・版数幅別の試験、デバッグ・リリースの逐次照合、
 両ターゲットのビルドと実行時依存を検査した。モデル付きの opacity、条件待ち、回収の試験は
 `exhaustive_` と `explore::` を除いて実行した。長時間の網羅探索、任意個のワーカー・無限回の

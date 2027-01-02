@@ -4,7 +4,7 @@
 
 Blelloch・Kent・Wei、SPAA 2025
 
-[論文索引](README.md) · [実装計画](../../../plan/rust_stm_implementation_plan.md) M0・M6 / §2.3・§7・§10
+[論文索引](README.md) · [実装計画](../../../plan/archive/rust_stm_implementation_plan.md) M0・M6 / §2.3・§7・§10
 
 保存版は `pdf/tlf.pdf`（15頁、[ACM 掲載版](https://doi.org/10.1145/3694906.3743341)）。[著者の Fuse リポジトリ](https://github.com/cmuparlay/fuse)には実験手順もある。
 

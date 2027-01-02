@@ -4,7 +4,7 @@
 
 Kent・Blelloch・Costa、SPAA 2026、保存版は arXiv v1
 
-[論文索引](README.md) · [実装計画](../../../plan/rust_stm_implementation_plan.md) M1・M5・M6 / §3.3・§4.3・§10
+[論文索引](README.md) · [実装計画](../../../plan/archive/rust_stm_implementation_plan.md) M1・M5・M6 / §3.3・§4.3・§10
 
 手元の資料は `pdf/ustm.pdf`。[取得元](https://arxiv.org/pdf/2607.18178v1)
 

@@ -1,6 +1,6 @@
 # K-means の予備測定
 
-[測定仕様](../../../../../plan/paper_eval.md)に従い、[通常版](environment.json)で
+[測定仕様](../../../../../plan/archive/paper_eval.md)に従い、[通常版](environment.json)で
 65,536点の入力を55条件につき1周実行した。2026年12月31日16時36分〜16時40分（UTC）。
 [55周](observations.csv.gz)すべてで時計検査と[出力の照合](quality.csv.gz)に合格し、取り直しはなかった。
 本測定の統計には含めない。

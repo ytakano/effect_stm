@@ -4,7 +4,7 @@
 
 Khyzha・Attiya・Gotsman・Rinetzky、PPoPP 2018
 
-[論文索引](README.md) · [実装計画](../../../plan/rust_stm_implementation_plan.md) M0・M4 / §2.1・§6.3・§10
+[論文索引](README.md) · [実装計画](../../../plan/archive/rust_stm_implementation_plan.md) M0・M4 / §2.1・§6.3・§10
 
 手元の資料は `pdf/privatization.pdf`。[取得元](https://software.imdea.org/~artem/papers/ppopp18.pdf)
 

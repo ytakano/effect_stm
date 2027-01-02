@@ -4,7 +4,7 @@
 
 Ramalhete・Correia・Felber、PPoPP 2023
 
-[論文索引](README.md) · [実装計画](../../../plan/rust_stm_implementation_plan.md) M3・M6 / C10・§7.3・§10
+[論文索引](README.md) · [実装計画](../../../plan/archive/rust_stm_implementation_plan.md) M3・M6 / C10・§7.3・§10
 
 手元の資料は `pdf/2plsf.pdf`。[取得元](https://zenodo.org/records/7886718/files/2PLSF-zenodo.pdf)
 

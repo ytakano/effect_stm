@@ -4,7 +4,7 @@
 
 Cao Minh・Chung・Kozyrakis・Olukotun、IISWC 2008
 
-[論文索引](README.md) · [実装計画](../../../plan/rust_stm_implementation_plan.md) M6 / §7・ワークロード拡張
+[論文索引](README.md) · [実装計画](../../../plan/archive/rust_stm_implementation_plan.md) M6 / §7・ワークロード拡張
 
 手元の資料は `pdf/stamp.pdf`。[取得元](https://csl.stanford.edu/~christos/publications/2008.stamp.iiswc.pdf)
 

@@ -4,7 +4,7 @@
 
 Shavit・Touitou、PODC 1995
 
-[論文索引](README.md) · [実装計画](../../../plan/rust_stm_implementation_plan.md) M0・M2 / §2.1・§3.1・C02
+[論文索引](README.md) · [実装計画](../../../plan/archive/rust_stm_implementation_plan.md) M0・M2 / §2.1・§3.1・C02
 
 手元の資料は `pdf/stm.pdf`。[取得元](https://groups.csail.mit.edu/tds/papers/Shavit/ShavitTouitou-podc95.pdf)
 

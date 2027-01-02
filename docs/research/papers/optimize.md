@@ -4,7 +4,7 @@
 
 Harris・Plesko・Shinnar・Tarditi、PLDI 2006
 
-[論文索引](README.md) · [実装計画](../../../plan/rust_stm_implementation_plan.md) M2・M6 / §3・G02–G05
+[論文索引](README.md) · [実装計画](../../../plan/archive/rust_stm_implementation_plan.md) M2・M6 / §3・G02–G05
 
 手元の資料は `pdf/optimize.pdf`。[取得元](https://timharris.uk/papers/2006-pldi.pdf)
 

@@ -4,7 +4,7 @@
 
 Ranjan・Peri・Kapoor、Theoretical Computer Science、2026年、116211
 
-[論文索引](README.md) · [実装計画](../../../plan/rust_stm_implementation_plan.md) §6.3・§10 / 並行する子取引
+[論文索引](README.md) · [実装計画](../../../plan/archive/rust_stm_implementation_plan.md) §6.3・§10 / 並行する子取引
 
 **本文未取得。** 公開情報に基づく要点のみ。
 

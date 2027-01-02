@@ -2,7 +2,7 @@
 
 以下は従来の `full`（各人10万件）の再現手順。[STAMP](../stamp/README.md)の予定表とは別に扱う。
 
-[実装計画 §7.11〜7.12](../../plan/rust_stm_implementation_plan.md#711-メモリ順序の最適化の評価)の
+[実装計画 §7.11〜7.12](../../plan/archive/rust_stm_implementation_plan.md#711-メモリ順序の最適化の評価)の
 比較実験で使う。[ビルドと版別の G05](variants.md)を先に実行する。
 `segment` は FreeList の型付きリスト、`ordering` はプールを使わない固定9負荷を扱う。
 どちらも通常版の基準バイナリからリポジトリのルートで起動する。

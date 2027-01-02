@@ -4,7 +4,7 @@
 
 Suchert・Castrillon、Bench 2022
 
-[論文索引](README.md) · [実装計画](../../../plan/rust_stm_implementation_plan.md) M2・M6 / §3・§7・G05
+[論文索引](README.md) · [実装計画](../../../plan/archive/rust_stm_implementation_plan.md) M2・M6 / §3・§7・G05
 
 手元の資料は `pdf/stamp-rust.pdf`。[取得元](https://cfaed.tu-dresden.de/files/Images/people/chair-cc/publications/2211_Suchert_BENCH.pdf)
 

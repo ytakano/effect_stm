@@ -1,6 +1,6 @@
 # 共有状態 DSL の検証記録
 
-[SH1〜SH7 の受入条件](../../plan/shared.md#6-実装順と受入条件)を 2026年12月22日（日本時間）に確認した。
+[SH1〜SH7 の受入条件](../../plan/archive/shared.md#6-実装順と受入条件)を 2026年12月22日（日本時間）に確認した。
 検証した実装は `3849ae34ce08968b2d6b44e30f1e7b9636c2157a`、移行前の比較元は `1ee9352`。
 以後の SH7 の変更はこの記録と文書の更新である。使い方は[利用ガイド](../user/shared.md)を参照。
 
@@ -17,13 +17,13 @@
 | SH3 | [固定容量と混在構成](../../crates/stm-conformance/tests/shared_model.rs)を[独立した論理モデル](../../crates/stm-reference/tests/shared.rs)と照合した。Queue、Deque、List、Map、Set の容量1と N、同時充足、超過、満杯時の置換・重複、木の分割・併合、複合取引の後段失敗を含む。 |
 | SH4 | [区画の拡張と回収](../../crates/stm-conformance/tests/shared_storage.rs)で、初期0・上限・超過、両端に空きのあるブロック、固定部と拡張部の空き管理、公開済み区画の境界、予約・公開・取消しの権利、末尾回収・保守・再追加を検査した。通常の `run` で追加せず、空き回復、バイト予算と再投入上限を確認した。 |
 | SH5 | [独立した利用クレート](../../crates/stm-conformance/tests/visibility.rs)で標準と明示指定を分離した。方式選択だけでは旧構文・ハンドル・明示配置を利用できず、`explicit-layout` 有効時は別モジュールで両 API を使える。標準5負荷と拡張4負荷の結果は[測定条件の移行](#測定条件の移行)に示す。 |
-| SH6 | [利用ガイド](../user/shared.md)の4例、[保守](../user/advanced/rebase.md)、[ジョブ登録例](../../crates/stm-conformance/examples/dispatch.rs)、[型付き Layout](../user/advanced/typed_layout.md)の5例、[実装計画](../../plan/rust_stm_implementation_plan.md)第2節の例、[適合性試験の説明](../../crates/stm-conformance/README.md)の6例を独立したクレートで実行した。必要な例に限りホストと低レベル機能を追加した。 |
+| SH6 | [利用ガイド](../user/shared.md)の4例、[保守](../user/advanced/rebase.md)、[ジョブ登録例](../../crates/stm-conformance/examples/dispatch.rs)、[型付き Layout](../user/advanced/typed_layout.md)の5例、[実装計画](../../plan/archive/rust_stm_implementation_plan.md)第2節の例、[適合性試験の説明](../../crates/stm-conformance/README.md)の6例を独立したクレートで実行した。必要な例に限りホストと低レベル機能を追加した。 |
 | SH7 | 下記の構成別の検査、正しさ・安全性と性能・計算量の独立レビュー、G05 と短縮試験を完了した。 |
 
 ### 回帰試験とビルド
 
 環境は Linux x86_64、AMD Ryzen 9 5900HX、Stable Rust 1.99.1、LLVM 23.1.1。
-[検査コマンド](../../AGENTS.md#検証)と[実装計画 第9.3節](../../plan/rust_stm_implementation_plan.md#93-ciと測定のコマンド仕様)に従った。
+[検査コマンド](../../AGENTS.md#検証)と[実装計画 第9.3節](../../plan/archive/rust_stm_implementation_plan.md#93-ciと測定のコマンド仕様)に従った。
 件数は各コマンドの成功数で、複数の構成で同じ試験を実行している。
 
 | 構成 | 結果 |
@@ -174,7 +174,7 @@ cargo +stable run --locked --release -p stm-conformance --features version64 \
   最大要素数を N、操作の走査上限を m とすると、標準の走査費用には min(m, N) を使う。
   固定リングのセル操作数は値幅 t に対し O(t)、リスト探索は O(1 + min(m, N) × t)。
   木の最大子数は4、高さ H は O(1 + log N) で、分割・併合を含む更新はノード幅 D に対し O(H × D)。
-  [操作ごとの上限](../../plan/transactional_containers.md#資源上限)は中止に至るまでの処理にも適用する。
+  [操作ごとの上限](../../plan/archive/transactional_containers.md#資源上限)は中止に至るまでの処理にも適用する。
 - 1試行の命令数上限を K、セルの読書き回数を a とすると、線形ログ探索を含む本体は O(K + a × (R + W))。
   標準の添字検査と型変換は本体に含まれる。ログの照合、整列、検証と排他制御は既存の方式を使い、
   同じ操作列・ログ長なら共有宣言のための CAS は追加しない。初回を含む試行上限 A で1要求は最大 A 試行、

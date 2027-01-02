@@ -1,6 +1,6 @@
 # 版枯渇からの復旧と書き手 ID の検証
 
-[運用手順とエラーの移行](../../docs/user/advanced/rebase.md)・[実装計画と判定条件](../../plan/exhaustion.md)・[所有者の実行例](../../crates/stm-conformance/examples/exhaustion.rs)
+[運用手順とエラーの移行](../../docs/user/advanced/rebase.md)・[実装計画と判定条件](../../plan/archive/exhaustion.md)・[所有者の実行例](../../crates/stm-conformance/examples/exhaustion.rs)
 
 **ID の拡張を採用し、性能の判定は保留した。** 版64での ID 上限を広げ、同じ幅での非再発行と
 両幅の資源上限を維持できた。通常起動の測定では同一バイナリ同士の精度が不足し、性能の非劣性は未確認である。

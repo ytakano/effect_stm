@@ -1,6 +1,6 @@
 # STAMP の release バイナリ検査
 
-[実装計画の G05](../../plan/rust_stm_implementation_plan.md#6-正しさの検査と比較への参加条件) のうち、
+[実装計画の G05](../../plan/archive/rust_stm_implementation_plan.md#6-正しさの検査と比較への参加条件) のうち、
 依存、リンク、生成された取引の呼出しを STAMP 用に検査する。
 [runner.py](runner.py) は計測の事前検査で [audit.py](audit.py) を呼び、不一致時には開始しない。
 Linux x86-64 の Stable Rust、LLD のリンクマップ、GNU nm・objdump の復号済みシンボルを対象とする。

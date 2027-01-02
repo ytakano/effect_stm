@@ -4,7 +4,7 @@
 
 Kitagawa、arXiv:2608.12024v1、2026年8月、プレプリント
 
-[論文索引](README.md) · [実装計画](../../../plan/rust_stm_implementation_plan.md) M6 / §6.3・§10
+[論文索引](README.md) · [実装計画](../../../plan/archive/rust_stm_implementation_plan.md) M6 / §6.3・§10
 
 手元の資料は `pdf/measurement.pdf`。[取得元](https://arxiv.org/pdf/2608.12024v1)
 

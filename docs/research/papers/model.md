@@ -4,7 +4,7 @@
 
 Guerraoui・Henzinger・Jobstmann・Singh、PLDI 2008、ISTA 公開原稿
 
-[論文索引](README.md) · [実装計画](../../../plan/rust_stm_implementation_plan.md) M3・M6 / §6.3・モデル検査
+[論文索引](README.md) · [実装計画](../../../plan/archive/rust_stm_implementation_plan.md) M3・M6 / §6.3・モデル検査
 
 手元の資料は `pdf/model.pdf`。[取得元](https://research-explorer.ista.ac.at/download/4384/5054/IST-2012-74-v1%2B1_Model_checking_transactional_memories.pdf)
 

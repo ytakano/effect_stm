@@ -1,6 +1,6 @@
 # DCTL・DCOTL の書き手の公開
 
-[WM1](../../../plan/weak_memory.md) の `dctl` と `dcotl` を個別に扱う。
+[WM1](../../../plan/archive/weak_memory.md) の `dctl` と `dcotl` を個別に扱う。
 [実験用コピー](../variants/README.md)で、更新成功時に各セルの writer へ自分の ID を
 書く [1 箇所](../../../crates/stm-backends/src/dctl.rs#L518)だけを SeqCst（SC）から Release にする。
 
@@ -18,13 +18,13 @@
 
 ## 前提と順序規則
 
-[実装計画 §6.3](../../../plan/rust_stm_implementation_plan.md#63-opacityと弱メモリの検証)
+[実装計画 §6.3](../../../plan/archive/rust_stm_implementation_plan.md#63-opacityと弱メモリの検証)
 の履歴を扱う。初期状態の構築後に同期して共有し、共有セルへは通常の試行だけがアクセスする。
 スレッド間の実時間の非重複は、応答から次の呼出しへの同期付き引渡しなどで
 happens-before（HB）を伴うと仮定する。作業領域の移動にも同じ条件を課す。
 試行内の処理は一つのスレッド上で順に実行し、失敗後は中止する。試行を強制破棄せず、
 ネイティブ版で観測用コールバックを使わない。保守は全員の終了との同期後に排他的に行い、
-[再開条件](../../../plan/weak_memory.md#4-排他的保守と再開)に従い、新しい履歴として扱う。
+[再開条件](../../../plan/archive/weak_memory.md#4-排他的保守と再開)に従い、新しい履歴として扱う。
 同期のない壁時計順、SPI の誤用、進捗性、機械語への変換は対象外とする。
 
 [Rust の atomic](https://doc.rust-lang.org/std/sync/atomic/index.html#memory-model-for-atomic-accesses)
@@ -143,7 +143,7 @@ K より後の変更はその後に順序付けてよい。
 同じ Tx を使う。[Layout](../../../crates/stm-backends/src/layout.rs) がスロットごとに一意で
 安定したセルを返し、取得時から復元まで再解決でき、全書込宛先を公開終了まで保持するなら、
 別区画をまたいでも上記の順序関係を使える。固定部だけの操作や管理取引内部のセル操作も同様である。
-これは [区画表の取得・検証・利用終了、仮置き・公開・取消し、回収](../../../plan/weak_memory.md#3-区画版で追加するイベント)
+これは [区画表の取得・検証・利用終了、仮置き・公開・取消し、回収](../../../plan/archive/weak_memory.md#3-区画版で追加するイベント)
 がこの前提を実現すること、非 atomic な実体の寿命や世代切替時のリンクの正しさの証明を含まない。
 
 ## GenMC の独立検査

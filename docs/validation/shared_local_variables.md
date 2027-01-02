@@ -1,6 +1,6 @@
 # shared の型付きローカル変数の検証
 
-[実装計画](../../plan/shared_local_variables.md)の LV1〜LV9 を対象とする。
+[実装計画](../../plan/archive/shared_local_variables.md)の LV1〜LV9 を対象とする。
 [利用ガイド](../user/transactions.md#反復間で値を引き継ぐ)には宣言と移行の例、
 [測定記録](../../bench/opt/shared_local/README.md)には条件、コード量、スタックの見積もりと時間をまとめた。
 

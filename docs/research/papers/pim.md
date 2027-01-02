@@ -4,7 +4,7 @@
 
 Lopes・Castro・Romano、ASPLOS 2024
 
-[論文索引](README.md) · [実装計画](../../../plan/rust_stm_implementation_plan.md) M5–M7 / §7.3・§8
+[論文索引](README.md) · [実装計画](../../../plan/archive/rust_stm_implementation_plan.md) M5–M7 / §7.3・§8
 
 手元の資料は `pdf/pim.pdf`。[取得元](https://www.dpss.inesc-id.pt/~dcastro/assets/pdf/ASPLOS24.pdf)
 

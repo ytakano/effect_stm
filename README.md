@@ -1,7 +1,7 @@
 # effect_stm
 EffectSTM: Software transactional memory for Rust with restricted transaction effects and pluggable backends.
 
-[ドキュメント](docs/README.md) · [実装計画](plan/rust_stm_implementation_plan.md) · [DSL拡張](plan/dsl_extensions.md) · [取引例](crates/stm-workloads/src/lib.rs) · [検証と再生](crates/stm-conformance/README.md) · [関連研究](docs/research/related_work.md) · [作業別の論文索引と解説](docs/research/papers/README.md) · [文書の移行](plan/documentation.md)
+[ドキュメント](docs/README.md) · [実装計画](plan/archive/rust_stm_implementation_plan.md) · [DSL拡張](plan/archive/dsl_extensions.md) · [取引例](crates/stm-workloads/src/lib.rs) · [検証と再生](crates/stm-conformance/README.md) · [関連研究](docs/research/related_work.md) · [作業別の論文索引と解説](docs/research/papers/README.md) · [文書の移行](plan/archive/documentation.md)
 
 ## Quick Start
 
@@ -87,7 +87,7 @@ fn main() -> Result<(), Failure> {
 
 Global Lock・TL2・NOrec・DCTL・DCOTL・2PLSF・Multiverse と SS-STM を同じ DSL の取引で使えます。
 [バックエンドの選び方と実装例](crates/stm-backends/README.md)と
-[追加4方式の仕様と制約](plan/rust_stm_implementation_plan.md#55-追加4方式)を参照してください。
+[追加4方式の仕様と制約](plan/archive/rust_stm_implementation_plan.md#55-追加4方式)を参照してください。
 
 [明示レイアウトの上限付きループ](docs/user/advanced/typed_layout.md#長い取引と命令予算)では、1試行内で
 最大32,768回の計算、共有値の読み書き、早期終了、2段の入れ子を使えます。
@@ -153,20 +153,20 @@ HX90 で STAMP 全8アプリの最大規模の入力を最後まで処理し、�
 別資料の[適応的な要求委譲の評価](bench/paper/delegation.md)では、7ワーカーで委譲先の選び方と競合率、完了時間の関係を調べました。
 
 従来の **[HX90 での STAMP 4アプリの評価結果](docs/stamp_version_groups.html)** も掲載しています。
-[版の自動共有](plan/ss_version_groups.md)を使った K-means と Labyrinth は、各2入力、1・3・5・7ワーカーの
+[版の自動共有](plan/archive/ss_version_groups.md)を使った K-means と Labyrinth は、各2入力、1・3・5・7ワーカーの
 全16条件で過去の SS-STM の処理率を上回りました。Intruder と Vacation はセル別の版を使います。
-[過去の4,648件](plan/experiment_schedule.md)と [今回の456件](bench/stamp/README.md)から
+[過去の4,648件](plan/archive/experiment_schedule.md)と [今回の456件](bench/stamp/README.md)から
 [464組の比較](bench/ss-stm/version-groups/comparison.csv)を作成しました。
-[移植の差分と測定設計](plan/stamp_evaluation.md)と[時計の検査](plan/benchmark_clock.md)を参照してください。
+[移植の差分と測定設計](plan/archive/stamp_evaluation.md)と[時計の検査](plan/archive/benchmark_clock.md)を参照してください。
 
 RQ4 の提案方式は、[Issue #36](https://github.com/ytakano/effect_stm/issues/36) で導入した
 **SS-STM ＋ 適応的な参加判定 ＋ 複数キーによる要求委譲** です。
-[現在の型名](plan/ss_stm.md#2-公開名と設定の境界)は順に `SsStm`、`AdaptiveParticipation`（旧 uniform）、`MultiKeyDelegation` です。
-[既存方式との比較](plan/rust_stm_implementation_plan.md#11-評価結果に基づくstmアルゴリズムの提案と検証)では、SS-STM の直接実行や単一キー委譲も測り、処理率、遅延、公平性、期限内成功率への影響を調べます。
+[現在の型名](plan/archive/ss_stm.md#2-公開名と設定の境界)は順に `SsStm`、`AdaptiveParticipation`（旧 uniform）、`MultiKeyDelegation` です。
+[既存方式との比較](plan/archive/rust_stm_implementation_plan.md#11-評価結果に基づくstmアルゴリズムの提案と検証)では、SS-STM の直接実行や単一キー委譲も測り、処理率、遅延、公平性、期限内成功率への影響を調べます。
 
 Linuxの本測定用PCの準備は[HX90の設定と復帰](bench/hx90.md)を参照してください。
 
-[DSL の値型と入出力](plan/dsl_value_types.md)では、真偽値・8/16/32/64ビットの符号付き・符号なし整数・浮動小数点数・構造体・列挙型を取引の引数や戻り値に使えます。
+[DSL の値型と入出力](plan/archive/dsl_value_types.md)では、真偽値・8/16/32/64ビットの符号付き・符号なし整数・浮動小数点数・構造体・列挙型を取引の引数や戻り値に使えます。
 [センサーの更新例](crates/stm-workloads/src/telemetry.rs)は、温度の加算が失敗すると電池残量の更新も取り消します。
 [小幅整数の検証記録](docs/validation/small_integers.md)には演算と格納の検査範囲、資源測定をまとめています。
 [比較と木のキー](docs/user/shared.md#比較と木のキー)では、[優先順位を変更する取引](crates/stm-workloads/src/priority.rs)を例に
@@ -177,12 +177,12 @@ Linuxの本測定用PCの準備は[HX90の設定と復帰](bench/hx90.md)を参�
 以下の低レベル例は `stm-workloads/explicit-layout` で有効になります。
 [予約判定の例](crates/stm-workloads/src/quota.rs)で列挙型の値に応じて処理を分ける `match` を使っています。
 [整数の例](crates/stm-workloads/src/integers.rs)では明示変換 `cast::<T>(x)` と演算を試せます。
-[名前付きノード参照](plan/node_references.md)では、`next: Ref<Node>` を宣言し、
+[名前付きノード参照](plan/archive/node_references.md)では、`next: Ref<Node>` を宣言し、
 `read(p[r].next)` で参照を取得できます。
-[型付きノード](plan/typed_nodes.md)では、[Arena](crates/stm-workloads/src/readings.rs) と
+[型付きノード](plan/archive/typed_nodes.md)では、[Arena](crates/stm-workloads/src/readings.rs) と
 [世代付き参照を持つ Pool](crates/stm-workloads/src/chains.rs) に構造体を格納し、
 全体または1フィールドずつ読み書きできます。
-[列挙型のノード](plan/enum_nodes.md)では、Arena・Pool・区画版の値を丸ごと置き換え、
+[列挙型のノード](plan/archive/enum_nodes.md)では、Arena・Pool・区画版の値を丸ごと置き換え、
 `match` でバリアントごとの値を取得できます。
 [リストと二分探索木の例](crates/stm-conformance/README.md#型付きリストと二分探索木)では
 `id` だけで探索し、木から両子を持つ根を削除するときは後継の値全体を移します。

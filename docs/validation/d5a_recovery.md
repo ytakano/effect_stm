@@ -1,6 +1,6 @@
 # D5a　区画の回復と固定長 Pool の回帰試験
 
-[区画追加の合格条件](../../plan/segmented_pool.md#5-実装順とマージ条件)のうち、
+[区画追加の合格条件](../../plan/archive/segmented_pool.md#5-実装順とマージ条件)のうち、
 共有予算、停止時の回収、再利用と固定長版の回帰を検査した。
 対象は `SeqCst` の Global Lock、TL2、NOrec。後者2方式は32・64ビットの両方を使う。
 Global Lock には版数の枯渇やリセットがない。

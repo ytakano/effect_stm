@@ -5,7 +5,7 @@
 
 D5a・WM3a の実行手順は[候補ビルド](variants.md)と[固定長・区画版、メモリ順序の比較](comparison.md)を参照。
 
-[主評価の仕様](../../plan/controlled_evaluation.md)と[通常起動での検証記録](../../docs/validation/controlled.md)を参照。
+[主評価の仕様](../../plan/archive/controlled_evaluation.md)と[通常起動での検証記録](../../docs/validation/controlled.md)を参照。
 Linux で `stm-bench controlled` を使う。計測用の通常版には `explicit-layout`、診断版には
 `explicit-layout,diagnostic` を指定する。両者とも64ビット版の7方式を使う。
 [固定9負荷の形式8](../README.md)のコマンドと出力先は分ける。

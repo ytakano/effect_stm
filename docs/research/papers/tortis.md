@@ -4,7 +4,7 @@
 
 Nord ら、RTSS 2021
 
-[論文索引](README.md) · [実装計画](../../../plan/rust_stm_implementation_plan.md) M2・M7 / §3.1・§8・C02–C03
+[論文索引](README.md) · [実装計画](../../../plan/archive/rust_stm_implementation_plan.md) M2・M7 / §3.1・§8・C02–C03
 
 手元の資料は `pdf/tortis.pdf`。[取得元](https://web.mit.edu/ha22286/www/papers/RTSS21.pdf)
 

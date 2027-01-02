@@ -4,7 +4,7 @@
 
 Armstrong・Dongol・Doherty、arXiv:1610.01004v1、2016年
 
-[論文索引](README.md) · [実装計画](../../../plan/rust_stm_implementation_plan.md) M5・M6 / §6.3・§10
+[論文索引](README.md) · [実装計画](../../../plan/archive/rust_stm_implementation_plan.md) M5・M6 / §6.3・§10
 
 手元の資料は `pdf/reduction.pdf`。[取得元](https://arxiv.org/pdf/1610.01004v1)
 
