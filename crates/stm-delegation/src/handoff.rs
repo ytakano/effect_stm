@@ -17,6 +17,60 @@ use stm::{
 
 const BITS: usize = u64::BITS as usize;
 
+/// Opt-in timings for blocking host callers of the asynchronous engine.
+/// Use only when each request remains on one thread from submission to
+/// reply. Cancelled receives and leaders without members are excluded.
+#[cfg(feature = "wait-timing")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AsyncTimings {
+    pub leaders: u64,
+    pub replies: u64,
+    /// From election through the last batch, including the leader's own retry.
+    pub leader_ns: u128,
+    /// From joining through receipt, excluding any local retry after handback.
+    pub reply_wait_ns: u128,
+}
+
+#[cfg(feature = "wait-timing")]
+std::thread_local! {
+    static TIMINGS: core::cell::Cell<Option<AsyncTimings>> = const { core::cell::Cell::new(None) };
+}
+
+#[cfg(feature = "wait-timing")]
+impl AsyncTimings {
+    /// Start a fresh measurement interval on this thread.
+    pub fn begin() {
+        TIMINGS.set(Some(Self::default()));
+    }
+
+    /// End the interval on this thread, disabling further clock reads.
+    pub fn finish() -> Option<Self> {
+        TIMINGS.take()
+    }
+
+    fn start() -> Option<std::time::Instant> {
+        TIMINGS.get().map(|_| std::time::Instant::now())
+    }
+
+    fn record(start: Option<std::time::Instant>, role: Role) {
+        if let (Some(start), Some(mut t)) = (start, TIMINGS.get()) {
+            let ns = start.elapsed().as_nanos();
+            match role {
+                Role::Leader(_) => {
+                    t.leaders = t.leaders.saturating_add(1);
+                    t.leader_ns = t.leader_ns.saturating_add(ns);
+                }
+                Role::Member(_) => {
+                    t.replies = t.replies.saturating_add(1);
+                    t.reply_wait_ns = t.reply_wait_ns.saturating_add(ns);
+                }
+                Role::Solo => return,
+            }
+            TIMINGS.set(Some(t));
+        }
+    }
+}
+
 type Reply<S> = Request<Report<<S as AsyncStore>::Reply, <S as AsyncStore>::Failure>>;
 
 enum Message<S: AsyncStore> {
@@ -192,6 +246,8 @@ impl<S: AsyncStore, D: Delegation, P: WakerPort<Q>, const Q: usize> Engine<S, D,
         participate: bool,
     ) -> Result<(Reply<S>, Role, bool), AsyncError> {
         let mut member = None;
+        #[cfg(feature = "wait-timing")]
+        let mut joined = None;
         poll_fn(move |task| {
             self.protect(|| {
                 let receiver = match &mut member {
@@ -204,6 +260,10 @@ impl<S: AsyncStore, D: Delegation, P: WakerPort<Q>, const Q: usize> Engine<S, D,
                             Ok((reply, role)) => return Poll::Ready(Ok((reply, role, false))),
                             Err(prefix) => prefix,
                         };
+                        #[cfg(feature = "wait-timing")]
+                        {
+                            joined = AsyncTimings::start();
+                        }
                         // The worker cannot release this ID even if the future
                         // is forgotten. Keep the port attached in that case too.
                         let peer = id.take().unwrap();
@@ -231,6 +291,8 @@ impl<S: AsyncStore, D: Delegation, P: WakerPort<Q>, const Q: usize> Engine<S, D,
                     receiver.consumed = true;
                     *id = Some(peer);
                     let role = Role::Member(receiver.prefix);
+                    #[cfg(feature = "wait-timing")]
+                    AsyncTimings::record(joined, role);
                     match delivery {
                         Delivery::Completed(reply) => Poll::Ready(Ok((reply, role, false))),
                         Delivery::NotStarted => {
@@ -316,6 +378,8 @@ impl<S: AsyncStore, D: Delegation, P: WakerPort<Q>, const Q: usize> Engine<S, D,
             Admission::Solo => Ok((self.retry(cx, input), Role::Solo)),
             Admission::Member(prefix) => Err(prefix),
             Admission::Leader => {
+                #[cfg(feature = "wait-timing")]
+                let elected = AsyncTimings::start();
                 let mut recruitment = Recruitment {
                     lane,
                     owner: self.layout.start(id),
@@ -352,6 +416,8 @@ impl<S: AsyncStore, D: Delegation, P: WakerPort<Q>, const Q: usize> Engine<S, D,
                 } else {
                     Role::Leader(turns)
                 };
+                #[cfg(feature = "wait-timing")]
+                AsyncTimings::record(elected, role);
                 Ok((own, role))
             }
         }

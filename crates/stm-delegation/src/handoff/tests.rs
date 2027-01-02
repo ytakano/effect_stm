@@ -223,6 +223,8 @@ fn handoff(input: Input, timing: Timing) {
     let mut scratch = 0;
     thread::scope(|scope| {
         let job = scope.spawn(|| {
+            #[cfg(feature = "wait-timing")]
+            AsyncTimings::begin();
             let mut cx = 0;
             let packet = Prepared::new(Input::Leader, 1, &[0]);
             let future = engine.issue(&mut leader, &mut cx, packet, true);
@@ -234,6 +236,11 @@ fn handoff(input: Input, timing: Timing) {
             assert_eq!(own.report.result, Ok(42));
             assert_eq!((own.report.attempts, own.report.conflicts), (3, 2));
             assert!(turns.batches().next().unwrap().ids().eq([0, 1]));
+            #[cfg(feature = "wait-timing")]
+            {
+                let t = AsyncTimings::finish().unwrap();
+                assert_eq!((t.leaders, t.replies, t.reply_wait_ns), (1, 0, 0));
+            }
         });
         open.recv_timeout(TIMEOUT).unwrap();
         // The member can only reach the leader via its secondary key.
@@ -380,6 +387,18 @@ fn only_live_members_resume_after_a_handback_and_recheck_admission() {
 #[test]
 fn reply_before_waker_is_consumed_in_the_first_poll() {
     handoff(Input::Update, Timing::Early);
+}
+
+#[cfg(feature = "wait-timing")]
+#[test]
+fn timing_counts_only_consumed_replies_on_this_thread() {
+    AsyncTimings::begin();
+    handoff(Input::Update, Timing::Early);
+    handoff(Input::Handback, Timing::Replace);
+    handoff(Input::Update, Timing::DropAfter);
+    let t = AsyncTimings::finish().unwrap();
+    assert_eq!((t.replies, t.leaders, t.leader_ns), (2, 0, 0));
+    assert!(AsyncTimings::finish().is_none());
 }
 
 #[test]

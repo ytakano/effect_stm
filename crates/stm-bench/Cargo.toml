@@ -13,6 +13,7 @@ path = "src/paper/main.rs"
 required-features = ["paper"]
 
 [features]
+growing-logs = ["dep:effect-stm", "dep:stm-delegation", "stm-delegation/wait-timing"]
 paper = ["version-groups", "stm-backends/ss-pair-ro", "dep:nix", "dep:stm-bench-clock", "dep:stm-delegation", "stm-delegation/wait-timing"]
 vg-comparison = ["paper", "stm/vg-comparison", "stm-backends/clock-cas"]
 vg-diagnostic = ["vg-comparison", "diagnostic", "stm/conflict-diagnostic", "stm-backends/conflict-diagnostic"]
@@ -28,6 +29,7 @@ default-groups = ["growable-groups", "dep:stm-delegation", "stm-delegation/std"]
 growable-groups = ["version-groups", "dep:stm-host", "dep:stm-bench-clock"]
 
 [dependencies]
+effect-stm = { workspace = true, features = ["std"], optional = true }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -47,6 +49,10 @@ workspace = true
 rustix = { version = "1", features = ["thread", "fs"] }
 stm-bench-clock = { path = "../stm-bench-clock", optional = true }
 nix = { version = "0.31", optional = true, default-features = false, features = ["mman", "resource"] }
+
+[[example]]
+name = "ss_growing_logs"
+required-features = ["growing-logs"]
 
 [[example]]
 name = "ss_version_groups"

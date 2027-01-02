@@ -46,6 +46,8 @@ use stm::{
 
 mod asynchronous;
 mod handoff;
+#[cfg(feature = "wait-timing")]
+pub use handoff::AsyncTimings;
 mod runtime;
 pub use asynchronous::*;
 mod selector;
