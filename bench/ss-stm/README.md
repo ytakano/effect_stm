@@ -124,9 +124,9 @@ rustc 1.99.1、Python 3.12.3、GNU GDB 15.1 で実行した。`taskset` で物�
 ```sh
 set -eu
 out=$(mktemp -d)
-cargo +stable build --release --locked -p stm-delegation --example compare
+cargo +stable build --release --locked -p effect-stm-delegation --example compare
 cp target/release/examples/compare "$out/compare"
-cargo +stable build --release --locked -p stm-delegation --example compare --features wait-timing
+cargo +stable build --release --locked -p effect-stm-delegation --example compare --features wait-timing
 cp target/release/examples/compare "$out/compare-wait"
 taskset -c 0,2,4,6,8,10,12,14 "$out/compare" > "$out/timed.csv"
 taskset -c 0,2,4,6,8,10,12,14 "$out/compare" --no-request-clock > "$out/throughput.csv"

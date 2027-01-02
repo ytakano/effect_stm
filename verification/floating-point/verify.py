@@ -39,7 +39,8 @@ def build(arch, base, width):
         "--edges", "normal,no-proc-macro", "--prefix", "none"
     )
     deps = {line.split()[0] for line in tree.splitlines() if line}
-    require(deps == {"float-probe", "stm", "stm-spi", "stm-backends", "stm-workloads"}, tree)
+    require(deps == {"float-probe", "effect-stm-core", "effect-stm-spi",
+                     "effect-stm-backends", "stm-workloads"}, tree)
     out = target_dir / target / "release"
     elf = out / "probe.elf"
     run("clang", f"--target={target}", "-c", f"{arch}.S", "-o", out / "boot.o")

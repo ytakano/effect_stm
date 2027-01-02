@@ -6,7 +6,7 @@ name = "stm-board"
 version = "0.1.0"
 edition = "2024"
 publish = false
-license = "MIT"
+license = "MIT OR Apache-2.0"
 
 [lib]
 crate-type = ["staticlib"]
@@ -27,7 +27,7 @@ dcotl = ["effect-stm/dcotl"]
 multiverse = ["effect-stm/multiverse"]
 
 [dependencies]
-stm-backends = { path = "../../../crates/stm-backends", default-features = false, optional = true }
+stm-backends = { package = "effect-stm-backends", path = "../../../crates/stm-backends", default-features = false, optional = true }
 stm-baremetal = { path = "..", default-features = false }
 effect-stm = { path = "../../../crates/effect-stm", default-features = false, features = ["free-list"] }
 

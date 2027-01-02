@@ -59,7 +59,7 @@ def specification(candidate, diagnostic):
     if candidate not in (POOL if diagnostic else IDS):
         raise ValueError(f"unavailable candidate {candidate} (diagnostic={diagnostic})")
     records = wm2_records()
-    if checksum(records) != "254bf87e089706b71e888eb4e226a16fd380f6ea39078193e8b4c57f35af60ce":
+    if checksum(records) != "2dda806748d83ebee54ecb6da19ff313db2b6483e661205b5fa607b61fe66e3e":
         raise ValueError("WM2 evidence, patch generator or backend changed; review eligibility")
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     features = "pool-evaluation,version32" + (",diagnostic" if diagnostic else "")
@@ -305,7 +305,7 @@ def segment_paths(diagnostic):
 
 def check_g05(out, diagnostic):
     tree = g05.runtime_text(out, "tree.txt")
-    required = {"stm-bench", "stm", "stm-backends", "stm-spi", "stm-workloads"} | g05.POOL_CRATES
+    required = g05.RUNTIME_CRATES | g05.POOL_CRATES
     if required - set(re.findall(r"^(\S+) v\d", tree, re.M)):
         raise ValueError("incomplete runtime dependency tree")
     check_expansion((out / "expanded.rs").read_text())

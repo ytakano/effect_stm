@@ -1,6 +1,6 @@
 # 区画を所有するホスト側ストア
 
-[stm-host の概要（英語）](README.md) · [ドキュメント総合索引](../../docs/README.md)
+[effect-stm-host の概要（英語）](README.md) · [ドキュメント総合索引](../../docs/README.md)
 
 標準 API では [`pub shared`](../../docs/user/shared.md) のコンテナに `#[growable]` を付け、
 `Stm::<B>::hosted(effect_stm::alloc::Host)` にバイト予算を設定する。通常の `run` は区画を増やさない。
@@ -66,7 +66,7 @@ S が3なら未公開の3件目には表の記述子だけを予約する。ノ�
 - SS-STM、Global Lock、TL2、NOrec、DCTL、DCOTL、2PLSF、Multiverse が使える。
   Global Lock 以外は診断型と排他保守にも対応する。[32・64ビットの版幅](../../docs/user/advanced/version_width.md)で `SeqCst` を使う。
   以下の `PoolStore` で追加と末尾の回収を行う。
-  ホストは64ビット atomic を要求し、通常依存に `atomic_refcell`、`stm`、`stm-spi` を使う。方式の feature はアプリ側で選ぶ。
+  ホストは64ビット atomic を要求し、通常依存に `atomic_refcell`、`effect-stm-core`、`effect-stm-spi` を使う。方式の feature はアプリ側で選ぶ。
 - この API は検証済みコードから使う低水準 SPI。通常ハンドルはストアを借用する。
   `fixed(index)` と `segment(id, offset)` で論理範囲を確認し、同じストアの `bind` で
   所属を確認する。変換した番号はそのストアだけで使い、一般の入力として受け取らない。
@@ -191,8 +191,8 @@ cargo +stable test --release --locked -p stm-conformance --test segmented seglis
 リポジトリのルートで以下を実行する。最後のコマンドは拡張を実装しない外部方式の回帰試験。
 
 ```sh
-cargo +stable test --locked -p stm-host -p stm-alloc
-cargo +stable test --locked -p stm-spi -p stm-backends --all-features
+cargo +stable test --locked -p effect-stm-host -p effect-stm-alloc
+cargo +stable test --locked -p effect-stm-spi -p effect-stm-backends --all-features
 cargo +stable test --locked -p stm-conformance --test backend
 ```
 
@@ -286,7 +286,7 @@ DCTL・DCOTL では別 ID による同時刻の更新直後、読取りで実際
 その際は試行を中止して1度だけ最初から読み直す。検査用の試行を対象要求に加算しない。
 
 ```sh
-cargo +stable test --locked -p stm-ir -p stm-compiler --test segmented
+cargo +stable test --locked -p effect-stm-ir -p effect-stm-compiler --test segmented
 cargo +stable test --locked -p stm-conformance --test segmented
 cargo +stable test --locked -p stm-conformance --test differential segmented::
 cargo +stable test --release --locked -p stm-conformance --test segmented
@@ -305,7 +305,7 @@ N は管理ヘッダ込み、C は参照フィールドを含むノードのセ�
 各行の e は共通ヘッダ直後の追加セル数、p は区画の末尾に置くセル数。
 番号 x の状態は `N + floor((x−1)/L) × Mₛ + ((x−1) mod L) × (1+C)` にある。
 
-| 型と stm の機能 | e | p | 初期配置と確保 |
+| 型と `effect-stm-core` の機能 | e | p | 初期配置と確保 |
 |---|---:|---:|---|
 | `FreeList`、`free-list` | 0 | 0 | 空き番号を昇順につなぎ、先頭から取る |
 | `WorkerFreeList<J>`、`worker-free-list` | J−1 | 0 | 所属 (x−1) mod J ごとに昇順のリストを作り、指定したワーカーのリストから巡回 |
@@ -384,7 +384,7 @@ x86_64 Linux、Stable Rust 1.99.1、release、通常型 TL2、S=2、L=17、T=u32
 | HierarchicalBitmap | 512 | 356 | 1224 | 568 | 984 |
 
 ```sh
-cargo +stable test --release --locked -p stm-host --test segmented policy_storage -- --nocapture
+cargo +stable test --release --locked -p effect-stm-host --test segmented policy_storage -- --nocapture
 ```
 
 ## 空き不足からの拡張と再投入
@@ -545,9 +545,9 @@ O(M) 初期化とアロケータ固有の確保・解放時間を加える。
 後発の管理要求はバックエンドに入る前に管理ロックの取得で競合する。
 
 ```sh
-cargo +stable test --locked -p stm-host -p stm-alloc
+cargo +stable test --locked -p effect-stm-host -p effect-stm-alloc
 cargo +stable test --locked -p stm-conformance --test segmented
-cargo +stable test --release --locked -p stm-host -p stm-alloc
+cargo +stable test --release --locked -p effect-stm-host -p effect-stm-alloc
 cargo +stable test --release --locked -p stm-conformance --test segmented
 ```
 
@@ -678,13 +678,13 @@ J、V が O(X) でログをこの表に合わせると最悪 O(X²) に達する
 公称上限 R=8471、W=8、命令数304634 で `Mismatch` を返し、修復後は同じ管理領域で回収できることを確認する。
 [診断型の検査](../stm-alloc/src/pool/growth/tests/policies.rs)では6方式と全5種類の空き管理で、
 管理ロックの競合時、成功時、保守後の再利用時の CAS 計数を確認する。
-`stm-host` の `test-hooks` 機能は照合専用で、`segment_address` は公開区画の先頭アドレス、
+`effect-stm-host` の `test-hooks` 機能は照合専用で、`segment_address` は公開区画の先頭アドレス、
 `saved_generation` は最後に退避した世代（初回は0）を返す。いずれも取得できなければ
 `None` を返す。公開中の現在の世代の読取りや、アドレスによるセルへのアクセスには使えない。
 
 ```sh
-cargo +stable test --locked -p stm-alloc --lib growth::program::trim
-cargo +stable test --release --locked -p stm-alloc --lib growth::program::trim
+cargo +stable test --locked -p effect-stm-alloc --lib growth::program::trim
+cargo +stable test --release --locked -p effect-stm-alloc --lib growth::program::trim
 ```
 
 ## 区画版の排他保守と再開
@@ -770,9 +770,9 @@ Multiverse は偶数と登録8枠の空きを確認し、シーケンス番号�
 世代の違う古い参照の拒否を調べる。型・借用の拒否例は [visibility](../stm-conformance/tests/visibility/rebase.rs) にある。
 
 ```sh
-cargo +stable test --locked -p stm-host -p stm-alloc
-cargo +stable test --release --locked -p stm-host -p stm-alloc
-cargo +stable test --release --locked -p stm-alloc --lib owner_space -- --nocapture
+cargo +stable test --locked -p effect-stm-host -p effect-stm-alloc
+cargo +stable test --release --locked -p effect-stm-host -p effect-stm-alloc
+cargo +stable test --release --locked -p effect-stm-alloc --lib owner_space -- --nocapture
 cargo +stable test --locked -p stm-conformance --test seglist --test segmented --test rebase
 cargo +stable test --release --locked -p stm-conformance --test seglist --test segmented --test rebase
 cargo +stable test --locked -p stm-conformance --test visibility rebase -- --nocapture

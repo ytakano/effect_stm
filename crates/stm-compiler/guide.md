@@ -1,19 +1,19 @@
 # 共有状態と区画版 Pool の生成・検証
 
-[stm-compiler の概要（英語）](README.md) · [ドキュメント総合索引](../../docs/README.md)
+[effect-stm-compiler の概要（英語）](README.md) · [ドキュメント総合索引](../../docs/README.md)
 
-標準 API では `stm` の `macros` を有効にし、[`pub shared`](../../docs/user/shared.md) に
+標準 API では `effect-stm-core` の `macros` を有効にし、[`pub shared`](../../docs/user/shared.md) に
 値やコンテナを宣言する。コンパイラが容量から固定部と区画の配置を決め、各取引の
 `READ_BOUND` と `WRITE_BOUND` の最大値を `Context<B>` の既定値に使う。
 ホストで同じ共有宣言を検査するには `stm_compiler::containers::compile` を使う。
-通常のアプリは `stm-compiler` を実行時依存に加える必要がない。
+通常のアプリは `effect-stm-compiler` を実行時依存に加える必要がない。
 
 以下は区画の形状や空き管理方式を明示するための
 [型付き Layout](../../docs/user/advanced/typed_layout.md) の説明である。
-`stm` の `features = ["macros", "explicit-layout"]` と、必要な空き管理方式を有効にする。
+`effect-stm-core` の `features = ["macros", "explicit-layout"]` と、必要な空き管理方式を有効にする。
 
-`stm_module!` はビルド時に DSL を `stm-ir` の検証済み命令に展開し、選択された方式ごとに Rust の本体を生成する。
-`stm` と `stm-workloads` は `no_std` のまま使える。試行でヒープを使わず、
+`stm_module!` はビルド時に DSL を `effect-stm-ir` の検証済み命令に展開し、選択された方式ごとに Rust の本体を生成する。
+`effect-stm-core` と `stm-workloads` は `no_std` のまま使える。試行でヒープを使わず、
 固定部と公開区画に対して同じ STM の `Attempt` を使う。区画の予約、追加と再投入は
 [ホスト所有者](../stm-host/guide.md)が取引の外で制御する。DSL の `free` はノードを空きに戻す。
 [空の末尾区画の回収](../stm-host/guide.md#空の末尾区画の回収)はホスト側で `try_trim` を明示的に呼び出す。
@@ -83,7 +83,7 @@ Worker は共通ヘッダ14語の後に J−1 個の先頭を追加する。番�
   FreeList 選択時はその値、他の場合は最初の方式の値になる。照合には具体的な方式の
   `Bounds::<M>` と同じ方式の `VerifiedProgram` を使う。
 
-`stm-ir` の列挙型を網羅的に `match` するツールでは、`PoolPolicy::Indexed` と、
+`effect-stm-ir` の列挙型を網羅的に `match` するツールでは、`PoolPolicy::Indexed` と、
 `NodeStep` の `CheckCount`、`ReadIndex`、`CheckIndex`、`WriteIndex` を扱う分岐を追加する。
 各命令の意味は [空き管理の命令定義](../stm-ir/src/pool.rs) にある。
 
@@ -120,7 +120,7 @@ F が正のときの候補欠落、未公開の番号、古い参照などは `I
 書込 w の1試行の本体は O(I + r(R+W) + wW)。各段の位置計算には最大6個の下位段の
 幅を加算する。初回込み A 試行なら本体の上限はその A 倍。ワーカーごとの作業領域は
 O(R+W+1) で、管理配列のコピーは行わない。STM の検証、CAS、ロック保持と管理操作の
-費用は [stm-host](../stm-host/guide.md) に従う。
+費用は [effect-stm-host](../stm-host/guide.md) に従う。
 
 ## ハンドルと呼出しのサイズ
 
@@ -138,7 +138,7 @@ FreeList 単独の7バックエンドと、5方式を同時に生成した35組�
 `Call` のサイズ、開始競合3回での所有者 ID 取得回数も検査する。
 
 ```sh
-cargo +stable test --locked --all-features -p stm-ir -p stm-compiler -p stm-macros -p stm -p stm-workloads
+cargo +stable test --locked --all-features -p effect-stm-ir -p effect-stm-compiler -p effect-stm-macros -p effect-stm-core -p stm-workloads
 for feature in free-list indexed bitmap hierarchical-bitmap worker-free-list
 do
   cargo +stable test --locked -p stm-workloads --no-default-features --features "explicit-layout,$feature" --test segmented_api || exit 1

@@ -1,7 +1,7 @@
-# stm
+# effect-stm-core
 
-`stm` runs generated transactions against any backend that implements
-[stm-spi](https://github.com/ytakano/effect_stm/blob/main/crates/stm-spi/README.md). It is a heap-free `no_std` runtime.
+The `stm` library in this package runs generated transactions against any backend that implements
+[effect-stm-spi](https://github.com/ytakano/effect_stm/blob/main/crates/stm-spi/README.md). It is a heap-free `no_std` runtime.
 Applications use [effect-stm](https://github.com/ytakano/effect_stm/blob/main/crates/effect-stm/README.md), which also provides
 the backend types.
 
@@ -20,7 +20,7 @@ The DSL's `retry()` signals an unmet condition. [Waiting and resubmission](https
 can start a new request with its own attempt limit.
 
 The optional `macros` feature exposes `stm_module!` through a build-host
-dependency on [stm-macros](https://github.com/ytakano/effect_stm/blob/main/crates/stm-macros/README.md). Handwritten Rust that
+dependency on [effect-stm-macros](https://github.com/ytakano/effect_stm/blob/main/crates/stm-macros/README.md). Handwritten Rust that
 calls `Backend::begin` directly bypasses the DSL's effect checks and the
 instruction bound derived from the transaction intermediate representation.
 
@@ -28,4 +28,4 @@ See the [transaction rules (Japanese)](https://github.com/ytakano/effect_stm/blo
 [common conformance tests](https://github.com/ytakano/effect_stm/blob/main/crates/stm-conformance/tests/common.rs) and
 [condition-wait tests](https://github.com/ytakano/effect_stm/blob/main/crates/stm-conformance/tests/retry.rs).
 
-[EffectSTM repository](https://github.com/ytakano/effect_stm) · [MIT license](https://github.com/ytakano/effect_stm/blob/main/LICENSE)
+[EffectSTM repository](https://github.com/ytakano/effect_stm) · Licensed under [MIT](https://github.com/ytakano/effect_stm/blob/main/LICENSE-MIT) or [Apache 2.0](https://github.com/ytakano/effect_stm/blob/main/LICENSE-APACHE), at your option.

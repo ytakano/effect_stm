@@ -32,3 +32,9 @@ Keep each commit focused. Open a pull request against `main` describing the
 motivation, behavior, affected features, verification results and limitations.
 Link the issue and mention any compatibility or migration requirements.
 See [AGENTS.md](AGENTS.md) for the coding-agent workflow.
+
+## Licensing
+
+Please submit contributions under both the [MIT License](LICENSE-MIT) and
+the [Apache License, Version 2.0](LICENSE-APACHE) so users can choose either
+license. Preserve the original notices for any third-party material.

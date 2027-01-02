@@ -9,7 +9,7 @@
 64ビット atomic とアロケータを備えた環境で使える。
 
 ```toml
-effect-stm = { path = "../crates/effect-stm", features = ["alloc"] }
+effect-stm = { version = "0.1.0", features = ["alloc"] }
 ```
 
 `#[growable(initial = I)]` は初期に I 件分の空きを見込む。要素の投入は取引で行う。

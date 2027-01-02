@@ -5,8 +5,8 @@
 ## ビルドホストで取引を検証する
 
 1. [effect-stm](../../crates/effect-stm/src/lib.rs) の `stm_module!` が、利用可能な機能に合わせて手続きマクロに入力を渡す。
-2. [stm-macros](../../crates/stm-macros/src/lib.rs) から [stm-compiler](../../crates/stm-compiler/src/lib.rs) を呼ぶ。通常の `pub shared` は `expand_shared` から追える。`explicit-layout` を有効にした経路は `expand` または `expand_for` を通る。
-3. コンパイラが型と操作を解決し、[stm-ir](../../crates/stm-ir/src/lib.rs) の検証器で中間表現と資源上限を検査する。共有データの宣言と取引は [containers](../../crates/stm-ir/src/containers.rs) も参照する。
+2. [effect-stm-macros](../../crates/stm-macros/src/lib.rs) から [effect-stm-compiler](../../crates/stm-compiler/src/lib.rs) を呼ぶ。通常の `pub shared` は `expand_shared` から追える。`explicit-layout` を有効にした経路は `expand` または `expand_for` を通る。
+3. コンパイラが型と操作を解決し、[effect-stm-ir](../../crates/stm-ir/src/lib.rs) の検証器で中間表現と資源上限を検査する。共有データの宣言と取引は [containers](../../crates/stm-ir/src/containers.rs) も参照する。
 4. 検証結果からストア、引数、取引本体、呼び出し用の Rust コードを生成する。ターゲットには事前コンパイルした本体が入り、参照インタプリタはホストの差分試験で使う。
 
 ## ターゲットで要求を実行する
@@ -20,4 +20,4 @@
 
 ## 追加サービスの入口
 
-[client](../../crates/effect-stm/src/client.rs) から構成を追う。区画の追加は [stm-alloc](../../crates/stm-alloc/src/pool.rs)、条件待ちは [待機制御](../../crates/stm/src/retry.rs) と [ホストの待機ポート](../../crates/stm-host/src/wait.rs)、競合時の委譲は [stm-delegation](../../crates/stm-delegation/src/runtime.rs) が担当する。固定長の直接実行にはホストランタイムを要求しない。
+[client](../../crates/effect-stm/src/client.rs) から構成を追う。区画の追加は [effect-stm-alloc](../../crates/stm-alloc/src/pool.rs)、条件待ちは [待機制御](../../crates/stm/src/retry.rs) と [ホストの待機ポート](../../crates/stm-host/src/wait.rs)、競合時の委譲は [effect-stm-delegation](../../crates/stm-delegation/src/runtime.rs) が担当する。固定長の直接実行にはホストランタイムを要求しない。

@@ -7,7 +7,7 @@
 [条件待ちと更新通知の検査](retry.md)では、全7方式の SC 実行で中止された試行を含む履歴を調べる。
 公開・登録・通知の順序は Z3 と Loom でも検査し、登録後の再確認を省いた対照と比較した。
 
-区画管理の実装と試験は [stm-alloc](../../crates/stm-alloc/README.md) に移動した。
+区画管理の実装と試験は [effect-stm-alloc](../../crates/stm-alloc/README.md) に移動した。
 以下の既存の測定件数には [TryMutex](../../crates/effect-stm-sync/README.md) 移行後の再検証を含めていない。
 
 ## 書き手 ID の拡張後の範囲

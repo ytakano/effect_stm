@@ -48,11 +48,11 @@ def libraries(backend, batch):
     required = {"stm", "stm_workloads"}
     enabled = []
     if backend not in MUTEXES:
-        args += ["-p", "stm-backends"]
+        args += ["-p", "effect-stm-backends"]
         required.add("stm_backends")
         enabled = (list(BACKENDS) + ["ss-stm", "version32", "version64", "all-backends"]
                    if backend == "layout" else [backend, "version64"])
-        features.extend("stm-backends/" + f for f in enabled)
+        features.extend("effect-stm-backends/" + f for f in enabled)
     if features:
         args += ["--features", ",".join(features)]
     extern = []

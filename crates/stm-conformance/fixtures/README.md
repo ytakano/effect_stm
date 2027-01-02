@@ -18,4 +18,4 @@ to reuse a workload declaration and the [segmented matrix](https://github.com/yt
 for comparison with an independent stack model. Keep probes local to the
 test copy and preserve the generated binding checks and attempt loop.
 
-[EffectSTM repository](https://github.com/ytakano/effect_stm) · [MIT license](https://github.com/ytakano/effect_stm/blob/main/LICENSE)
+[EffectSTM repository](https://github.com/ytakano/effect_stm) · Licensed under [MIT](https://github.com/ytakano/effect_stm/blob/main/LICENSE-MIT) or [Apache 2.0](https://github.com/ytakano/effect_stm/blob/main/LICENSE-APACHE), at your option.

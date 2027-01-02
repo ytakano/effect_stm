@@ -17,7 +17,8 @@ TRANSACTIONS = ("increment", "transfer", "read8", "bit_flip", "enqueue", "dequeu
                 "sum8", "contains8", "swap_front")
 PADDED = ("enqueue", "dequeue", "contains8", "swap_front")
 PADDED_MARKER = "\n// stm-workloads::shared::measured\n"
-POOL_CRATES = {"stm-host", "stm-alloc", "effect-stm-sync"}
+RUNTIME_CRATES = {"stm-bench", "effect-stm-core", "effect-stm-backends", "effect-stm-spi", "stm-workloads"}
+POOL_CRATES = {"effect-stm-host", "effect-stm-alloc", "effect-stm-sync"}
 
 
 def sha256(path):
@@ -122,13 +123,13 @@ def check_messages(messages, diagnostic, version32, controlled=False, pool=False
             layout_crates.discard(name)
         if pool and name in pool_features:
             if set(message["features"]) != pool_features[name]:
-                raise SystemExit(f"unexpected {name.replace('_', '-')} features")
+                raise SystemExit(f"unexpected {name} features")
             missing_pool.discard(name)
         if name == "stm_backends":
             enabled = set(message["features"])
             if ("test-hooks" in enabled or "version64" not in enabled
                     or ("version32" in enabled) != version32):
-                raise SystemExit("unexpected stm-backends features")
+                raise SystemExit("unexpected stm_backends features")
             backend_seen = True
         if name == "stm-bench" and message["target"]["kind"] == ["bin"]:
             artifacts.append(message)
@@ -137,7 +138,7 @@ def check_messages(messages, diagnostic, version32, controlled=False, pool=False
     if pool and missing_pool:
         raise SystemExit(f"missing pool artifacts: {sorted(missing_pool)}")
     if not backend_seen:
-        raise SystemExit("missing stm-backends artifact")
+        raise SystemExit("missing stm_backends artifact")
     if len(artifacts) != 1:
         raise SystemExit("expected one stm-bench executable")
     return artifacts[0]
@@ -409,9 +410,7 @@ def check_evidence(out, diagnostic, version32=False, controlled=False, pool=Fals
     if not elf.startswith(b"\x7fELF") or b"revision=" + revision + b"\n" not in elf:
         raise SystemExit("expected a release ELF built at the current Git revision")
     tree = runtime_text(out, "tree.txt")
-    required = {"stm-bench", "stm", "stm-backends", "stm-spi", "stm-workloads"}
-    if pool:
-        required.update(POOL_CRATES)
+    required = RUNTIME_CRATES | POOL_CRATES if pool else RUNTIME_CRATES
     if required - set(re.findall(r"^(\S+) v\d", tree, re.M)):
         raise SystemExit("incomplete runtime dependency tree")
     shared, _, padded = (out / "expanded.rs").read_text().partition(PADDED_MARKER)

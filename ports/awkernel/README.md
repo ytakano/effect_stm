@@ -38,7 +38,7 @@ done
 ```
 
 このディレクトリの `Cargo.lock` を使います。STM の直接依存は [`effect-stm`](../../crates/effect-stm/guide.md) だけです。
-固定容量では実行時に `stm`、選択した方式の `stm-backends`、`stm-spi` を使い、
+固定容量では実行時に `effect-stm-core`、選択した方式の `effect-stm-backends`、`effect-stm-spi` を使い、
 アロケータは不要です。`explicit-layout` は使いません。
 ここで示すビルドとホストでの模擬実行の範囲には、Awkernel 上のタスク生成、実機計時、
 QEMU 上でのプリエンプション検査は含みません。

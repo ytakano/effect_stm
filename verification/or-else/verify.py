@@ -17,17 +17,18 @@ CASES = 1 + 2 * len(PATHS) * len(BACKENDS)
 def build(arch, width):
     target = f"{arch}-unknown-none"
     dest = ROOT / "target" / "or-else" / str(width)
-    features = ["stm/macros", "stm-backends/all-backends"]
+    features = ["effect-stm-core/macros", "effect-stm-backends/all-backends"]
     if width == 32:
-        features.append("stm-backends/version32")
+        features.append("effect-stm-backends/version32")
     flags = (
         "--manifest-path", ROOT / "Cargo.toml", "--locked", "--target", target,
-        "-pstm", "-pstm-backends", "--no-default-features", "--features", ",".join(features),
+        "-peffect-stm-core", "-peffect-stm-backends",
+        "--no-default-features", "--features", ",".join(features),
     )
     cargo = ("cargo", "+stable")
     tree = run(*cargo, "tree", *flags, "--edges", "normal,no-proc-macro", "--prefix", "none")
     require({line.split()[0] for line in tree.splitlines() if line}
-            == {"stm", "stm-spi", "stm-backends"}, tree)
+            == {"effect-stm-core", "effect-stm-spi", "effect-stm-backends"}, tree)
     run(*cargo, "build", *flags, "--release", "--target-dir", dest)
     out = dest / target / "release"
 

@@ -25,7 +25,7 @@ extern crate alloc;
 extern crate std;
 
 #[cfg(not(target_has_atomic = "64"))]
-compile_error!("stm-delegation requires 64-bit atomic operations");
+compile_error!("effect-stm-delegation requires 64-bit atomic operations");
 
 use alloc::vec::Vec;
 use core::{

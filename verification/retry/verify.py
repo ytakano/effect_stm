@@ -20,15 +20,18 @@ DEST = ROOT / "target" / "retry-probe"
 def build(root, arch, width):
     target = f"{arch}-unknown-none"
     dest = DEST / ("work" if root == ROOT else BASE) / str(width)
-    features = ["stm/macros", "stm-backends/all-backends"]
-    packages = ["-pstm", "-pstm-backends"]
-    runtime = {"stm", "stm-backends", "stm-spi"}
     if root == ROOT:
-        packages.append("-peffect-stm")
-        runtime.add("effect-stm")
-        features.extend(["effect-stm/global", f"effect-stm/version{width}"])
-    elif width == 64:
-        features.append("stm-backends/version64")
+        packages = ["-peffect-stm-core", "-peffect-stm-backends", "-peffect-stm"]
+        runtime = {"effect-stm-core", "effect-stm-backends", "effect-stm-spi", "effect-stm"}
+        features = ["effect-stm-core/macros", "effect-stm-backends/all-backends",
+                    "effect-stm/global", f"effect-stm/version{width}"]
+    else:
+        # The archived revision predates the package rename.
+        packages = ["-pstm", "-pstm-backends"]
+        runtime = {"stm", "stm-backends", "stm-spi"}
+        features = ["stm/macros", "stm-backends/all-backends"]
+        if width == 64:
+            features.append("stm-backends/version64")
     flags = (
         "--manifest-path", root / "Cargo.toml", "--locked", "--target", target,
         *packages, "--no-default-features", "--features", ",".join(features),

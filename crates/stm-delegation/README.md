@@ -1,6 +1,6 @@
-# stm-delegation
+# effect-stm-delegation
 
-This crate implements synchronous and asynchronous request delegation for
+The `stm_delegation` library implements synchronous and asynchronous request delegation for
 EffectSTM. A worker first tries its own transaction. After a conflict it can hand the
 same input and the remaining attempts to another worker on the same store.
 Each request commits or fails independently. A stalled leader can delay
@@ -27,4 +27,4 @@ The conformance suite covers [synchronous delegation](https://github.com/ytakano
 [async delegation](https://github.com/ytakano/effect_stm/blob/main/crates/stm-conformance/tests/async_delegation.rs) and
 [async growth](https://github.com/ytakano/effect_stm/blob/main/crates/stm-conformance/tests/async_growth.rs).
 
-[EffectSTM repository](https://github.com/ytakano/effect_stm) · [MIT license](https://github.com/ytakano/effect_stm/blob/main/LICENSE)
+[EffectSTM repository](https://github.com/ytakano/effect_stm) · Licensed under [MIT](https://github.com/ytakano/effect_stm/blob/main/LICENSE-MIT) or [Apache 2.0](https://github.com/ytakano/effect_stm/blob/main/LICENSE-APACHE), at your option.

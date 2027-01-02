@@ -9,23 +9,43 @@ Optional features add growable containers, condition waiting and request delegat
 
 ## Quick start
 
-Use stable Rust (edition 2024). From the root of a clone, create
-`quickstart/src` with `mkdir -p quickstart/src`. Save this complete file as
-`quickstart/Cargo.toml`. The empty workspace keeps the example independent.
+Use stable Rust with edition 2024. For a new binary, run these commands
+outside any Cargo workspace. For an existing binary, open its directory.
 
-```toml
-[package]
-name = "quickstart"
-version = "0.1.0"
-edition = "2024"
-
-[workspace]
-
-[dependencies]
-effect-stm = { path = "../crates/effect-stm" }
+```sh
+cargo +stable new --bin quickstart
+cd quickstart
 ```
 
-Save this as `quickstart/src/main.rs` and run `cargo +stable run` inside `quickstart`.
+### Add effect-stm from crates.io
+
+For the crates.io release, run this command in your project directory.
+
+```sh
+cargo +stable add effect-stm@0.1.0
+```
+
+Alternatively, add the same dependency to `Cargo.toml` under `[dependencies]`.
+
+```toml
+[dependencies]
+effect-stm = "0.1.0"
+```
+
+### Use a local checkout
+
+To try EffectSTM before publication or test local changes, use this command
+instead of the crates.io dependency. It assumes the
+[repository](https://github.com/ytakano/effect_stm) is checked out as
+`effect_stm` alongside `quickstart`.
+
+```sh
+cargo +stable add --path ../effect_stm/crates/effect-stm
+```
+
+### Run a transaction
+
+Save this counter as `src/main.rs` in your binary crate and run `cargo +stable run`.
 
 ```rust
 use effect_stm::prelude::*;
@@ -100,4 +120,10 @@ for the design of SS-STM and its evaluation on eight STAMP applications.
 
 ## License
 
-[MIT](LICENSE)
+You may use EffectSTM under either the [MIT License](LICENSE-MIT) or the
+[Apache License, Version 2.0](LICENSE-APACHE), at your option.
+
+Third-party code and data retain their original licenses. For the STAMP
+benchmarks, see the [STAMP](bench/stamp/inputs/LICENSE),
+[K-means](bench/stamp/inputs/LICENSE.kmeans) and
+[MT19937](bench/stamp/inputs/LICENSE.mt19937ar) terms.

@@ -141,7 +141,8 @@ class AuditTest(unittest.TestCase):
             "nm": "".join(f"{a:016x} 00000020 t {name}\n" for a, name in rows),
             "objdump": "".join(f"{a:x} <{name}>:\n" for a, name in rows[1:]),
             "tree": "".join(f"{name} v0.1.0\n" for name in
-                            ["stm-bench", "stm", "stm-workloads", "stm-backends", "stm-spi"]),
+                            ["stm-bench", "effect-stm-core", "stm-workloads",
+                             "effect-stm-backends", "effect-stm-spi"]),
             "expand": expansion(g05.TRANSACTIONS),
             "padded": expansion(g05.PADDED),
         }
@@ -243,7 +244,7 @@ class AuditTest(unittest.TestCase):
                     check({k: v for k, v in features.items() if k != name})
                 with self.assertRaisesRegex(SystemExit, "unexpected .* features"):
                     check(features | {name: [*features[name], "test-hooks"]})
-            with self.assertRaisesRegex(SystemExit, "unexpected stm-alloc features"):
+            with self.assertRaisesRegex(SystemExit, "unexpected stm_alloc features"):
                 check(features | {"stm_alloc": ["std"] if diagnostic else ["pool-diagnostic", "std"]})
 
     def test_pool_requires_40_distinct_specializations_and_dedicated_builds(self):
@@ -368,7 +369,7 @@ class AuditTest(unittest.TestCase):
             self.approve()
             self.out = Path(f"no-feature-{diagnostic}")
             self.backend["features"] = []
-            with self.assertRaisesRegex(SystemExit, "stm-backends features"):
+            with self.assertRaisesRegex(SystemExit, "stm_backends features"):
                 self.collect()
             self.fixture(diagnostic, True)
             self.out = Path(f"missing-wide-{diagnostic}")
@@ -479,6 +480,8 @@ class AuditTest(unittest.TestCase):
     def test_bad_tool_output(self):
         for i, (tool, output) in enumerate([
             ("tree", ""), ("tree", "stm-bench v1.0.0"),
+            ("tree", self.tools["tree"].replace("effect-stm-core", "stm")),
+            ("tree", self.tools["tree"] + "effect-stm-compiler v1.0.0\n"),
             ("tree", self.tools["tree"] + "stm-reference v1.0.0\n"),
             ("tree", self.tools["tree"] + "stm-fixtures v1.0.0\n"),
             ("objdump", self.tools["objdump"] + "stm_fixtures::hook\n"),

@@ -1,9 +1,16 @@
 [package]
-name = "stm-ir"
+name = "effect-stm-ir"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+publish = ["crates-io"]
+description = "Intermediate representation and verifier for EffectSTM transactions"
+keywords = ["stm", "dsl", "ir", "verification"]
+categories = ["compilers"]
+
+[lib]
+name = "stm_ir"
 
 [dependencies]
 unicode-ident = "1"

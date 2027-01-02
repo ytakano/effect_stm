@@ -1,8 +1,8 @@
-# stm-compiler
+# effect-stm-compiler
 
-The [procedural macro](https://github.com/ytakano/effect_stm/blob/main/crates/stm-macros/README.md) calls this compiler on the
+The [procedural macro](https://github.com/ytakano/effect_stm/blob/main/crates/stm-macros/README.md) calls `stm_compiler` on the
 build host. It parses transaction declarations, checks types and resource
-bounds with [stm-ir](https://github.com/ytakano/effect_stm/blob/main/crates/stm-ir/README.md), and emits Rust for the target.
+bounds with [effect-stm-ir](https://github.com/ytakano/effect_stm/blob/main/crates/stm-ir/README.md), and emits Rust for the target.
 A transaction can replay after a conflict, so its body may contain only
 checked DSL operations. The compiler rejects arbitrary Rust calls and
 unbounded loops before code generation.
@@ -24,4 +24,4 @@ policy selection, layout limits and failure cases. The
 [DSL extension guide (Japanese)](https://github.com/ytakano/effect_stm/blob/main/docs/developer/extending_dsl.md)
 covers changes that span the verifier, generator and interpreter.
 
-[EffectSTM repository](https://github.com/ytakano/effect_stm) · [MIT license](https://github.com/ytakano/effect_stm/blob/main/LICENSE)
+[EffectSTM repository](https://github.com/ytakano/effect_stm) · Licensed under [MIT](https://github.com/ytakano/effect_stm/blob/main/LICENSE-MIT) or [Apache 2.0](https://github.com/ytakano/effect_stm/blob/main/LICENSE-APACHE), at your option.

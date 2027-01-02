@@ -12,11 +12,74 @@ checksum = "21e4227379beff4205943696e6c3e0cd809bacdf3f0edd6e3dd153e2269571a4"
 name = "effect-stm"
 version = "0.1.0"
 dependencies = [
- "stm",
- "stm-alloc",
- "stm-backends",
- "stm-host",
+ "effect-stm-alloc",
+ "effect-stm-backends",
+ "effect-stm-core",
+ "effect-stm-host",
 ]
+
+[[package]]
+name = "effect-stm-alloc"
+version = "0.1.0"
+dependencies = [
+ "atomic_refcell",
+ "effect-stm-core",
+ "effect-stm-spi",
+ "effect-stm-sync",
+]
+
+[[package]]
+name = "effect-stm-backends"
+version = "0.1.0"
+dependencies = [
+ "effect-stm-spi",
+]
+
+[[package]]
+name = "effect-stm-compiler"
+version = "0.1.0"
+dependencies = [
+ "effect-stm-ir",
+ "proc-macro2",
+ "quote",
+ "syn",
+]
+
+[[package]]
+name = "effect-stm-core"
+version = "0.1.0"
+dependencies = [
+ "effect-stm-macros",
+ "effect-stm-spi",
+]
+
+[[package]]
+name = "effect-stm-host"
+version = "0.1.0"
+dependencies = [
+ "effect-stm-alloc",
+ "effect-stm-core",
+ "effect-stm-spi",
+]
+
+[[package]]
+name = "effect-stm-ir"
+version = "0.1.0"
+dependencies = [
+ "unicode-ident",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "effect-stm-macros"
+version = "0.1.0"
+dependencies = [
+ "effect-stm-compiler",
+]
+
+[[package]]
+name = "effect-stm-spi"
+version = "0.1.0"
 
 [[package]]
 name = "effect-stm-sync"
@@ -44,74 +107,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "stm"
-version = "0.1.0"
-dependencies = [
- "stm-macros",
- "stm-spi",
-]
-
-[[package]]
-name = "stm-alloc"
-version = "0.1.0"
-dependencies = [
- "atomic_refcell",
- "effect-stm-sync",
- "stm",
- "stm-spi",
-]
-
-[[package]]
-name = "stm-backends"
-version = "0.1.0"
-dependencies = [
- "stm-spi",
-]
-
-[[package]]
 name = "stm-baremetal"
 version = "0.1.0"
 dependencies = [
  "effect-stm",
 ]
-
-[[package]]
-name = "stm-compiler"
-version = "0.1.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "stm-ir",
- "syn",
-]
-
-[[package]]
-name = "stm-host"
-version = "0.1.0"
-dependencies = [
- "stm",
- "stm-alloc",
- "stm-spi",
-]
-
-[[package]]
-name = "stm-ir"
-version = "0.1.0"
-dependencies = [
- "unicode-ident",
- "unicode-normalization",
-]
-
-[[package]]
-name = "stm-macros"
-version = "0.1.0"
-dependencies = [
- "stm-compiler",
-]
-
-[[package]]
-name = "stm-spi"
-version = "0.1.0"
 
 [[package]]
 name = "syn"

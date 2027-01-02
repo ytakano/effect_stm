@@ -1153,8 +1153,7 @@ fn bitmap_policies_are_independent_at_expansion_and_generation() {
     let source = stm_compiler::generated_source(&build(33, Bitmap).unwrap()).to_string();
     assert!(source.contains("_scan_word"));
     assert!(!source.contains("HierarchicalBitmap"));
-    let dsl =
-        syn::parse_str::<syn::Macro>(include_str!("../../stm-workloads/src/words.rs")).unwrap();
+    let dsl = syn::parse_str::<syn::Macro>(include_str!("fixtures/words.rs")).unwrap();
     for (policy, expected) in [
         (FreeList, (65, 35, 26, 17, 10)),
         (Bitmap, (127, 98, 60, 48, 9)),
@@ -1181,8 +1180,7 @@ fn worker_list_selection_is_explicit_and_shape_specific() {
     use stm_compiler::{Selection::WorkerLists, compile_for};
     use stm_ir::PoolPolicy::{FreeList, WorkerFreeList};
 
-    let dsl =
-        syn::parse_str::<syn::Macro>(include_str!("../../stm-workloads/src/pools.rs")).unwrap();
+    let dsl = syn::parse_str::<syn::Macro>(include_str!("fixtures/pools.rs")).unwrap();
     let module = compile_for(dsl.tokens.clone(), WorkerLists).unwrap();
     for tx in &module.transactions {
         let lists = if tx.name.to_string().ends_with('4') {

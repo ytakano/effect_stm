@@ -271,6 +271,6 @@ assert_eq!(worker.wait().take().unwrap(), 42);
 `Failure` を網羅する `match` には `Failure::StillReferenced` の処理を追加する。
 `pub shared` の `Pool<T, L>` では入辺が残るノードを解放できない。
 Arena の参照、従来の `Pool<L, T>` や管理方式の比較には [明示レイアウト](advanced/typed_layout.md)を使う。
-`stm` で `macros` と `explicit-layout` を有効にする。旧ワークロードは
+`effect-stm-core` で `macros` と `explicit-layout` を有効にする。旧ワークロードは
 `stm-workloads/explicit-layout` を有効にして `stm_workloads::explicit` から読み込む。
 二つの API は別々のモジュールで併用できる。Cargo で feature が統合されるため、標準だけの構成も独立に検査する。

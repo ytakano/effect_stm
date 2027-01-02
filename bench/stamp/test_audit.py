@@ -27,7 +27,8 @@ def fixture(inline=False):
         for i, target in enumerate(sorted(edges.get(name, ()))):
             bodies.append(f" {address + 1 + 5*i:x}: call {starts[target]:x} <".encode() + target + b">\n")
         bodies.append(b"\n")
-    tree = b"stm-bench v0\nstm v0\nstm-spi v0\nstm-backends v0\nstm-delegation v0\n"
+    tree = (b"stm-bench v0\neffect-stm-core v0\neffect-stm-spi v0\n"
+            b"effect-stm-backends v0\neffect-stm-delegation v0\n")
     return dict(tree=tree, link=b"".join(rows), symbols=b"".join(symbols), assembly=b"".join(bodies))
 
 
@@ -45,10 +46,18 @@ class Evidence(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             audit._check(**data)
 
+    def test_legacy_names_only_for_historical_baseline(self):
+        data = fixture()
+        data["tree"] = b"stm-bench v0\nstm v0\nstm-spi v0\nstm-backends v0\nstm-delegation v0\n"
+        with self.assertRaisesRegex(RuntimeError, "incomplete STAMP dependency tree"):
+            audit._check(**data)
+        self.assertEqual(audit._check(**data, legacy=True)["entries"], 300)
+
     def test_forbidden_dependencies_and_empty_evidence(self):
         data = fixture()
         for key in data:
-            for extra in (b"stm-reference v0", b"libstm_compiler-abcd.rlib", b"stm_ir::Instruction"):
+            for extra in (b"stm-reference v0", b"effect-stm-macros v0",
+                          b"libstm_compiler-abcd.rlib", b"stm_ir::Instruction"):
                 with self.subTest(key=key, extra=extra), self.assertRaises(RuntimeError):
                     audit._check(**{**data, key: data[key] + extra})
             with self.subTest(key=key), self.assertRaises(RuntimeError):
@@ -57,7 +66,7 @@ class Evidence(unittest.TestCase):
     def test_stale_missing_or_duplicate_evidence(self):
         data = fixture()
         for key, invalid in (
-                ("tree", data["tree"].replace(b"stm-delegation", b"other")),
+                ("tree", data["tree"].replace(b"effect-stm-delegation", b"other")),
                 ("link", data["link"].replace(b" 80 ", b" 81 ", 1)),
                 ("symbols", data["symbols"] + data["symbols"].splitlines()[0]),
                 ("symbols", data["symbols"].replace(b"::kmeans::", b"::missing::", 1)),

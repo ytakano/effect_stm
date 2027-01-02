@@ -1,8 +1,8 @@
-# stm-spi
+# effect-stm-spi
 
-This dependency-free, heap-free `no_std` crate defines the service provider
-interface between [stm](https://github.com/ytakano/effect_stm/blob/main/crates/stm/README.md) and [transaction backends](https://github.com/ytakano/effect_stm/blob/main/crates/stm-backends/README.md).
-It requires 32-bit atomic operations.
+The `stm_spi` library defines the service provider
+interface between [effect-stm-core](https://github.com/ytakano/effect_stm/blob/main/crates/stm/README.md) and [transaction backends](https://github.com/ytakano/effect_stm/blob/main/crates/stm-backends/README.md).
+It uses `no_std`, has no dependencies, and requires 32-bit atomics but no heap.
 
 ## Implementing a backend
 
@@ -26,4 +26,4 @@ Applications use [effect-stm](https://github.com/ytakano/effect_stm/blob/main/cr
 directly from handwritten Rust bypasses the DSL's effect checks and
 compiler-derived instruction budget.
 
-[EffectSTM repository](https://github.com/ytakano/effect_stm) · [MIT license](https://github.com/ytakano/effect_stm/blob/main/LICENSE)
+[EffectSTM repository](https://github.com/ytakano/effect_stm) · Licensed under [MIT](https://github.com/ytakano/effect_stm/blob/main/LICENSE-MIT) or [Apache 2.0](https://github.com/ytakano/effect_stm/blob/main/LICENSE-APACHE), at your option.

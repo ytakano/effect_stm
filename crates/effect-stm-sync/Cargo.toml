@@ -3,7 +3,11 @@ name = "effect-stm-sync"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+publish = ["crates-io"]
+description = "Heap-free try-lock for EffectSTM management operations"
+keywords = ["mutex", "try-lock", "synchronization", "heapless"]
+categories = ["concurrency", "no-std", "no-std::no-alloc"]
 
 [features]
 std = []

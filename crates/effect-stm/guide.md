@@ -12,20 +12,17 @@ DSL の副作用制限と TIR の命令予算の検査は適用されません�
 
 ## 最小構成
 
-リポジトリ直下に `quickstart/src` を作成し、以下を `quickstart/Cargo.toml` として保存します。
-次の Rust コードを `quickstart/src/main.rs` に置き、`quickstart` で `cargo +stable run` を実行します。
+Stable Rust、Edition 2024 のアプリケーションで `cargo +stable add effect-stm@0.1.0` を実行するか、
+次の依存を `Cargo.toml` に追加します。
 
 ```toml
-[package]
-name = "quickstart"
-version = "0.1.0"
-edition = "2024"
-
-[workspace]
-
 [dependencies]
-effect-stm = { path = "../crates/effect-stm" }
+effect-stm = "0.1.0"
 ```
+
+[新規プロジェクトの作成とソースからの導入](../../docs/user/getting-started.md#最小構成)も参照してください。
+このガイドの設定例は crates.io 版を使います。ソースから試すときは `version = "0.1.0"` を
+ローカルの `path` に置き換えます。次のコードを `src/main.rs` に保存し、`cargo +stable run` を実行します。
 
 ```rust
 use effect_stm::prelude::*;
@@ -92,7 +89,7 @@ TL2 だけを利用する場合は依存設定を次のように変更し、上�
 `counter::Stm::<Tl2>::new()?` に置き換えます。ワーカーと取引の呼び方は同じです。
 
 ```toml
-effect-stm = { path = "../crates/effect-stm", default-features = false, features = ["tl2", "version64"] }
+effect-stm = { version = "0.1.0", default-features = false, features = ["tl2", "version64"] }
 ```
 
 既定機能を無効にするライブラリでは、他の依存が `version32` を有効にしても
@@ -124,7 +121,7 @@ effect-stm = { path = "../crates/effect-stm", default-features = false, features
 各設定に必要な版幅を指定します。版共有の推論を維持して従来の探索に戻す例です。
 
 ```toml
-effect-stm = { path = "../crates/effect-stm", default-features = false, features = ["ss-stm", "version64", "version-groups"] }
+effect-stm = { version = "0.1.0", default-features = false, features = ["ss-stm", "version64", "version-groups"] }
 ```
 
 Cargo が他の依存元の feature を統合すると、短縮が再び有効になる場合があります。
@@ -173,7 +170,7 @@ Cargo で一括して無効化するには、既定機能を外し、必要な�
 必ず各語を独立させたいストアには上記の明示的な無効化を使います。
 
 ```toml
-effect-stm = { path = "../crates/effect-stm", default-features = false, features = ["ss-pair-ro", "version64"] }
+effect-stm = { version = "0.1.0", default-features = false, features = ["ss-pair-ro", "version64"] }
 ```
 
 ### 版管理語の幅を選ぶ
@@ -188,7 +185,7 @@ Global Lock を除く標準型は64ビットの版管理語を使います。共
 `SsStm` は公開されません。
 
 ```toml
-effect-stm = { path = "../crates/effect-stm", default-features = false, features = ["ss-pair-ro", "version32"] }
+effect-stm = { version = "0.1.0", default-features = false, features = ["ss-pair-ro", "version32"] }
 ```
 
 ### 固定長ストアの実行制御
@@ -217,7 +214,7 @@ effect-stm = { path = "../crates/effect-stm", default-features = false, features
 [`#[growable]` による自動拡張](../../docs/user/growth.md#ホストでの拡張と回復) を利用できます。
 
 ```toml
-effect-stm = { path = "../crates/effect-stm", features = ["alloc"] }
+effect-stm = { version = "0.1.0", features = ["alloc"] }
 ```
 
 `no_std` で同期版の要求を委譲するには次のように指定します。`Runtime` の構築時に
@@ -227,7 +224,7 @@ effect-stm = { path = "../crates/effect-stm", features = ["alloc"] }
 [容量と待機方法の選択](../stm-delegation/guide.md#no_std-での利用)を参照してください。
 
 ```toml
-effect-stm = { path = "../crates/effect-stm", features = ["delegation"] }
+effect-stm = { version = "0.1.0", features = ["delegation"] }
 ```
 
 ホストで SS-STM の待機と要求委譲を使う場合は `std` を指定します。
@@ -235,5 +232,5 @@ effect-stm = { path = "../crates/effect-stm", features = ["delegation"] }
 [動的ストアでの委譲例](../../docs/user/growth.md#動的ストアで要求を委譲する)では `worker.run_with_growth` を使います。
 
 ```toml
-effect-stm = { path = "../crates/effect-stm", features = ["std"] }
+effect-stm = { version = "0.1.0", features = ["std"] }
 ```

@@ -186,7 +186,8 @@ def run(work, sources, copied, candidate, results, check_inputs):
     conformance = tests + ["-p", "stm-conformance", "--features", "model,version32"]
     commands = [
         ["rustc", "+stable", "-Vv"], ["cargo", "+stable", "-V"],
-        tests + ["-p", "stm-backends", "-p", "stm-host", "-p", "stm-alloc", "-p", "effect-stm-sync", "--all-features", "--lib"],
+        tests + ["-p", "effect-stm-backends", "-p", "effect-stm-host", "-p", "effect-stm-alloc",
+                 "-p", "effect-stm-sync", "--all-features", "--lib"],
         conformance + [arg for test in ("backend", "common", "generated", "transfer", "rebase", "segmented")
                        for arg in ("--test", test)],
         conformance + ["--test", "opacity", "--", "--skip", "exhaustive", "--skip", "::wm::"],

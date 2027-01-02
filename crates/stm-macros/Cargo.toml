@@ -1,11 +1,16 @@
 [package]
-name = "stm-macros"
+name = "effect-stm-macros"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+publish = ["crates-io"]
+description = "Procedural macro for declaring EffectSTM shared state and transactions"
+keywords = ["stm", "transactional-memory", "dsl", "proc-macro"]
+categories = ["concurrency"]
 
 [lib]
+name = "stm_macros"
 proc-macro = true
 
 [features]

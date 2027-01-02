@@ -165,7 +165,7 @@ fn delegated_wait_rechecks_the_shifted_index_and_discards_speculative_writes() {
 }
 
 #[cfg(all(feature = "std", feature = "global"))]
-#[path = "../../../verification/async_delegation/script.rs"]
+#[path = "support/script.rs"]
 mod script;
 
 #[cfg(all(feature = "std", feature = "global"))]

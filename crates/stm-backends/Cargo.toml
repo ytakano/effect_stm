@@ -1,9 +1,16 @@
 [package]
-name = "stm-backends"
+name = "effect-stm-backends"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+publish = ["crates-io"]
+description = "Heap-free concurrency control algorithms for EffectSTM"
+keywords = ["stm", "transactional-memory", "ss-stm", "tl2", "norec"]
+categories = ["concurrency", "algorithms", "no-std", "no-std::no-alloc"]
+
+[lib]
+name = "stm_backends"
 
 [features]
 default = ["version64"]

@@ -1,6 +1,6 @@
-# stm-ir
+# effect-stm-ir
 
-This crate defines and verifies EffectSTM's transaction intermediate representation
+The `stm_ir` library defines and verifies EffectSTM's transaction intermediate representation
 on the build host. The [compiler](https://github.com/ytakano/effect_stm/blob/main/crates/stm-compiler/README.md) and the
 [reference interpreter](https://github.com/ytakano/effect_stm/blob/main/crates/stm-reference/README.md) share these definitions.
 
@@ -20,4 +20,4 @@ Its maximum execution cost must still account for every iteration. Check
 [repeat tests](https://github.com/ytakano/effect_stm/blob/main/crates/stm-ir/tests/repeat.rs) and the [DSL specification (Japanese)](https://github.com/ytakano/effect_stm/blob/main/docs/spec/dsl/README.md)
 when changing how static size and execution cost are computed.
 
-[EffectSTM repository](https://github.com/ytakano/effect_stm) · [MIT license](https://github.com/ytakano/effect_stm/blob/main/LICENSE)
+[EffectSTM repository](https://github.com/ytakano/effect_stm) · Licensed under [MIT](https://github.com/ytakano/effect_stm/blob/main/LICENSE-MIT) or [Apache 2.0](https://github.com/ytakano/effect_stm/blob/main/LICENSE-APACHE), at your option.

@@ -54,7 +54,7 @@ fn rebase_requires_exclusive_ownership_and_an_opted_in_backend() {
     let spi = crates.join("stm-spi");
     let mut manifest = fs::read_to_string(&path).unwrap();
     manifest.push_str(&format!(
-        "stm-backends = {{ path = {backends:?}, features = [\"tl2-bounded\", \"global-try\"{VERSION_FEATURE}] }}\nstm-spi = {{ path = {spi:?} }}\n"
+        "stm-backends = {{ package = \"effect-stm-backends\", path = {backends:?}, features = [\"tl2-bounded\", \"global-try\"{VERSION_FEATURE}] }}\nstm-spi = {{ package = \"effect-stm-spi\", path = {spi:?} }}\n"
     ));
     fs::write(&path, manifest).unwrap();
     fs::write(
@@ -159,7 +159,7 @@ fn delegated_shared_rebase_requires_runtime_and_worker_borrows_to_end() {
     let delegation = crates.join("stm-delegation");
     let mut manifest = fs::read_to_string(&path).unwrap();
     manifest.push_str(&format!(
-        "stm-backends = {{ path = {backends:?}, features = [\"ss-stm\"{VERSION_FEATURE}] }}\nstm-delegation = {{ path = {delegation:?} }}\n"
+        "stm-backends = {{ package = \"effect-stm-backends\", path = {backends:?}, features = [\"ss-stm\"{VERSION_FEATURE}] }}\nstm-delegation = {{ package = \"effect-stm-delegation\", path = {delegation:?} }}\n"
     ));
     fs::write(path, manifest).unwrap();
     let source = r#"
@@ -212,7 +212,7 @@ fn segmented_rebase_requires_the_entire_owner_and_return_of_growth_rights() {
     let backends = crates.join("stm-backends");
     let mut manifest = fs::read_to_string(&path).unwrap();
     manifest.push_str(&format!(
-        "stm-backends = {{ path = {backends:?}, features = [\"tl2-bounded\", \"norec-bounded\", \"global-try\"{VERSION_FEATURE}] }}\n"
+        "stm-backends = {{ package = \"effect-stm-backends\", path = {backends:?}, features = [\"tl2-bounded\", \"norec-bounded\", \"global-try\"{VERSION_FEATURE}] }}\n"
     ));
     fs::write(&path, manifest).unwrap();
     let source = r#"
@@ -340,7 +340,7 @@ fn version_width_is_part_of_the_store_scratch_and_cell_types() {
     let spi = crates.join("stm-spi");
     let mut text = fs::read_to_string(&manifest).unwrap();
     text.push_str(&format!(
-        "stm-backends = {{ path = {backends:?}, features = [\"all-backends\", \"version64\", \"version32\"] }}\nstm-spi = {{ path = {spi:?} }}\n"
+        "stm-backends = {{ package = \"effect-stm-backends\", path = {backends:?}, features = [\"all-backends\", \"version64\", \"version32\"] }}\nstm-spi = {{ package = \"effect-stm-spi\", path = {spi:?} }}\n"
     ));
     fs::write(manifest, text).unwrap();
     let source = r#"

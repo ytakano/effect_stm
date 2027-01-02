@@ -10,14 +10,14 @@
 |---|---|
 | 文書・コメント | [リンクと例の確認](documentation.md) |
 | テストのみ | 変更した試験。補助関数の変更なら利用側も含める |
-| クレート内部 | 正常系、境界値、失敗後の再利用。例として `cargo +stable test --locked -p stm-spi --lib` |
+| クレート内部 | 正常系、境界値、失敗後の再利用。例として `cargo +stable test --locked -p effect-stm-spi --lib` |
 | 公開 API | [利用側](../../crates/effect-stm/tests) の該当構成。例として `cargo +stable test --locked -p effect-stm --test fixed` |
 | SPI・ログ・並行制御 | 下表の該当する共通試験と方式別試験。履歴に影響するなら opacity も選ぶ |
-| DSL | `cargo +stable test --locked -p stm-compiler --test shared` などの受理・拒否例と、該当する中間表現の検証。生成結果を変えたら参照実行との照合も行う |
+| DSL | `cargo +stable test --locked -p effect-stm-compiler --test shared` などの受理・拒否例と、該当する中間表現の検証。生成結果を変えたら参照実行との照合も行う |
 | feature・依存関係・移植性 | 対象構成で `cargo +stable check --locked`。実行時依存を変えたら下記の依存検査も行う |
 | 計測・集計 | 変更箇所の試験や既知の小さなデータで照合する。本測定は通常の検査に含めない |
 
-書式と Clippy も対象クレートを指定する。例えば `cargo +stable fmt -p stm-spi -- --check` と `cargo +stable clippy --locked -p stm-spi --all-targets -- -D warnings` を使う。
+書式と Clippy も対象クレートを指定する。例えば `cargo +stable fmt -p effect-stm-spi -- --check` と `cargo +stable clippy --locked -p effect-stm-spi --all-targets -- -D warnings` を使う。
 
 ## 取引の契約から試験を選ぶ
 
@@ -44,7 +44,7 @@
 cargo +stable fmt --all -- --check
 cargo +stable clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo +stable test --workspace --locked
-cargo +stable test --locked -p effect-stm-sync -p stm-alloc --no-default-features
+cargo +stable test --locked -p effect-stm-sync -p effect-stm-alloc --no-default-features
 cargo +stable test --locked -p effect-stm --features alloc
 cargo +stable test --locked -p effect-stm --features delegation
 cargo +stable test --locked -p effect-stm --features std
@@ -59,19 +59,19 @@ cargo +stable test --locked -p stm-conformance --features model --test opacity -
 方式単独の例は TL2。対象に応じて `global-try`、`norec-bounded`、`dctl-bounded`、`dcotl-bounded`、`2plsf-bounded`、`multiverse-bounded`、`ss-stm` へ置き換える。版幅に影響する場合は `version32`、`version64`、両幅の組み合わせも確認する。
 
 ```sh
-cargo +stable test --locked -p stm-backends --no-default-features --features tl2-bounded
+cargo +stable test --locked -p effect-stm-backends --no-default-features --features tl2-bounded
 for target in x86_64-unknown-none aarch64-unknown-none
 do
-  cargo +stable build --locked --target "$target" -p stm-backends --no-default-features --features tl2-bounded
+  cargo +stable build --locked --target "$target" -p effect-stm-backends --no-default-features --features tl2-bounded
   cargo +stable check --locked --target "$target" -p effect-stm
   cargo +stable check --locked --target "$target" -p effect-stm --no-default-features --features alloc,tl2
-  cargo +stable check --locked --target "$target" -p stm-workloads -p stm-backends --no-default-features --features stm-backends/all-backends
-  cargo +stable tree --locked --target "$target" -p stm-workloads -p stm-backends --no-default-features --features stm-backends/all-backends --edges normal,no-proc-macro
+  cargo +stable check --locked --target "$target" -p stm-workloads -p effect-stm-backends --no-default-features --features effect-stm-backends/all-backends
+  cargo +stable tree --locked --target "$target" -p stm-workloads -p effect-stm-backends --no-default-features --features effect-stm-backends/all-backends --edges normal,no-proc-macro
 done
 cargo +stable tree --locked -p stm-bench --edges normal,no-proc-macro
-cargo +stable tree --locked -p stm-delegation --edges normal,no-proc-macro
+cargo +stable tree --locked -p effect-stm-delegation --edges normal,no-proc-macro
 ```
 
-変更した構成と同じ feature・ターゲットを `cargo tree` に指定する。通常依存に `stm-reference`、`stm-compiler`、`stm-ir`、`stm-macros`、`stm-fixtures` が混入していないことを確認する。委譲を外した構成で `stm-delegation` がなく、`no_std` の委譲で `stm-host` がないことも確認する。
+変更した構成と同じ feature・ターゲットを `cargo tree` に指定する。通常依存に `stm-reference`、`effect-stm-compiler`、`effect-stm-ir`、`effect-stm-macros`、`stm-fixtures` が混入していないことを確認する。委譲を外した構成で `effect-stm-delegation` がなく、`no_std` の委譲で `effect-stm-host` がないことも確認する。
 
 計測・移植用のバイナリを判定する場合は [証跡の収集](../../bench/README.md) に従い、リンクマップと逆アセンブリで参照実装の混入や中間命令の実行時ディスパッチがないことを確認する（G05）。報告には選んだ構成、実行件数、結果、未確認の範囲を含める。

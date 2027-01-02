@@ -1,16 +1,18 @@
-# stm-alloc
+# effect-stm-alloc
 
-This crate adds and reclaims storage segments and tracks their generations.
+The `stm_alloc` library adds and reclaims storage segments and tracks their generations.
 It requires an allocator and 64-bit atomics. Applications enable `alloc` on
 [effect-stm](https://github.com/ytakano/effect_stm/blob/main/crates/effect-stm/README.md) and use `effect_stm::alloc`. All eight
 backends support segmented storage, including the default SS-STM.
 
-For a binary crate directly under the [repository root](https://github.com/ytakano/effect_stm),
-use this entry in `[dependencies]`.
+To enable `alloc` with the crates.io release, use this entry in `[dependencies]`.
 
 ```toml
-effect-stm = { path = "../crates/effect-stm", features = ["alloc"] }
+effect-stm = { version = "0.1.0", features = ["alloc"] }
 ```
+
+For a [local checkout](https://github.com/ytakano/effect_stm/blob/main/crates/effect-stm/README.md#use-a-local-checkout),
+keep the `path` entry in place of `version`.
 
 See the [growable queue example (Japanese)](https://github.com/ytakano/effect_stm/blob/main/crates/stm-host/guide.md) and the
 [Awkernel example](https://github.com/ytakano/effect_stm/blob/main/ports/awkernel/examples/growth.rs). Use `Host` to
@@ -29,4 +31,4 @@ The management lock's representation has changed. Recalculate existing byte
 budgets with `maximum_bytes()` or, for explicit layouts, `requirements`. See
 the [shared budget and management log examples (Japanese)](https://github.com/ytakano/effect_stm/blob/main/crates/stm-host/guide.md#5%E6%96%B9%E5%BC%8F%E3%81%AE%E3%83%90%E3%82%A4%E3%83%88%E6%95%B0%E3%81%AE%E4%BE%8B).
 
-[EffectSTM repository](https://github.com/ytakano/effect_stm) · [MIT license](https://github.com/ytakano/effect_stm/blob/main/LICENSE)
+[EffectSTM repository](https://github.com/ytakano/effect_stm) · Licensed under [MIT](https://github.com/ytakano/effect_stm/blob/main/LICENSE-MIT) or [Apache 2.0](https://github.com/ytakano/effect_stm/blob/main/LICENSE-APACHE), at your option.

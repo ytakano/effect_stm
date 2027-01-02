@@ -1,9 +1,9 @@
 # STM バックエンドの選択と実装
 
-[stm-backends の概要（英語）](README.md) · [ドキュメント総合索引](../../docs/README.md)
+[effect-stm-backends の概要（英語）](README.md) · [ドキュメント総合索引](../../docs/README.md)
 
 アプリケーションでは [`effect-stm` の feature](../effect-stm/guide.md#バックエンドを選ぶ) で方式を選ぶ。
-例えば `tl2` で `effect_stm::backends::Tl2` が使える。以下の表は内部クレート `stm-backends` の feature と64ビット版の型を示す。
+例えば `tl2` で `effect_stm::backends::Tl2` が使える。以下の表は内部クレート `effect-stm-backends` の feature と64ビット版の型を示す。
 [`pub shared`](../../docs/user/shared.md) から生成された `Stm` に型を渡す。
 ストア作成後は同じ方式を使い、各ワーカーが自分の `Context` を使い回す。
 最初の3方式の手順は[方式別の現行仕様](../../docs/spec/backends/README.md)、
@@ -25,7 +25,7 @@
 版管理語の幅 b は既定で64ビット。[32ビット版を明示的に選ぶ](#版幅を型で選ぶ)こともできる。
 [版幅の選択](../../docs/user/advanced/version_width.md)と
 [実際の配置](../../docs/validation/version_width.md#vw3-の資源記録)も参照。
-以下の例は `stm`、`stm-workloads` と、各方式の feature を有効にした `stm-backends` を使用する。
+以下の例は `effect-stm-core`、`stm-workloads` と、各方式の feature を有効にした `effect-stm-backends` を使用する。
 `stm-workloads` の標準の `bank` と `loops` は1,024セルを持つ。`explicit-layout` は不要。
 最初の例では `dctl-bounded` を使い、作業領域を切り替えた後の再試行を確認する。
 
@@ -146,7 +146,7 @@ O(1 + N₀ + (K+Q)M)、追加スタック O(1)、割当0回。
 小さい上限と実上限付近で発行拒否を検査し、保守拒否時には各方式の管理語も照合する。
 
 ```sh
-cargo +stable test --locked -p stm-backends --no-default-features --features all-backends,test-hooks segmented
+cargo +stable test --locked -p effect-stm-backends --no-default-features --features all-backends,test-hooks segmented
 ```
 
 ## 固定長の排他保守を横断して検査する
@@ -178,7 +178,7 @@ DCTL・DCOTL の未割当 ID の枯渇は独立した発行器で再現し、時
 [固定長12組](../stm-conformance/tests/pool_matrix.rs)は Global Lock・TL2・NOrec と4つの空き管理方式の既存回帰試験である。
 
 ```sh
-cargo +stable test --locked -p stm-backends --features all-backends
+cargo +stable test --locked -p effect-stm-backends --features all-backends
 cargo +stable test --locked -p stm-conformance --test rebase --test pool_matrix -- --show-output
 cargo +stable test --release --locked -p stm-conformance --test rebase --test pool_matrix -- --show-output
 cargo +stable test --locked -p stm-conformance --test visibility rebase
@@ -211,7 +211,7 @@ cargo +stable test --locked -p stm-conformance --test visibility rebase
 
 ### セル別のログ探索とヒント
 
-`stm-backends` の `ss-stm` 単独では従来の探索を使う。
+`effect-stm-backends` の `ss-stm` 単独では従来の探索を使う。
 次の feature は前の段階を含む。`effect-stm` では [`ss-pair-ro` が既定](../effect-stm/guide.md#セル別-ss-stm-のログ探索)。
 `ss-position` と `ss-ordered` 単独の短縮は固定長のセル別版が対象となる。
 
@@ -309,7 +309,7 @@ SS-STM の RO と RW には `ss-pair-ro` が必要になる。TL2 で PF は常�
 3. 成功後にストアを再共有し、`bind` し直す。`explicit-layout` のハンドルは再取得する。同じ `Context` を使える。
    次の `begin` でログが空になり、診断の累積値は `take_counters` まで残る。
 
-次の例は1ワーカーで上限前に保守する。`stm`、`stm-workloads` と `stm-backends` を使う。
+次の例は1ワーカーで上限前に保守する。`effect-stm-core`、`stm-workloads` と `effect-stm-backends` を使う。
 
 ```rust
 use stm::{Policy, RebaseError};
@@ -353,7 +353,7 @@ fn main() -> Result<(), RebaseError> {
 [借用と対応方式](../stm-conformance/tests/visibility/rebase.rs)を検査する。
 
 ```sh
-cargo +stable test --locked -p stm-backends --no-default-features --features tl2-bounded
+cargo +stable test --locked -p effect-stm-backends --no-default-features --features tl2-bounded
 cargo +stable test --locked -p stm-conformance --test rebase
 cargo +stable test --locked -p stm-conformance --test visibility rebase -- --nocapture
 ```
@@ -376,7 +376,7 @@ cargo +stable test --locked -p stm-conformance --test visibility rebase -- --noc
 通常の試行の CAS、再検証回数、保持時間の上限は従来と同じである。
 
 ```sh
-cargo +stable test --locked -p stm-backends --no-default-features --features norec-bounded
+cargo +stable test --locked -p effect-stm-backends --no-default-features --features norec-bounded
 cargo +stable test --locked -p stm-conformance --test rebase
 cargo +stable test --release --locked -p stm-conformance --test rebase
 ```
@@ -528,8 +528,8 @@ fn main() -> Result<(), Failure> {
 ```sh
 for feature in dctl-bounded dcotl-bounded dctl-bounded,dcotl-bounded
 do
-  cargo +stable test --locked -p stm-backends --no-default-features --features "$feature" || exit 1
-  STM_ISOLATED_ID_CHECK=1 cargo +stable test --locked -p stm-backends --no-default-features --features "$feature" \
+  cargo +stable test --locked -p effect-stm-backends --no-default-features --features "$feature" || exit 1
+  STM_ISOLATED_ID_CHECK=1 cargo +stable test --locked -p effect-stm-backends --no-default-features --features "$feature" \
     --lib -- --exact dctl::rebase_tests::global_ids_and_other_stores_survive_maintenance || exit 1
 done
 ```
@@ -647,7 +647,7 @@ fn main() -> Result<(), Failure> {
 保守後は同じ参加枠が順位1を公表し、順位2の書き手は1回の照合で待機を打ち切る。
 
 ```sh
-cargo +stable test --locked -p stm-backends --no-default-features --features 2plsf-bounded
+cargo +stable test --locked -p effect-stm-backends --no-default-features --features 2plsf-bounded
 ```
 
 ## Multiverse
@@ -788,7 +788,7 @@ Multiverse と 2PLSF の小上限は試験専用の `Observer::COUNTER_LIMIT` �
 通常ビルドにはこの検査を含めない。
 
 ```sh
-cargo +stable test --locked -p stm-backends --no-default-features --features multiverse-bounded
+cargo +stable test --locked -p effect-stm-backends --no-default-features --features multiverse-bounded
 ```
 
 ## 固定長ストアの実行制御

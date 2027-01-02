@@ -27,4 +27,7 @@ has a separate [entry point](https://github.com/ytakano/effect_stm/blob/main/cra
 (Japanese). See the [CLI tests](https://github.com/ytakano/effect_stm/blob/main/crates/stm-bench/tests/cli.rs), [storage tests](https://github.com/ytakano/effect_stm/blob/main/crates/stm-bench/tests/storage.rs)
 and [aggregation tests](https://github.com/ytakano/effect_stm/blob/main/crates/stm-bench/tests/aggregation.rs) before changing record formats.
 
-[EffectSTM repository](https://github.com/ytakano/effect_stm) · [MIT license](https://github.com/ytakano/effect_stm/blob/main/LICENSE)
+[EffectSTM repository](https://github.com/ytakano/effect_stm) · Licensed under [MIT](https://github.com/ytakano/effect_stm/blob/main/LICENSE-MIT) or [Apache 2.0](https://github.com/ytakano/effect_stm/blob/main/LICENSE-APACHE), at your option.
+
+Third-party STAMP code and inputs are subject to the separate
+[license terms in `bench/stamp/inputs`](https://github.com/ytakano/effect_stm/tree/main/bench/stamp/inputs).

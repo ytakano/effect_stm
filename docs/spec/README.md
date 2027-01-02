@@ -22,4 +22,4 @@
 - `std` は上記とホストの待機ポートを含む。待機枠や委譲をビルダーで有効にする。これら3構成は64ビット atomic を前提とする。
 - `explicit-layout` は領域ハンドルを渡す低水準の宣言を有効にする。既定の宣言は `pub shared`。両者の構文と生成 API には違いがある。
 
-[stm](../../crates/stm/src/lib.rs) は具体的な方式に依存せず、[stm-spi](../../crates/stm-spi/src/lib.rs) が実行時の境界になる。マクロ、コンパイラ、IR はビルドホストで動く。[参照実行](../../crates/stm-reference/guide.md)は検証用であり、計測・移植先の実行経路には入らない。変更時は[適合試験の対象と再生方法](../../crates/stm-conformance/guide.md)から影響する検査を選ぶ。
+[effect-stm-core](../../crates/stm/src/lib.rs) は具体的な方式に依存せず、[effect-stm-spi](../../crates/stm-spi/src/lib.rs) が実行時の境界になる。マクロ、コンパイラ、IR はビルドホストで動く。[参照実行](../../crates/stm-reference/guide.md)は検証用であり、計測・移植先の実行経路には入らない。変更時は[適合試験の対象と再生方法](../../crates/stm-conformance/guide.md)から影響する検査を選ぶ。

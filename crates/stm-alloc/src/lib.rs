@@ -8,7 +8,7 @@ extern crate alloc;
 #[cfg(all(feature = "std", not(test)))]
 extern crate std;
 #[cfg(not(target_has_atomic = "64"))]
-compile_error!("stm-alloc requires 64-bit atomic operations for the segment table");
+compile_error!("effect-stm-alloc requires 64-bit atomic operations for the segment table");
 use alloc::vec::Vec;
 mod containers;
 mod hosted;

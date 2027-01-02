@@ -18,7 +18,7 @@ pub fn expand_shared(input: TokenStream) -> Result<TokenStream> {
     if !crate::containers::has_shared(&input) {
         return Err(Error::new(
             Span::call_site(),
-            "expected pub shared { value: u32 = 0, } and read(value); enable stm/explicit-layout for pub layout, pub store or region handles",
+            "expected pub shared { value: u32 = 0, } and read(value); enable the explicit-layout feature for pub layout, pub store or region handles",
         ));
     }
     expand(input)

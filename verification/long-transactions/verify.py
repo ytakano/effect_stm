@@ -14,10 +14,10 @@ from verify import BACKENDS, execute, require, run
 def build(arch, width):
     target = f"{arch}-unknown-none"
     dest = ROOT / "target" / "long-transactions" / str(width)
-    crates = ["stm", "stm-backends", "stm-workloads"]
-    features = ["stm-backends/all-backends", "stm-workloads/explicit-layout"]
+    crates = ["effect-stm-core", "effect-stm-backends", "stm-workloads"]
+    features = ["effect-stm-backends/all-backends", "stm-workloads/explicit-layout"]
     if width == 32:
-        features.append("stm-backends/version32")
+        features.append("effect-stm-backends/version32")
     flags = (
         "--manifest-path", ROOT / "Cargo.toml", "--locked", "--target", target,
         "--no-default-features", "--features", ",".join(features), *(f"-p{pkg}" for pkg in crates),
@@ -25,7 +25,7 @@ def build(arch, width):
     cargo = ("cargo", "+stable")
     tree = run(*cargo, "tree", *flags, "--edges", "normal,no-proc-macro", "--prefix", "none")
     deps = {line.split()[0] for line in tree.splitlines() if line}
-    require(deps == {*crates, "stm-spi"}, tree)
+    require(deps == {*crates, "effect-stm-spi"}, tree)
     run(*cargo, "build", *flags, "--release", "--target-dir", dest)
     out = dest / target / "release"
     run("clang", f"--target={target}", "-c", f"{arch}.S", "-o", out / "boot.o")

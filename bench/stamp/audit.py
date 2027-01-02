@@ -6,6 +6,8 @@ import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+RUNTIME_CRATES = {b"stm-bench", b"effect-stm-core", b"effect-stm-spi", b"effect-stm-backends",
+                  b"effect-stm-delegation"}
 # These are the fixed store sizes and the generated dispatch context bounds.
 LAYOUTS = {
     "vacation": (147456, 65, 65, ("reserve", "cancel", "update")),
@@ -83,10 +85,12 @@ def _entries(data, pattern, names):
     return found
 
 
-def _check(tree, link, symbols, assembly, grouped=False):
+def _check(tree, link, symbols, assembly, grouped=False, *, legacy=False):
     for kind, data in (("tree", tree), ("map", link), ("nm", symbols), ("objdump", assembly)):
         _clean(kind, data)
-    required = {b"stm-bench", b"stm", b"stm-spi", b"stm-backends", b"stm-delegation"}
+    # Only the pinned pair_ro baseline predates the package rename.
+    required = ({b"stm-bench", b"stm", b"stm-spi", b"stm-backends", b"stm-delegation"}
+                if legacy else RUNTIME_CRATES)
     if not required <= set(re.findall(rb"^(\S+) v[0-9]", tree, re.M)):
         raise RuntimeError("incomplete STAMP dependency tree")
     emitted = {m[3] for m in NM.finditer(symbols) if b"::Call<" in m[3]}

@@ -20,4 +20,4 @@ errors can be investigated after the run.
 See the [clock comparison procedure](https://github.com/ytakano/effect_stm/blob/main/bench/evaluation/clock.md)
 (Japanese), [platform reader](https://github.com/ytakano/effect_stm/blob/main/crates/stm-bench-clock/src/platform.rs) and [validation tests](https://github.com/ytakano/effect_stm/blob/main/crates/stm-bench-clock/src/tests.rs).
 
-[EffectSTM repository](https://github.com/ytakano/effect_stm) · [MIT license](https://github.com/ytakano/effect_stm/blob/main/LICENSE)
+[EffectSTM repository](https://github.com/ytakano/effect_stm) · Licensed under [MIT](https://github.com/ytakano/effect_stm/blob/main/LICENSE-MIT) or [Apache 2.0](https://github.com/ytakano/effect_stm/blob/main/LICENSE-APACHE), at your option.

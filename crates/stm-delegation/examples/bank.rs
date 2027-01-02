@@ -1,4 +1,4 @@
-//! Run with cargo run -p stm-delegation --example bank.
+//! Run with cargo +stable run --locked -p effect-stm-delegation --example bank.
 #![forbid(unsafe_code)]
 
 use stm::Policy;

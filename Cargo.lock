@@ -92,12 +92,90 @@ dependencies = [
 name = "effect-stm"
 version = "0.1.0"
 dependencies = [
- "stm",
- "stm-alloc",
- "stm-backends",
- "stm-delegation",
- "stm-host",
+ "effect-stm-alloc",
+ "effect-stm-backends",
+ "effect-stm-core",
+ "effect-stm-delegation",
+ "effect-stm-host",
 ]
+
+[[package]]
+name = "effect-stm-alloc"
+version = "0.1.0"
+dependencies = [
+ "atomic_refcell",
+ "effect-stm-backends",
+ "effect-stm-core",
+ "effect-stm-spi",
+ "effect-stm-sync",
+]
+
+[[package]]
+name = "effect-stm-backends"
+version = "0.1.0"
+dependencies = [
+ "effect-stm-spi",
+ "portable-atomic",
+]
+
+[[package]]
+name = "effect-stm-compiler"
+version = "0.1.0"
+dependencies = [
+ "effect-stm-ir",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "effect-stm-core"
+version = "0.1.0"
+dependencies = [
+ "effect-stm-macros",
+ "effect-stm-spi",
+]
+
+[[package]]
+name = "effect-stm-delegation"
+version = "0.1.0"
+dependencies = [
+ "effect-stm-alloc",
+ "effect-stm-backends",
+ "effect-stm-core",
+ "effect-stm-host",
+ "effect-stm-sync",
+]
+
+[[package]]
+name = "effect-stm-host"
+version = "0.1.0"
+dependencies = [
+ "atomic_refcell",
+ "effect-stm-alloc",
+ "effect-stm-backends",
+ "effect-stm-core",
+ "effect-stm-spi",
+]
+
+[[package]]
+name = "effect-stm-ir"
+version = "0.1.0"
+dependencies = [
+ "unicode-ident",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "effect-stm-macros"
+version = "0.1.0"
+dependencies = [
+ "effect-stm-compiler",
+]
+
+[[package]]
+name = "effect-stm-spi"
+version = "0.1.0"
 
 [[package]]
 name = "effect-stm-sync"
@@ -335,51 +413,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
-name = "stm"
-version = "0.1.0"
-dependencies = [
- "stm-macros",
- "stm-spi",
-]
-
-[[package]]
-name = "stm-alloc"
-version = "0.1.0"
-dependencies = [
- "atomic_refcell",
- "effect-stm-sync",
- "stm",
- "stm-backends",
- "stm-spi",
-]
-
-[[package]]
-name = "stm-backends"
-version = "0.1.0"
-dependencies = [
- "portable-atomic",
- "stm-spi",
-]
-
-[[package]]
 name = "stm-bench"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "effect-stm",
+ "effect-stm-backends",
+ "effect-stm-compiler",
+ "effect-stm-core",
+ "effect-stm-delegation",
+ "effect-stm-host",
+ "effect-stm-spi",
  "nix",
  "quote",
  "rustix",
  "serde",
  "serde_json",
  "sha2",
- "stm",
- "stm-backends",
  "stm-bench-clock",
- "stm-compiler",
- "stm-delegation",
- "stm-host",
- "stm-spi",
  "stm-workloads",
  "syn 2.0.119",
  "toml",
@@ -396,99 +447,48 @@ dependencies = [
 ]
 
 [[package]]
-name = "stm-compiler"
-version = "0.1.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "stm-ir",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "stm-conformance"
 version = "0.1.0"
 dependencies = [
  "effect-stm",
- "stm",
- "stm-backends",
- "stm-compiler",
- "stm-delegation",
+ "effect-stm-backends",
+ "effect-stm-compiler",
+ "effect-stm-core",
+ "effect-stm-delegation",
+ "effect-stm-host",
+ "effect-stm-ir",
+ "effect-stm-spi",
  "stm-fixtures",
- "stm-host",
- "stm-ir",
  "stm-reference",
- "stm-spi",
  "stm-workloads",
  "syn 2.0.119",
  "tokio",
 ]
 
 [[package]]
-name = "stm-delegation"
-version = "0.1.0"
-dependencies = [
- "effect-stm-sync",
- "stm",
- "stm-alloc",
- "stm-backends",
- "stm-host",
-]
-
-[[package]]
 name = "stm-fixtures"
 version = "0.1.0"
 dependencies = [
+ "effect-stm-compiler",
+ "effect-stm-ir",
  "proc-macro2",
  "quote",
- "stm-compiler",
- "stm-ir",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "stm-host"
-version = "0.1.0"
-dependencies = [
- "atomic_refcell",
- "stm",
- "stm-alloc",
- "stm-backends",
- "stm-spi",
-]
-
-[[package]]
-name = "stm-ir"
-version = "0.1.0"
-dependencies = [
- "unicode-ident",
- "unicode-normalization",
-]
-
-[[package]]
-name = "stm-macros"
-version = "0.1.0"
-dependencies = [
- "stm-compiler",
 ]
 
 [[package]]
 name = "stm-reference"
 version = "0.1.0"
 dependencies = [
- "stm-ir",
- "stm-spi",
+ "effect-stm-ir",
+ "effect-stm-spi",
 ]
-
-[[package]]
-name = "stm-spi"
-version = "0.1.0"
 
 [[package]]
 name = "stm-workloads"
 version = "0.1.0"
 dependencies = [
- "stm",
+ "effect-stm-core",
 ]
 
 [[package]]

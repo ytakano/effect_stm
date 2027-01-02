@@ -9,24 +9,38 @@ without an allocator.
 
 ## Quick start
 
-Use stable Rust with edition 2024. Applications need only `effect-stm`.
-If your project already depends on `effect-stm`, skip the manifest below.
+Use stable Rust with edition 2024. For a new binary, run these commands
+outside any Cargo workspace. For an existing binary, open its directory.
 
-To try the library from source, clone the
-[EffectSTM repository](https://github.com/ytakano/effect_stm),
-create `quickstart/src` at the repository root and save the following as
-`quickstart/Cargo.toml`. The empty workspace keeps the example independent.
+```sh
+cargo +stable new --bin quickstart
+cd quickstart
+```
+
+### Add effect-stm from crates.io
+
+For the crates.io release, run this command in your project directory.
+
+```sh
+cargo +stable add effect-stm@0.1.0
+```
+
+Alternatively, add the same dependency to `Cargo.toml` under `[dependencies]`.
 
 ```toml
-[package]
-name = "quickstart"
-version = "0.1.0"
-edition = "2024"
-
-[workspace]
-
 [dependencies]
-effect-stm = { path = "../crates/effect-stm" }
+effect-stm = "0.1.0"
+```
+
+### Use a local checkout
+
+To try EffectSTM before publication or test local changes, use this command
+instead of the crates.io dependency. It assumes the
+[repository](https://github.com/ytakano/effect_stm) is checked out as
+`effect_stm` alongside `quickstart`.
+
+```sh
+cargo +stable add --path ../effect_stm/crates/effect-stm
 ```
 
 ### Run a transaction
@@ -118,12 +132,14 @@ for additional variants. You can enable several backends or use
 | `multiverse` | `Multiverse` |
 
 To select TL2 alone, disable default features and enable `tl2` and `version64`.
-For the source checkout above, replace the dependency with the line below
+Replace the dependency with the line below
 and use `counter::Stm::<Tl2>::new()?` in place of `counter::new()?`.
 
 ```toml
-effect-stm = { path = "../crates/effect-stm", default-features = false, features = ["tl2", "version64"] }
+effect-stm = { version = "0.1.0", default-features = false, features = ["tl2", "version64"] }
 ```
+
+For a local checkout, keep the `path` entry in place of `version`.
 
 On targets with only 32-bit atomics, disable default features and select
 `ss-pair-ro` and `version32` for fixed-capacity SS-STM. The generated
@@ -141,4 +157,4 @@ See the [user guide (Japanese)](https://github.com/ytakano/effect_stm/blob/main/
 [feature selection (Japanese)](https://github.com/ytakano/effect_stm/blob/main/docs/user/features.md) and
 [detailed SS-STM configuration guide (Japanese)](https://github.com/ytakano/effect_stm/blob/main/crates/effect-stm/guide.md).
 
-[EffectSTM repository](https://github.com/ytakano/effect_stm) · [MIT license](https://github.com/ytakano/effect_stm/blob/main/LICENSE)
+[EffectSTM repository](https://github.com/ytakano/effect_stm) · Licensed under [MIT](https://github.com/ytakano/effect_stm/blob/main/LICENSE-MIT) or [Apache 2.0](https://github.com/ytakano/effect_stm/blob/main/LICENSE-APACHE), at your option.

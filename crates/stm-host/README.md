@@ -1,7 +1,7 @@
-# stm-host
+# effect-stm-host
 
-This crate provides standard-library waiting for fixed and segmented stores
-and re-exports [stm-alloc](https://github.com/ytakano/effect_stm/blob/main/crates/stm-alloc/README.md). Applications enable
+The `stm_host` library provides standard-library waiting for fixed and segmented stores
+and re-exports [effect-stm-alloc](https://github.com/ytakano/effect_stm/blob/main/crates/stm-alloc/README.md). Applications enable
 `std` on [effect-stm](https://github.com/ytakano/effect_stm/blob/main/crates/effect-stm/README.md) to use `effect_stm::host`.
 For segmented storage alone, `alloc` suffices. Both configurations require
 an allocator and 64-bit atomics.
@@ -27,4 +27,4 @@ The [integration tests](https://github.com/ytakano/effect_stm/tree/main/crates/s
 The conformance suite also checks [condition waiting](https://github.com/ytakano/effect_stm/blob/main/crates/stm-conformance/tests/retry.rs)
 and [selective wakeups](https://github.com/ytakano/effect_stm/blob/main/crates/stm-conformance/tests/selective.rs).
 
-[EffectSTM repository](https://github.com/ytakano/effect_stm) · [MIT license](https://github.com/ytakano/effect_stm/blob/main/LICENSE)
+[EffectSTM repository](https://github.com/ytakano/effect_stm) · Licensed under [MIT](https://github.com/ytakano/effect_stm/blob/main/LICENSE-MIT) or [Apache 2.0](https://github.com/ytakano/effect_stm/blob/main/LICENSE-APACHE), at your option.

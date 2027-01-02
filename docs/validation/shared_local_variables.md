@@ -55,7 +55,7 @@
 リポジトリのルートから実行する。構文試験、参照実行、生成コードの比較と、変更した利用側に絞った。
 
 ```sh
-cargo +stable test --locked -p stm-compiler --features version-groups --lib --test shared_local --test shared --test repeat --test repeat_codegen -p stm-ir --test shared_verify --test or_else -p stm-reference --test shared
+cargo +stable test --locked -p effect-stm-compiler --features version-groups --lib --test shared_local --test shared --test repeat --test repeat_codegen -p effect-stm-ir --test shared_verify --test or_else -p stm-reference --test shared
 cargo +stable test --locked -p stm-conformance --features version-groups,version32,stm-backends/ss-pair-ro --test shared --test shared_loops --test shared_components --test shared_variables --test shared_search --test shared_local --test or_else --test ss_shared_groups --test shared_model
 cargo +stable test --locked -p stm-conformance --doc shared
 cargo +stable test --locked -p stm-conformance --doc or_else

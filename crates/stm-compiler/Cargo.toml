@@ -1,9 +1,16 @@
 [package]
-name = "stm-compiler"
+name = "effect-stm-compiler"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+publish = ["crates-io"]
+description = "Parser, type checker and Rust code generator for the EffectSTM transaction DSL"
+keywords = ["stm", "dsl", "compiler", "codegen", "type-checking"]
+categories = ["compilers", "parser-implementations"]
+
+[lib]
+name = "stm_compiler"
 
 [features]
 version-groups = []

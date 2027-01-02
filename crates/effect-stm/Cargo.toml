@@ -3,8 +3,11 @@ name = "effect-stm"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+publish = ["crates-io"]
 description = "Bounded software transactional memory with a checked transaction DSL"
+keywords = ["stm", "transactional-memory", "concurrency", "heapless", "dsl"]
+categories = ["concurrency", "no-std", "no-std::no-alloc", "embedded"]
 
 [features]
 default = ["ss-pair-ro", "version64", "version-groups"]

@@ -38,7 +38,7 @@ set -eu
 cargo +stable test --locked -p stm-conformance --doc retry
 for features in '' version32
 do
-  cargo +stable test --locked -p stm-host --features "$features"
+  cargo +stable test --locked -p effect-stm-host --features "$features"
   cargo +stable test --locked -p stm-conformance --features "$features" \
     --test body_exit --test retry --test retry_async --test retry_maintenance
 done

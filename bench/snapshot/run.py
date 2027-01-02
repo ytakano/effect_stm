@@ -12,6 +12,7 @@ import shutil
 import statistics
 import subprocess
 import time
+import tomllib
 from collections import defaultdict
 
 HERE = Path(__file__).resolve().parent
@@ -31,9 +32,11 @@ def build(root, project, version, source):
     project.mkdir(parents=True, exist_ok=True)
     dependencies = []
     for crate in CRATES:
-        path = json.dumps(str(root / "crates" / crate))
+        path = root / "crates" / crate
+        package = tomllib.loads((path / "Cargo.toml").read_text())["package"]["name"]
         features = {"stm": ["macros", "free-list"], "stm-backends": BACKENDS}.get(crate, [])
-        dependencies.append(f"{crate} = {{ path = {path}, features = {json.dumps(features)} }}")
+        dependencies.append(f'{crate} = {{ package = "{package}", path = {json.dumps(str(path))}, '
+                            f'features = {json.dumps(features)} }}')
     manifest = f"""[workspace]
 
 [package]

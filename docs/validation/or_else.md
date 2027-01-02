@@ -66,7 +66,7 @@ Stable Rust 1.99.1、Edition 2024 を使い、ワークスペースのルート�
 次のコマンドで機能に絞って確認できる。
 
 ```sh
-cargo +stable test --locked -p stm-compiler -p stm-ir -p stm-reference --test or_else
+cargo +stable test --locked -p effect-stm-compiler -p effect-stm-ir -p stm-reference --test or_else
 cargo +stable test --locked -p stm-conformance --doc -- or_else
 cargo +stable test --locked -p stm-conformance --features version64 --test or_else --test or_else_wait
 cargo +stable test --locked --release -p stm-conformance --features version64 --test or_else --test or_else_wait

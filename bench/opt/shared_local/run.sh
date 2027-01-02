@@ -29,7 +29,7 @@ for version in "$@"; do
         cp "$src/typed.rs" "$src/timing.rs" "$example/"
         (
             cd "$dir"
-            cargo +stable build --locked --release -p stm --example typed --target-dir target
+            cargo +stable build --locked --release --manifest-path crates/stm/Cargo.toml --example typed --target-dir target
             taskset -c "${CPU:-4}" target/release/examples/typed | tee samples.txt
         )
         continue

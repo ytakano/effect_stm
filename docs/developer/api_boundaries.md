@@ -10,9 +10,9 @@
 
 ## どこで公開するか
 
-- 利用者が import する型、マクロ、方式の選択は [effect-stm](../../crates/effect-stm/src/lib.rs) に集約する。共通の型を [stm](../../crates/stm/src/lib.rs) に追加すると `pub use stm::*` にも影響する。`prelude`、`backends`、生成モジュールの名前衝突を確認する。
+- 利用者が import する型、マクロ、方式の選択は [effect-stm](../../crates/effect-stm/src/lib.rs) に集約する。共通の型を [effect-stm-core](../../crates/stm/src/lib.rs) に追加すると `pub use stm::*` にも影響する。`prelude`、`backends`、生成モジュールの名前衝突を確認する。
 - 取引ごとに異なる引数、戻り値、ワーカーのメソッドは [生成器](../../crates/stm-compiler/src/containers/emit.rs) を変更する。展開先から見える補助名や `#[doc(hidden)]` の項目にも利用箇所がある。依存を改名した場合や利用側の feature 名が異なる場合も検査する。
-- 方式間で共有する契約は [stm-spi](../../crates/stm-spi/src/lib.rs) に置く。方式固有のロックや版表を利用者に操作させず、ストアの所属やハンドルの有効性は生成 API で守る。
+- 方式間で共有する契約は [effect-stm-spi](../../crates/stm-spi/src/lib.rs) に置く。方式固有のロックや版表を利用者に操作させず、ストアの所属やハンドルの有効性は生成 API で守る。
 - 通常の固定長ワーカーの取引メソッドは結果を返す。診断用の `bind` と `run` は [固定長の Report](../../crates/stm/src/containers/mod.rs) を返す実行経路を提供する。構築時、ワーカー登録時、試行時のエラーとその変換を別々に確認する。
 
 ## feature ごとの確認

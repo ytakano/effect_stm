@@ -107,7 +107,7 @@ EffectSTM は Stable Rust 上で `stm_module!` が受理する構文を限定す
 | [church-stm 0.7.0](https://docs.rs/crate/church-stm/latest) | [クロージャの再実行を前提](https://docs.rs/church-stm/latest/src/church_stm/lib.rs.html)に `retry`、`or_else`、非同期実行を提供。`no-std` 構成でも `alloc` を使う | 組込み向けの比較対象。EffectSTM ではアロケータなしでのリンクを試し、同期呼び出しを抜けてからタスクを譲る |
 | [effectful 0.3.0 の stm](https://docs.rs/effectful/latest/effectful/stm/index.html) | `Stm<A, E>` を `map` や `flat_map` で合成する。コミットを共通ロックで直列化し、明示的な再試行や検証失敗時にスレッドを譲る | 取引の合成、ロック区間、再試行の契機を分けて比較できる。EffectSTM では条件未成立を呼び出し側で扱う |
 
-計画の公開 crate 名 `stm` は既存の同名パッケージと重なる。両方を使う比較用ワークスペースでは、[Cargo の依存名の変更](https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html#renaming-dependencies-in-cargotoml)で区別し、生成コードが依存名の変更に対応するかも試せる。
+[effect-stm-core](../../crates/stm/README.md) の Rust ライブラリ名 `stm` は既存の `stm` パッケージのライブラリ名と重なる。両方を使う比較用ワークスペースでは、[Cargo の依存名の変更](https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html#renaming-dependencies-in-cargotoml)で区別し、生成コードが依存名の変更に対応するかも試せる。
 
 ## 4. 静的解析と組込み実行
 

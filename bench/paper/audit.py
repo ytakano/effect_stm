@@ -9,7 +9,7 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 
-from bench.stamp.audit import INSTRUCTION, LABEL, LLD, NM, _clean
+from bench.stamp.audit import INSTRUCTION, LABEL, LLD, NM, RUNTIME_CRATES, _clean
 
 from .archive import evidence, packed, replay, save, sha
 from .inputs import digest
@@ -78,8 +78,8 @@ def inspect_symbols(binary, *, vg_comparison=False):
     asm = command("objdump", "-dC", "--no-show-raw-insn", binary)
     for kind, data in (("tree", tree), ("map", link), ("nm", nm), ("objdump", asm)):
         _clean(kind, data)
-    require({b"stm-bench", b"stm", b"stm-spi", b"stm-backends", b"stm-delegation",
-             b"stm-bench-clock"} <= set(re.findall(rb"^(\S+) v[0-9]", tree, re.M)), "runtime")
+    require(RUNTIME_CRATES | {b"stm-bench-clock"} <= set(re.findall(rb"^(\S+) v[0-9]", tree, re.M)),
+            "runtime")
     entries, runs, dispatch = {}, Counter(), Counter()
     flags = {a: set() for a in APPS}
     for entry in NM.finditer(nm):

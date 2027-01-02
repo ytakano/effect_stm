@@ -8,7 +8,7 @@ Global Lock には版数の枯渇やリセットがない。
 ## 再実行
 
 Linux x86_64、Stable Rust 1.99.1 で、リポジトリのルートから実行した。
-以下は移行前のコマンドである。現行版で区画管理の単体試験を再実行する場合は `-p stm-host --features version64 --lib` を `-p stm-alloc --features version64 --lib` に置き換える。
+以下は移行前のコマンドである。現行版で区画管理の単体試験を再実行する場合は `-p stm-host --features version64 --lib` を `-p effect-stm-alloc --features version64 --lib` に置き換える。
 
 ```sh
 cargo +stable test --locked -p stm-host --features version64 --lib

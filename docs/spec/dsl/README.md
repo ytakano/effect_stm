@@ -4,7 +4,7 @@
 
 ## 検証と生成の境界
 
-[stm-macros](../../../crates/stm-macros/src/lib.rs) が `stm_module!` を受け、[stm-compiler](../../../crates/stm-compiler/src/lib.rs) が宣言を解析して型と許される操作を検査する。[stm-ir](../../../crates/stm-ir/src/lib.rs) で検証した命令から Rust を生成する。`pub shared` と `pub store` は[コンテナ用の中間表現](../../../crates/stm-ir/src/containers.rs)と[生成器](../../../crates/stm-compiler/src/containers/emit.rs)を使う。
+[effect-stm-macros](../../../crates/stm-macros/src/lib.rs) が `stm_module!` を受け、[effect-stm-compiler](../../../crates/stm-compiler/src/lib.rs) が宣言を解析して型と許される操作を検査する。[effect-stm-ir](../../../crates/stm-ir/src/lib.rs) で検証した命令から Rust を生成する。`pub shared` と `pub store` は[コンテナ用の中間表現](../../../crates/stm-ir/src/containers.rs)と[生成器](../../../crates/stm-compiler/src/containers/emit.rs)を使う。
 
 本体で許すのは入力、局所値、検証済みの非再帰補助関数、宣言した共有状態への操作と有界な制御フローである。外部状態、任意の Rust 呼出し、I/O、マクロ、無制限の反復を受理しない。補助関数の引数は左から一度ずつ評価し、関数の `return` は呼出し元に戻る。失敗は呼出し側にも伝わる。未使用の関数を含む循環も拒否する。
 

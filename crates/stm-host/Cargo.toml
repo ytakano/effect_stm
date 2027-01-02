@@ -1,9 +1,16 @@
 [package]
-name = "stm-host"
+name = "effect-stm-host"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+publish = ["crates-io"]
+description = "Standard library support for waiting on EffectSTM transactions"
+keywords = ["stm", "synchronization", "waiting", "notification"]
+categories = ["concurrency"]
+
+[lib]
+name = "stm_host"
 
 [features]
 version64 = ["stm-alloc/version64", "stm-backends/version64"]

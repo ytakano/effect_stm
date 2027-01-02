@@ -39,8 +39,8 @@ def versions(arch):
 
 
 def audit(tree, symbols, features):
-    for forbidden in ("stm-reference", "stm-compiler", "stm-ir", "stm-macros",
-                      "stm-host", "stm-alloc", "stm-delegation"):
+    for forbidden in ("stm-reference", "effect-stm-compiler", "effect-stm-ir", "effect-stm-macros",
+                      "effect-stm-host", "effect-stm-alloc", "effect-stm-delegation"):
         if forbidden in tree:
             raise RuntimeError(f"unexpected runtime dependency: {forbidden}")
     if ("test-hooks" in tree) != ("boundaries" in features):
@@ -57,7 +57,7 @@ def audit(tree, symbols, features):
     selected = set(features).intersection(BACKENDS)
     names = {"global": "global-try", "ss-stm": "ss-stm"}
     expected = {names.get(b, b + "-bounded") for b in selected}
-    lines = re.findall(r"stm-backends v[^\n]*?\[([^]]*)\]", tree)
+    lines = re.findall(r"effect-stm-backends v[^\n]*?\[([^]]*)\]", tree)
     options = {"version32", "version64", "emulated-atomic64"}
     if not lines or any(set(line.split(",")) - options != expected for line in lines):
         raise RuntimeError(f"unexpected backend selection: {lines}")

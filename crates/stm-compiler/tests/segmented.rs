@@ -142,10 +142,7 @@ fn excessive_scans_are_rejected_only_when_selected() {
 #[test]
 fn indexed_only_mixed_macro_keeps_default_fixed_variants() {
     use PoolPolicy::*;
-    let dsl = syn::parse_str::<syn::Macro>(include_str!(
-        "../../stm-workloads/tests/segmented_api/mixed.rs"
-    ))
-    .unwrap();
+    let dsl = syn::parse_str::<syn::Macro>(include_str!("fixtures/mixed.rs")).unwrap();
     let (first, rest) = stm_compiler::compile_variants(dsl.tokens, &[Indexed]).unwrap();
     let mut variants = vec![];
     for m in std::iter::once(first).chain(rest) {

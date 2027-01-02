@@ -24,18 +24,19 @@ unexecuted proposals. Their checklists and prompts do not assign work.
 - Use stable Rust, edition 2024, and rustfmt. Write all Rust comments in English,
   including rustdoc and comments in generated Rust. Keep the root lockfile in
   sync with dependency changes.
-- Keep `stm`, `stm-spi`, `stm-backends` and `stm-workloads` heap-free, `no_std`
-  and `#![forbid(unsafe_code)]`. Preserve that unsafe-code prohibition in
-  `effect-stm`, `effect-stm-sync` and `stm-alloc`.
+- Keep `effect-stm-core`, `effect-stm-spi`, `effect-stm-backends` and `stm-workloads`
+  heap-free, `no_std` and `#![forbid(unsafe_code)]`. Preserve that prohibition
+  in `effect-stm`, `effect-stm-sync` and `effect-stm-alloc`.
 - Expose application APIs through `effect-stm`. Default SS-STM uses fixed
   capacity without a heap. Keep allocation, delegation and host waiting behind
   their [feature gates](docs/user/features.md). In `effect-stm-sync`, never
   spin or mask interrupts. Mutate management state via `try_with` or a guard's
   `with` so unwinding records poison.
-- Keep `stm` independent of concrete backends. Implement each independently
-  selectable algorithm in `stm-backends` behind `stm-spi`.
-- Run `stm-macros` → `stm-compiler` → `stm-ir` on the build host.
-  Enable `stm/macros` explicitly in `stm-workloads`.
+- Keep `effect-stm-core` independent of concrete backends. Implement each
+  independently selectable algorithm in `effect-stm-backends` behind `effect-stm-spi`.
+- Run `effect-stm-macros` → `effect-stm-compiler` → `effect-stm-ir` on the
+  build host.
+  In `stm-workloads`, explicitly enable `macros` on the `stm` dependency.
 - Limit `stm-reference` to a development dependency of `stm-conformance`.
   Keep the interpreter and compiler out of benchmark and port runtime graphs.
   Build the bare-metal and Awkernel ports outside the workspace.

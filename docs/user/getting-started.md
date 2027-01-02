@@ -6,23 +6,28 @@
 
 ## 最小構成
 
-Stable Rust、Edition 2024 を使う。リポジトリ直下で `mkdir -p quickstart/src` を実行し、
-以下を `quickstart/Cargo.toml` として保存する。`[workspace]` で本体と独立したクレートになる。
-既定の SS-STM を固定容量で使う。アロケータは不要である。
+Stable Rust、Edition 2024 を使う。既定の SS-STM は固定容量で、アロケータは不要である。
+crates.io から導入するには、リポジトリの外で次のコマンドを実行する。
+既存のアプリケーションでは、そのディレクトリで最後の行だけを実行する。
 
-```toml
-[package]
-name = "quickstart"
-version = "0.1.0"
-edition = "2024"
-
-[workspace]
-
-[dependencies]
-effect-stm = { path = "../crates/effect-stm" }
+```sh
+cargo +stable new --bin quickstart
+cd quickstart
+cargo +stable add effect-stm@0.1.0
 ```
 
-次の例を `quickstart/src/main.rs` に保存し、`quickstart` で `cargo +stable run` を実行する。
+`cargo add` の代わりに `Cargo.toml` を直接編集する場合は、次の依存を追加する。
+
+```toml
+[dependencies]
+effect-stm = "0.1.0"
+```
+
+公開前のソースを試す場合は、クローンしたリポジトリの隣に `quickstart` を作り、
+依存の行を `effect-stm = { path = "../effect_stm/crates/effect-stm" }` にする。
+ディレクトリ名はクローン先に合わせる。
+
+次の例を `src/main.rs` に保存し、アプリケーションのディレクトリで `cargo +stable run` を実行する。
 
 ```rust
 use effect_stm::prelude::*;

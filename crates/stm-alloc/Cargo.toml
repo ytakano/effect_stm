@@ -1,9 +1,16 @@
 [package]
-name = "stm-alloc"
+name = "effect-stm-alloc"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+publish = ["crates-io"]
+description = "Storage segment allocation and reclamation for EffectSTM"
+keywords = ["stm", "allocation", "reclamation"]
+categories = ["memory-management", "no-std"]
+
+[lib]
+name = "stm_alloc"
 
 [features]
 std = ["effect-stm-sync/std"]

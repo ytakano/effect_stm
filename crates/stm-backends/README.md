@@ -1,7 +1,7 @@
-# stm-backends
+# effect-stm-backends
 
-This heap-free `no_std` crate implements eight concurrency control algorithms
-behind [stm-spi](https://github.com/ytakano/effect_stm/blob/main/crates/stm-spi/README.md). Applications select a backend through
+The heap-free `no_std` library `stm_backends` implements eight concurrency control algorithms
+behind [effect-stm-spi](https://github.com/ytakano/effect_stm/blob/main/crates/stm-spi/README.md). Applications select a backend through
 [effect-stm](https://github.com/ytakano/effect_stm/blob/main/crates/effect-stm/README.md) and pass its type from
 `effect_stm::backends` to the generated `Stm`. Keep the same backend for the
 store's lifetime and reuse a separate `Context` per worker.
@@ -28,4 +28,4 @@ for read and commit protocols. For testing, start with the
 [per-backend build instructions (Japanese)](https://github.com/ytakano/effect_stm/blob/main/docs/developer/testing.md)
 and the [conformance suite](https://github.com/ytakano/effect_stm/blob/main/crates/stm-conformance/README.md).
 
-[EffectSTM repository](https://github.com/ytakano/effect_stm) · [MIT license](https://github.com/ytakano/effect_stm/blob/main/LICENSE)
+[EffectSTM repository](https://github.com/ytakano/effect_stm) · Licensed under [MIT](https://github.com/ytakano/effect_stm/blob/main/LICENSE-MIT) or [Apache 2.0](https://github.com/ytakano/effect_stm/blob/main/LICENSE-APACHE), at your option.

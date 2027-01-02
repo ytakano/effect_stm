@@ -86,7 +86,7 @@ name = "stm-visibility"
 version = "0.0.0"
 edition = "2024"
 [dependencies]
-renamed = {{ package = "stm", path = {stm:?}, features = {features:?} }}
+renamed = {{ package = "effect-stm-core", path = {stm:?}, features = {features:?} }}
 "#
         );
         fs::write(self.0.join("Cargo.toml"), manifest).unwrap();
@@ -97,7 +97,9 @@ renamed = {{ package = "stm", path = {stm:?}, features = {features:?} }}
         let host = Path::new(env!("CARGO_MANIFEST_DIR")).join("../stm-host");
         let path = package.0.join("Cargo.toml");
         let mut manifest = fs::read_to_string(&path).unwrap();
-        manifest.push_str(&format!("stm-host = {{ path = {host:?} }}\n"));
+        manifest.push_str(&format!(
+            "stm-host = {{ package = \"effect-stm-host\", path = {host:?} }}\n"
+        ));
         fs::write(path, manifest).unwrap();
         package
     }
@@ -941,7 +943,9 @@ fn worker_only_build_runs_an_explicit_non_power_of_two_split() {
     let path = package.0.join("Cargo.toml");
     let spi = Path::new(env!("CARGO_MANIFEST_DIR")).join("../stm-spi");
     let mut manifest = fs::read_to_string(&path).unwrap();
-    manifest.push_str(&format!("stm-spi = {{ path = {spi:?} }}\n"));
+    manifest.push_str(&format!(
+        "stm-spi = {{ package = \"effect-stm-spi\", path = {spi:?} }}\n"
+    ));
     fs::write(&path, manifest).unwrap();
 
     fs::write(package.0.join("src/probe.rs"), include_str!("probe/mod.rs")).unwrap();

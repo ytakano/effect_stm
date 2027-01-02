@@ -19,8 +19,8 @@ python3 -c 'from pathlib import Path; from bench.stamp.audit import audit; print
 
 - `cargo +stable tree --locked -p stm-bench --features stamp --edges normal,no-proc-macro --prefix none`、
   リンクマップ、`nm -nSC --defined-only` と `objdump -dC --no-show-raw-insn` の全出力に、
-  `stm-reference`、`stm-ir`、`stm-compiler`、`stm-macros`、`stm-conformance`、`stm-fixtures`
-  の名前（下線表記を含む）があれば拒否する。通常依存の木にはベンチ、STM、SPI、バックエンド、委譲を要求する。
+  `stm-reference`、`effect-stm-ir`、`effect-stm-compiler`、`effect-stm-macros`、
+  `stm-conformance`、`stm-fixtures` のパッケージ名または Rust のライブラリ名（`stm_ir` など）があれば拒否する。通常依存の木にはベンチ、STM、SPI、バックエンド、委譲を要求する。
 - 各アプリで Global Lock、TL2、NOrec、DCTL、DCOTL、2PLSF、Multiverse、SS-STM の
   `run_with` と、生成された `Store::run` の計64関数を照合する。単一 Mutex は Global Lock と入口を共用する。
   17取引に対して NOrec と SS-STM の単一キー・複数キー委譲の `RuntimeWorker::run_report` も計68関数を確認する。

@@ -37,9 +37,36 @@ class Variants(unittest.TestCase):
         for name in ("2plsf-segmented", "tl2+global", "other"):
             with self.assertRaises(ValueError):
                 v.specification(name, False)
+
+    def test_wm2_rejects_changed_inputs(self):
         with patch.object(v, "wm2_records", return_value={}):
             with self.assertRaisesRegex(ValueError, "WM2"):
                 v.specification("tl2", False)
+        records = v.wm2_records()
+        for path in ("verification/weak-memory/locks.md",
+                     "verification/weak-memory/variants/run.py",
+                     "crates/stm-backends/src/tl2.rs"):
+            self.assertIn(path, records)
+            changed = records | {path: "0" * 64}
+            with self.subTest(path=path), patch.object(v, "wm2_records", return_value=changed):
+                with self.assertRaisesRegex(ValueError, "WM2"):
+                    v.specification("tl2", False)
+
+    def test_pool_runtime_tree_requires_current_package_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out / "expanded.rs").touch()
+            tree = out / "tree.txt"
+            names = ("stm-bench", "stm-workloads", "effect-stm-core", "effect-stm-backends",
+                     "effect-stm-spi", "effect-stm-host", "effect-stm-alloc", "effect-stm-sync")
+            text = "".join(f"{name} v0.1.0\n" for name in names)
+            tree.write_text(text)
+            with patch.object(v, "check_expansion"), patch.object(v.g05, "check_paths"):
+                v.check_g05(out, False)
+                for name in ("stm-host", "stm-alloc"):
+                    tree.write_text(text.replace(f"effect-{name}", name))
+                    with self.assertRaisesRegex(ValueError, "incomplete runtime dependency tree"):
+                        v.check_g05(out, False)
 
     def test_missing_segment_symbol_or_disassembly(self):
         with tempfile.TemporaryDirectory() as tmp:

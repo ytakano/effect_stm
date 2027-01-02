@@ -10,6 +10,7 @@ from pathlib import Path
 import platform
 import shutil
 import subprocess
+import tomllib
 from collections import defaultdict
 from fractions import Fraction
 
@@ -45,8 +46,10 @@ serde_json = "1"
 """
     sources = [root / "Cargo.toml", root / "Cargo.lock"]
     for crate, features in crates.items():
-        path = json.dumps(str(root / "crates" / crate))
-        manifest += f"{crate} = {{ path = {path}, features = {json.dumps(features)} }}\n"
+        path = root / "crates" / crate
+        package = tomllib.loads((path / "Cargo.toml").read_text())["package"]["name"]
+        manifest += (f'{crate} = {{ package = "{package}", path = {json.dumps(str(path))}, '
+                     f'features = {json.dumps(features)} }}\n')
     # Older comparison trees keep segmented storage in stm-host.
     storage = [name for name in ("stm-alloc", "effect-stm-sync") if (root / "crates" / name).is_dir()]
     for crate in [*crates, "stm-ir", "stm-compiler", "stm-macros", *storage]:

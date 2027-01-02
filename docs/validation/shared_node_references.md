@@ -71,8 +71,8 @@ CPU 固定なしの短時間測定であり、ロック保持時間は測って�
 ## 再現用の主なコマンド
 
 ```sh
-cargo +stable test --locked -p stm-ir -p stm-compiler --test shared_nodes
-cargo +stable test --locked -p stm --lib containers::node_pool
+cargo +stable test --locked -p effect-stm-ir -p effect-stm-compiler --test shared_nodes
+cargo +stable test --locked -p effect-stm-core --lib containers::node_pool
 cargo +stable test --locked -p stm-conformance --features version-groups --test shared_nodes --test shared_nodes_recovery
 cargo +stable test --locked -p stm-conformance --test opacity shared_nodes::
 cargo +stable test --locked -p effect-stm --features std,global --test shared_nodes

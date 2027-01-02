@@ -27,4 +27,4 @@ Also skip `explore::` when the run includes trim histories. The
 [testing guide (Japanese)](https://github.com/ytakano/effect_stm/blob/main/docs/developer/testing.md) gives the
 corresponding test filters.
 
-[EffectSTM repository](https://github.com/ytakano/effect_stm) · [MIT license](https://github.com/ytakano/effect_stm/blob/main/LICENSE)
+[EffectSTM repository](https://github.com/ytakano/effect_stm) · Licensed under [MIT](https://github.com/ytakano/effect_stm/blob/main/LICENSE-MIT) or [Apache 2.0](https://github.com/ytakano/effect_stm/blob/main/LICENSE-APACHE), at your option.

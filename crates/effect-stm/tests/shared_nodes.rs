@@ -197,7 +197,7 @@ fn delegated_wait_rechecks_the_root_after_slot_reuse_and_never_waits_on_a_failed
 }
 
 #[cfg(all(feature = "std", feature = "global"))]
-#[path = "../../../verification/async_delegation/script.rs"]
+#[path = "support/script.rs"]
 mod script;
 
 #[cfg(all(feature = "std", feature = "global"))]

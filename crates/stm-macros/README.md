@@ -1,7 +1,7 @@
-# stm-macros
+# effect-stm-macros
 
-This build-host procedural macro passes `stm_module!` input to
-[stm-compiler](https://github.com/ytakano/effect_stm/blob/main/crates/stm-compiler/README.md) and converts errors into Rust
+The `stm_macros` procedural macro crate runs on the build host. It passes `stm_module!` input to
+[effect-stm-compiler](https://github.com/ytakano/effect_stm/blob/main/crates/stm-compiler/README.md) and converts errors into Rust
 diagnostics. Applications invoke the macro through
 [effect-stm](https://github.com/ytakano/effect_stm/blob/main/crates/effect-stm/README.md). The public wrapper supplies the
 hygienic `$crate` token that the [compiler entry point](https://github.com/ytakano/effect_stm/blob/main/crates/stm-compiler/src/generate.rs)
@@ -20,4 +20,4 @@ uses to resolve runtime paths.
 Check changes through the [public shared API](https://github.com/ytakano/effect_stm/blob/main/crates/effect-stm/tests/fixed.rs)
 and [generated handle bindings](https://github.com/ytakano/effect_stm/blob/main/crates/stm-conformance/tests/generated.rs).
 
-[EffectSTM repository](https://github.com/ytakano/effect_stm) · [MIT license](https://github.com/ytakano/effect_stm/blob/main/LICENSE)
+[EffectSTM repository](https://github.com/ytakano/effect_stm) · Licensed under [MIT](https://github.com/ytakano/effect_stm/blob/main/LICENSE-MIT) or [Apache 2.0](https://github.com/ytakano/effect_stm/blob/main/LICENSE-APACHE), at your option.

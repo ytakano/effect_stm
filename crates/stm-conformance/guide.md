@@ -14,8 +14,8 @@
 [共有状態 DSL](../../docs/user/shared.md) の `common`、`transfer`、`sequential` は同じ入力でハンドル版とも照合する。
 `shared` は値・別名と失敗時の再利用、`shared_model` は独立モデル、`shared_storage` は回収と拡張を検査する。
 `opacity` の `shared::` は各語の直後に相手を実行し、`model` 有効時には固定部と区画が混在する例も検査する。
-以下の物理配置・ハンドル・世代・空き管理の例は `stm/explicit-layout` と
-`stm-workloads/explicit-layout` を有効にする。従来の命令数と計測版の差は[検証記録](../../docs/validation/shared.md)にまとめた。
+以下の物理配置・ハンドル・世代・空き管理の例では、
+`effect-stm-core` と `stm-workloads` の両方で `explicit-layout` を有効にする。従来の命令数と計測版の差は[検証記録](../../docs/validation/shared.md)にまとめた。
 
 標準の取引は Global Lock、TL2、NOrec、DCTL、DCOTL、2PLSF、Multiverse で検査する。
 固定長の共通試験、送金、逐次照合と途中観測には [SS-STM の2型](#ss-stm-と要求委譲)も加える。
@@ -64,8 +64,8 @@ cargo +stable test --locked -p stm-bench --test cli
 cargo +stable test --locked -p stm-conformance --features version32,version64,version-groups --test ss_reread --test ss_shared_groups
 cargo +stable test --locked -p stm-conformance --features model,version32,version64,version-groups --test opacity ss_hints:: -- --skip exhaustive_
 cargo +stable test --locked -p stm-conformance --features model,version32,version64,version-groups --test opacity generated_segmented_pair_ -- --skip exhaustive_
-cargo +stable test --locked -p stm-backends --no-default-features --features ss-pair-ro,version32,version64,version-groups
-cargo +stable test --locked -p stm-compiler --test word_access --test repeat_codegen
+cargo +stable test --locked -p effect-stm-backends --no-default-features --features ss-pair-ro,version32,version64,version-groups
+cargo +stable test --locked -p effect-stm-compiler --test word_access --test repeat_codegen
 cargo +stable test --locked -p effect-stm --features std --test delegated
 cargo +stable test --locked -p stm-conformance --test async_delegation
 ```
@@ -86,10 +86,10 @@ cargo +stable test --locked -p stm-conformance --test async_delegation
 
 ```sh
 set -eu
-cargo +stable test --locked -p stm-delegation
-cargo +stable test --locked -p stm-delegation --no-default-features
+cargo +stable test --locked -p effect-stm-delegation
+cargo +stable test --locked -p effect-stm-delegation --no-default-features
 cargo +stable test --locked -p effect-stm --features delegation
-cargo +stable test --locked -p stm-delegation --features wait-timing
+cargo +stable test --locked -p effect-stm-delegation --features wait-timing
 cargo +stable test --locked -p stm-conformance --features version32 \
   --test common --test transfer --test sequential --test rebase --test selective \
   --test dispatch --test shared_dispatch --test delegation
@@ -98,32 +98,32 @@ cargo +stable test --locked -p stm-conformance --features model,version32 --test
 mkdir -p target/stm-audit
 for target in x86_64-unknown-none aarch64-unknown-none
 do
-  cargo +stable check --locked --target "$target" -p stm-delegation --no-default-features
+  cargo +stable check --locked --target "$target" -p effect-stm-delegation --no-default-features
   cargo +stable check --locked --target "$target" -p effect-stm --features delegation
   cargo +stable check --locked --target "$target" -p effect-stm --no-default-features --features delegation,all-backends
   cargo +stable tree --locked --target "$target" -p effect-stm --features delegation \
     --edges normal,no-proc-macro --format '{p} [{f}]'
-  for feature in ss-stm all-backends ss-stm,stm-backends/version32 all-backends,stm-backends/version32
+  for feature in ss-stm all-backends ss-stm,effect-stm-backends/version32 all-backends,effect-stm-backends/version32
   do
     cargo +stable check --locked --target "$target" --no-default-features \
-      -p stm-workloads -p stm-backends --features "stm-backends/$feature"
+      -p stm-workloads -p effect-stm-backends --features "effect-stm-backends/$feature"
     label=$(printf '%s' "$feature" | tr / -)
     report="target/stm-audit/$target-$label.txt"
     cargo +stable tree --locked --target "$target" --no-default-features \
-      -p stm-workloads -p stm-backends --features "stm-backends/$feature" \
+      -p stm-workloads -p effect-stm-backends --features "effect-stm-backends/$feature" \
       --edges normal,no-proc-macro --prefix none > "$report"
     test -s "$report"
-    if grep -E '^stm-(reference|compiler|ir|macros|fixtures|host|delegation|bench) ' "$report"
+    if grep -E '^(effect-)?stm-(reference|compiler|ir|macros|fixtures|host|delegation|bench) ' "$report"
     then
       exit 1
     fi
   done
 done
-cargo +stable tree --locked -p stm-delegation --edges normal,no-proc-macro
+cargo +stable tree --locked -p effect-stm-delegation --edges normal,no-proc-macro
 ```
 
-委譲を選んだターゲットでは `stm-host` と `std` feature が入らないことを確認する。
-最後のコマンドでは `stm-delegation` から `stm → stm-spi` と `effect-stm-sync → atomic_refcell` の2経路になる。
+委譲を選んだターゲットでは `effect-stm-host` と `std` feature が入らないことを確認する。
+最後のコマンドでは `effect-stm-delegation` から `effect-stm-core → effect-stm-spi` と `effect-stm-sync → atomic_refcell` の2経路になる。
 [比較と計測範囲](../../bench/ss-stm/README.md)に通常版と返信待ち計測版の実行手順を示す。
 
 ## 長い取引
@@ -134,8 +134,8 @@ cargo +stable tree --locked -p stm-delegation --edges normal,no-proc-macro
 `opacity` では最終回に失敗する試行も含め、実行履歴の全接頭辞を検査する。
 
 ```sh
-cargo +stable test --locked -p stm-ir -p stm-compiler --test repeat
-cargo +stable test --locked -p stm-compiler --test repeat_codegen
+cargo +stable test --locked -p effect-stm-ir -p effect-stm-compiler --test repeat
+cargo +stable test --locked -p effect-stm-compiler --test repeat_codegen
 cargo +stable test --locked -p stm-conformance --test differential -- long::
 cargo +stable test --locked -p stm-conformance --features version32 --test long_transactions
 cargo +stable test --locked --release -p stm-conformance --features version32 --test differential -- long::
@@ -153,8 +153,8 @@ cargo +stable test --locked -p stm-conformance --features model,version32 --test
 
 ```sh
 set -eu
-cargo +stable test --locked -p stm-backends --all-features
-cargo +stable test --locked -p stm-alloc --features version32 --lib
+cargo +stable test --locked -p effect-stm-backends --all-features
+cargo +stable test --locked -p effect-stm-alloc --features version32 --lib
 cargo +stable test --locked -p stm-conformance --features version32 \
   --test shared --test shared_model --test shared_storage \
   --test common --test transfer --test sequential --test pool_matrix --test differential \
@@ -205,15 +205,15 @@ for extra in '' ,version32 ,version32,version64
 do
   for feature in ss-stm global-try tl2-bounded norec-bounded dctl-bounded dcotl-bounded 2plsf-bounded multiverse-bounded all-backends
   do
-    cargo +stable test --locked -p stm-backends --no-default-features --features "$feature$extra"
+    cargo +stable test --locked -p effect-stm-backends --no-default-features --features "$feature$extra"
     for target in x86_64-unknown-none aarch64-unknown-none
     do
-      cargo +stable build --locked -p stm-backends --no-default-features --features "$feature$extra" --target "$target"
+      cargo +stable build --locked -p effect-stm-backends --no-default-features --features "$feature$extra" --target "$target"
     done
   done
 done
-cargo +stable check --locked -p stm-backends --target thumbv7em-none-eabi --no-default-features --features all-backends,version32
-if cargo +stable check --locked -p stm-backends --target thumbv7em-none-eabi \
+cargo +stable check --locked -p effect-stm-backends --target thumbv7em-none-eabi --no-default-features --features all-backends,version32
+if cargo +stable check --locked -p effect-stm-backends --target thumbv7em-none-eabi \
     --features all-backends 2>target/version64-negative.log
 then
   exit 1
@@ -283,11 +283,11 @@ DCOTL の例はワーカー0の9ステップ目の `ReadOut` の直後にワー�
 ワーカー0は再開後に `Validation` で中止する。どちらも最終値は `[30, 70]` となる。
 
 ```sh
-cargo +stable test --locked -p stm-backends --no-default-features --features dctl-bounded
+cargo +stable test --locked -p effect-stm-backends --no-default-features --features dctl-bounded
 STM_REPLAY="$(grep -Em1 '^writer-aba 1{6}0+1+$' target/stm-opacity/deferred-dctl-bounded.txt)" \
   cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity \
     replay_dctl -- --ignored --nocapture
-cargo +stable test --locked -p stm-backends --no-default-features --features dcotl-bounded
+cargo +stable test --locked -p effect-stm-backends --no-default-features --features dcotl-bounded
 STM_REPLAY="$(grep -Em1 '^read-own-overwritten 0{9}1+0+$' target/stm-opacity/overwrite-dcotl-bounded.txt)" \
   cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity \
     replay_dcotl -- --ignored --nocapture
@@ -306,7 +306,7 @@ C05〜C07 は、読取後に止まった試行が読取ロックを保持する�
 先に競合したワーカー1に譲る。最終値は `[1, 0]`。
 
 ```sh
-cargo +stable test --locked -p stm-backends --no-default-features --features 2plsf-bounded
+cargo +stable test --locked -p effect-stm-backends --no-default-features --features 2plsf-bounded
 STM_REPLAY="$(grep -Em1 '^upgrade-priority 0{10}1{18}0+1+$' target/stm-opacity/locks-2plsf-bounded.txt)" \
   cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity \
     replay_2plsf -- --ignored --nocapture
@@ -325,7 +325,7 @@ C10 は書き手が番号を奇数にした直後に停止し、競合側が3回
 `Validation` で中止し、ワーカー1の加算結果 `[1, 100]` が残る。
 
 ```sh
-cargo +stable test --locked -p stm-backends --no-default-features --features multiverse-bounded
+cargo +stable test --locked -p effect-stm-backends --no-default-features --features multiverse-bounded
 for scenario in old-pair old-abort switch-update
 do
   STM_REPLAY="$(grep -Em1 "^$scenario 0{11}1+0+$" target/stm-opacity/versioned-multiverse-bounded.txt)" \
@@ -451,8 +451,8 @@ STM_REPLAY="$(grep -m1 '^ring-wrap ' target/stm-opacity/ring-norec-bounded.txt)"
 上限到達を許す。更新がないので TL2・NOrec はすべて1試行で成功する。
 
 ```sh
-cargo +stable test --locked -p stm-compiler --test compile
-cargo +stable test --locked -p stm-ir --test verify
+cargo +stable test --locked -p effect-stm-compiler --test compile
+cargo +stable test --locked -p effect-stm-ir --test verify
 cargo +stable test --locked -p stm-conformance --test visibility public_call_compiles_but_internal_state_and_live_borrows_are_protected -- --exact
 cargo +stable test --locked -p stm-conformance --test loops
 cargo +stable test --locked -p stm-conformance --test sequential loop_cases
@@ -588,7 +588,7 @@ STM_REPLAY="$(grep -m1 '^search-swap ' target/stm-opacity/nodes-tl2-bounded.txt)
 `b` は L のビット長。空は0。FreeList は末尾1セルに空き先頭の番号を置き、
 空きノードの最終語に次の番号を持つ。
 
-`stm-ir` の検証器が生成した固定手順を命令ごとに数える。例えば FreeList の
+`effect-stm-ir` の検証器が生成した固定手順を命令ごとに数える。例えば FreeList の
 `alloc` は先頭読取、候補検査、状態読取、空き検査、次番号読取、番号検査、
 先頭更新、世代更新の計算、状態更新、値と全リンクのゼロ書込の順で `9 + C` 命令。
 状態の再確認を要する場所解決や書込にも予算がかかる。空を許す場所で0を復号したときは
@@ -1391,7 +1391,7 @@ cargo +stable test --release --locked -p stm-conformance --test segmented_matrix
 
 - 各組で0区画から3区画まで追加し、全ノードを使ってから0区画まで戻す操作を3周する。
   初回と再追加で異なる予約額、残存区画の先頭アドレス、全番号の退避世代と復元値を検査する。
-  `stm-host` の `test-hooks` は開発用依存で有効にし、アドレスと退避済み世代の照合に使う。
+  `effect-stm-host` の `test-hooks` は開発用依存で有効にし、アドレスと退避済み世代の照合に使う。
   退役後に同じ物理アドレスが戻るかは問わない。
 - 末尾以外だけが空、空きが散在、非隣接または複数の区画が完全に空の各場合を調べる。
   解放順の準備だけは低水準の1取引で生存中のリンクと root を並べ替える。並べ替え直後の
@@ -1515,7 +1515,7 @@ DCTL・DCOTL では別 ID の書き手が現在時刻で更新した語を読む
 通信キュー、履歴、探索ファイルはホスト試験用である。
 
 ```sh
-cargo +stable test --locked -p stm-host
+cargo +stable test --locked -p effect-stm-host
 cargo +stable test --locked -p stm-conformance --test seglist --test segmented --test pool_matrix
 cargo +stable test --release --locked -p stm-conformance --test seglist --test segmented --test pool_matrix
 cargo +stable test --locked -p stm-conformance --test differential segmented:: -- --nocapture --test-threads=1
@@ -1741,7 +1741,7 @@ Multiverse の前半敗者は保守後に登録するため、前半を固定し
 
 ```sh
 cargo +stable test --locked -p stm-conformance --test seglist
-cargo +stable test --locked -p stm-alloc --lib maintenance::
+cargo +stable test --locked -p effect-stm-alloc --lib maintenance::
 cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity segmented::rebase::
 for backend in tl2 norec dctl dcotl 2plsf multiverse
 do

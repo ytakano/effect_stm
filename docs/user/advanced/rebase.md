@@ -132,11 +132,11 @@ P ワーカーの作業領域は O(P(R+W+1))。区画版では更新時に書戻
 ```sh
 cargo +stable run --locked -p stm-conformance --example exhaustion
 cargo +stable test --locked -p stm-conformance --features version32 --example exhaustion --test exhaustion
-cargo +stable test --locked -p stm-alloc --features version32 --lib writer_ids::
+cargo +stable test --locked -p effect-stm-alloc --features version32 --lib writer_ids::
 ```
 
 次は固定長 TL2 の予防保守を1ワーカーで行う例。テスト用に入力と期待値を固定している。
-`stm-backends` の `tl2-bounded` と `version32` を有効にして
+`effect-stm-backends` の `tl2-bounded` と `version32` を有効にして
 `use stm_backends::Tl232 as Tl2;` に差し替えると32ビット型で同じ操作を実行できる。
 
 ```rust
@@ -186,7 +186,7 @@ fn main() -> Result<(), RebaseError> {
 Multiverse は成功更新で進め、保守で旧版が全区画から消えることをバックエンドでも検査する。
 
 ```sh
-cargo +stable test --locked -p stm-alloc --lib pool::growth::maintenance::
+cargo +stable test --locked -p effect-stm-alloc --lib pool::growth::maintenance::
 cargo +stable test --locked -p stm-conformance --test seglist --test rebase
 ```
 

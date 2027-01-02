@@ -36,9 +36,9 @@
 主な再現コマンドを示す。
 
 ```sh
-cargo +stable test --locked -p stm-ir --test shared_deque_index
-cargo +stable test --locked -p stm-compiler --features version-groups --test shared_deque_index
-cargo +stable test --locked -p stm --lib containers::linear::tests
+cargo +stable test --locked -p effect-stm-ir --test shared_deque_index
+cargo +stable test --locked -p effect-stm-compiler --features version-groups --test shared_deque_index
+cargo +stable test --locked -p effect-stm-core --lib containers::linear::tests
 cargo +stable test --locked -p stm-conformance --features version-groups --test shared_deque_index --test shared_arrays --test shared_model
 cargo +stable test --locked -p stm-conformance --features model,version-groups --test opacity explore::segmented::shared:: -- --skip exhaustive_
 cargo +stable test --locked -p effect-stm --features std,global --test deque_index

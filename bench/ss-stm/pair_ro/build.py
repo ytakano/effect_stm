@@ -63,11 +63,11 @@ def snapshot(out, name):
     return src
 
 
-def audit_binary(binary, tree):
+def audit_binary(binary, tree, *, legacy):
     nm = audit._run("nm", "-nSC", "--defined-only", binary)
     link = binary.with_suffix(".map").read_bytes()
     disassembly = audit._run("objdump", "-dC", "--no-show-raw-insn", binary)
-    checked = audit._check(tree, link, nm, disassembly, grouped=True)
+    checked = audit._check(tree, link, nm, disassembly, grouped=True, legacy=legacy)
     symbols = {}
     for m in audit.NM.finditer(nm):
         if b"stm_bench::stamp::" in m[3]:
@@ -133,7 +133,8 @@ def build(out, arm, diagnostic):
     tree = subprocess.check_output([*cargo, "tree", *common, "--edges", "normal,no-proc-macro",
                                     "--prefix", "none", "--format", "{p} {f}"], cwd=src, env=env)
     (dest/"tree.txt").write_bytes(tree)
-    line = next(l for l in tree.decode().splitlines() if l.startswith("stm-backends v"))
+    backend = "stm-backends" if name == "legacy" else "effect-stm-backends"
+    line = next(l for l in tree.decode().splitlines() if l.startswith(f"{backend} v"))
     enabled = set(line.split(") ")[-1].split(","))
     require(("ss-pair-ro" in enabled) == (arm == "pair") and ("ss-ordered" in enabled) == (arm != "base")
             and {"version-groups", "version64"} <= enabled, "wrong SS-STM build")
@@ -143,7 +144,7 @@ def build(out, arm, diagnostic):
                     tree=sha(tree), layouts={})
     for layout in LAYOUTS:
         binary = dest/layout/"stm-bench"
-        entry = audit_binary(binary, tree)
+        entry = audit_binary(binary, tree, legacy=name == "legacy")
         for program in ("stm-bench",) if diagnostic else ("stm-bench", "ss_private"):
             entry[program] = digest(dest/layout/program)
             link = json.loads((dest/f"{program}.json").read_text())

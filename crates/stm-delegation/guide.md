@@ -1,9 +1,9 @@
 # 競合した STM 要求の委譲
 
-[stm-delegation の概要（英語）](README.md) · [ドキュメント総合索引](../../docs/README.md)
+[effect-stm-delegation の概要（英語）](README.md) · [ドキュメント総合索引](../../docs/README.md)
 
 同じストアを使う複数のワーカーが、競合時に限り残りの試行を1人に任せられる。
-`stm-delegation` は64ビット atomic とアロケータを持つ環境で使える。
+`effect-stm-delegation` は64ビット atomic とアロケータを持つ環境で使える。
 ターゲットで [SS-STM](../stm-backends/guide.md#固定長の-ss-stm) を直接使う場合は、
 `effect-stm` の既定構成を使う。委譲には `features = ["delegation"]`、ホスト待機も使う場合は
 `features = ["std"]` を指定する。
@@ -16,7 +16,7 @@
 ## 送金を実行する
 
 [実行できる送金例](examples/bank.rs)の `bank` は2口座に 1,000 と 500 を持つ。
-ルートで `cargo +stable run --locked -p stm-delegation --example bank` を実行すると、
+ルートで `cargo +stable run --locked -p effect-stm-delegation --example bank` を実行すると、
 SS-STM による委譲付き実行、排他保守と再開、直接実行、NOrec による委譲付き実行を確認できる。
 
 ```rust
@@ -60,7 +60,7 @@ ID を消費せず `WorkerError::Capacity` を返す。空き枠を取得でき�
 
 ## no_std での利用
 
-`effect-stm` の `delegation` は `alloc` を含む。`stm-delegation` を直接依存にする場合は
+`effect-stm` の `delegation` は `alloc` を含む。`effect-stm-delegation` を直接依存にする場合は
 `default-features = false` を指定する。`wait-timing` は `std` を有効にするため、ターゲットでは使わない。
 
 `max_attempts` と `max_delegates` がともに2以上なら、`.yield_hook(platform_yield)` で
