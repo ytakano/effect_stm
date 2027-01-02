@@ -32,16 +32,13 @@ pub(super) fn emit(m: &Module, rt: &TokenStream, api: Api) -> TokenStream {
             where super::__Database<S>: #rt::logs::Program<R, W, Args = LogArgs, Reply = Reply>
             {
                 type Output = #output;
-                const READ_BOUND: __p::u32 = super::#name::READ_BOUND;
                 fn prepare(self, binding: #rt::logs::Binding<'_, super::__Database<S>>)
-                    -> __r<#rt::dispatch::Prepared<LogArgs>, #rt::Error>
+                    -> __r<#rt::logs::BoundData<'_, super::__Database<S>, LogArgs>, #rt::Error>
                 {
-                    if !#rt::__core::ptr::eq(self.db, binding.store()) {
-                        return __r::Err(#rt::Error::ForeignStore);
-                    }
-                    __r::Ok(#rt::dispatch::Prepared::new(
+                    let packet = #rt::dispatch::Prepared::new(
                         LogArgs(Args::#tag(#(self.#args),*)), super::#name::WRITE_BOUND, &[#(#slots),*],
-                    ))
+                    );
+                    binding.finish(self.db, packet, super::#name::READ_BOUND)
                 }
                 fn decode(value: Reply) -> Self::Output {
                     match value {
@@ -66,7 +63,7 @@ pub(super) fn emit(m: &Module, rt: &TokenStream, api: Api) -> TokenStream {
         });
         let method = |wait: bool, async_mode: bool| {
             let registry = if wait {
-                quote!(#rt::__core::option::Option::Some(&worker.db.1))
+                quote!(#rt::__core::option::Option::Some(&worker.store().1))
             } else {
                 quote!(#rt::__core::option::Option::None)
             };
@@ -92,7 +89,7 @@ pub(super) fn emit(m: &Module, rt: &TokenStream, api: Api) -> TokenStream {
                     -> #rt::LogReport<#output, <Self as LogResult<'a>>::Failure>
                 {
                     let worker = #worker;
-                    let call = super::#name::bind(worker.db, #(#args),*);
+                    let call = super::#name::bind(worker.store(), #(#args),*);
                     let future = worker.run(call, super::#name::K, #registry);
                     #run
                 }

@@ -157,11 +157,41 @@ pub trait Program<const R: usize, const W: usize>: Sync {
     fn closed(&self) -> bool;
 }
 
+/// Opaque outside the issuer. Even a wrapper around a generated call must
+/// return the checked packet, its store and its bounds together.
+#[doc(hidden)]
+pub struct BoundData<'a, D, A> {
+    db: &'a D,
+    packet: Prepared<A>,
+    reads: u32,
+}
+
 #[doc(hidden)]
 pub struct Binding<'a, D>(&'a D);
 impl<'a, D> Binding<'a, D> {
-    pub fn store(self) -> &'a D {
-        self.0
+    pub fn finish<A>(
+        self,
+        db: &D,
+        packet: Prepared<A>,
+        reads: u32,
+    ) -> Result<BoundData<'a, D, A>, crate::Error> {
+        if !core::ptr::eq(db, self.0) {
+            return Err(crate::Error::ForeignStore);
+        }
+        Ok(BoundData {
+            db: self.0,
+            packet,
+            reads,
+        })
+    }
+}
+
+impl<D, A> BoundData<'_, D, A> {
+    fn checked(self, db: &D) -> Result<(Prepared<A>, u32), crate::Error> {
+        if !core::ptr::eq(db, self.db) {
+            return Err(crate::Error::ForeignStore);
+        }
+        Ok((self.packet, self.reads))
     }
 }
 
@@ -170,8 +200,7 @@ impl<'a, D> Binding<'a, D> {
 #[doc(hidden)]
 pub trait Bound<D: Program<R, W>, const R: usize, const W: usize> {
     type Output;
-    const READ_BOUND: u32;
-    fn prepare(self, binding: Binding<'_, D>) -> Result<Prepared<D::Args>, crate::Error>;
+    fn prepare(self, binding: Binding<'_, D>) -> Result<BoundData<'_, D, D::Args>, crate::Error>;
     fn decode(reply: D::Reply) -> Self::Output;
 }
 
@@ -262,7 +291,7 @@ enum Issuer<'a, D: Program<R, W>, const R: usize, const W: usize> {
 
 #[doc(hidden)]
 pub struct Worker<'a, D: Program<R, W>, const R: usize, const W: usize> {
-    pub db: &'a D,
+    db: &'a D,
     limits: LogLimits,
     mode: LogDelegation,
     issuer: Issuer<'a, D, R, W>,
@@ -303,6 +332,10 @@ enum Submission {
 }
 
 impl<'a, D: Program<R, W>, const R: usize, const W: usize> Worker<'a, D, R, W> {
+    pub fn store(&self) -> &'a D {
+        self.db
+    }
+
     pub fn direct(db: &'a D, limits: LogLimits) -> Result<Self, SetupError> {
         limits.check::<D::B, R, W>()?;
         Ok(Self {
@@ -350,14 +383,17 @@ impl<'a, D: Program<R, W>, const R: usize, const W: usize> Worker<'a, D, R, W> {
             peak_bytes: bytes,
             ..LogStats::default()
         };
-        let packet =
-            call.and_then(|call| call.prepare(Binding(self.db)).map_err(|_| Failure::Invalid));
+        let packet = call.and_then(|call| {
+            call.prepare(Binding(self.db))
+                .and_then(|data| data.checked(self.db))
+                .map_err(|_| Failure::Invalid)
+        });
         let result = match packet {
             Err(failure) => Err(ExecutionError::Transaction(failure)),
-            Ok(packet) => self
+            Ok((packet, reads)) => self
                 .drive(
                     packet,
-                    (C::READ_BOUND as usize, packet.write_bound as usize),
+                    (reads as usize, packet.write_bound as usize),
                     k,
                     wait,
                     &mut stats,
@@ -589,4 +625,26 @@ pub fn access<H: crate::dispatch::AsyncHook>(
     dep: Option<H::Dependency>,
 ) -> Option<crate::retry::Access> {
     H::access(dep)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Error;
+
+    #[test]
+    fn preparation_and_final_dispatch_both_verify_the_store() {
+        let a = 1;
+        let b = 2;
+        let packet = Prepared::new(3, 4, &[]);
+        assert!(matches!(
+            Binding(&a).finish(&b, packet, 5),
+            Err(Error::ForeignStore)
+        ));
+        let bound = Binding(&a).finish(&a, packet, 5).unwrap();
+        assert!(matches!(bound.checked(&b), Err(Error::ForeignStore)));
+        let bound = Binding(&a).finish(&a, packet, 5).unwrap();
+        let (prepared, reads) = bound.checked(&a).unwrap();
+        assert_eq!((prepared.request, prepared.write_bound, reads), (3, 4, 5));
+    }
 }

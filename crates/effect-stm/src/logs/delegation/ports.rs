@@ -24,6 +24,8 @@ impl<D: Program<R, W>, const R: usize, const W: usize> Context<D, R, W> {
     /// Expand the log exhausted by the last typed submission. Use one
     /// `LogStats` and one set of limits per logical call. After success,
     /// submit the same transaction and inputs again to use the new capacity.
+    /// Keep entry limits fixed while retaining blocks. To change them,
+    /// first call [`Self::release_log_blocks`] between logical calls.
     /// No attempt is started here or charged until the next submission.
     pub fn grow_log(
         &mut self,
@@ -43,20 +45,21 @@ impl<D: Program<R, W>, const R: usize, const W: usize> Context<D, R, W> {
         &mut self,
         db: &D,
         call: C,
-    ) -> Result<(Prepared<D::Args>, Capacity), Error> {
-        let packet = call.prepare(Binding(db))?;
+    ) -> Result<(Prepared<D::Args>, u32, Capacity), Error> {
+        let (packet, read_bound) = call.prepare(Binding(db))?.checked(db)?;
         self.shortage = None;
         let (reads, writes) = self.log_capacity();
         let cap = (
-            reads.min(C::READ_BOUND as usize),
+            reads.min(read_bound as usize),
             writes.min(packet.write_bound as usize),
         );
-        Ok((packet, cap))
+        Ok((packet, read_bound, cap))
     }
 
     fn decode<C: Bound<D, R, W>>(
         &mut self,
         request: Request<Report<D::Reply>>,
+        read_bound: u32,
         write_bound: u32,
         stats: &mut LogStats,
     ) -> Request<Report<C::Output>> {
@@ -84,9 +87,7 @@ impl<D: Program<R, W>, const R: usize, const W: usize> Context<D, R, W> {
         // storage would leave the cap unchanged on the next submission.
         let (reads, writes) = self.log_capacity();
         self.shortage = match result {
-            Err(Failure::Stm(Fault::ReadFull))
-                if attempts > 0 && reads < C::READ_BOUND as usize =>
-            {
+            Err(Failure::Stm(Fault::ReadFull)) if attempts > 0 && reads < read_bound as usize => {
                 Some(LogSide::Read)
             }
             Err(Failure::Stm(Fault::WriteFull))
@@ -120,11 +121,11 @@ pub fn run_sync<D: Program<R, W>, C: Bound<D, R, W>, const R: usize, const W: us
     stats: &mut LogStats,
 ) -> Result<Request<Report<C::Output>>, Error> {
     let db = *worker.store();
-    let (packet, cap) = worker.context_mut().prepare(&db.0, call)?;
+    let (packet, read_bound, cap) = worker.context_mut().prepare(&db.0, call)?;
     let request = issue_sync(worker, packet, cap, mode, stats);
     Ok(worker
         .context_mut()
-        .decode::<C>(request, packet.write_bound, stats))
+        .decode::<C>(request, read_bound, packet.write_bound, stats))
 }
 
 /// Submit once using an owned runtime's reply port. As with [`run_sync`],
@@ -144,12 +145,12 @@ pub async fn run_async<
     stats: &mut LogStats,
 ) -> Result<Request<Report<C::Output>>, AsyncError> {
     let db = &worker.domain().store().0;
-    let (packet, cap) = worker
+    let (packet, read_bound, cap) = worker
         .context_mut()
         .prepare(db, call)
         .map_err(|_| AsyncError::ForeignStore)?;
     let request = issue(worker, packet, cap, mode, stats).await?;
     Ok(worker
         .context_mut()
-        .decode::<C>(request, packet.write_bound, stats))
+        .decode::<C>(request, read_bound, packet.write_bound, stats))
 }
