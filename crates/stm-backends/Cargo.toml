@@ -25,9 +25,14 @@ ss-pair-ro = ["ss-ordered"]
 version-groups = ["ss-stm", "version64"]
 all-backends = ["ss-stm", "global-try", "tl2-bounded", "norec-bounded", "dctl-bounded", "dcotl-bounded", "2plsf-bounded", "multiverse-bounded"]
 version64 = []
+emulated-atomic64 = ["dep:portable-atomic"]
 
 [dependencies]
 stm-spi.workspace = true
+
+[target.'cfg(all(target_arch = "arm", target_os = "none", not(target_has_atomic = "64")))'.dependencies]
+# Only the final board binary may opt into single-core interrupt masking.
+portable-atomic = { version = "=1.15.0", optional = true, default-features = false, features = ["fallback"] }
 
 [lints]
 workspace = true
