@@ -34,6 +34,10 @@ pub trait SegmentGuard<C> {
 /// Extends a fixed store with cells governed by its *same* concurrency
 /// protocol. Ordinary backends need not implement this trait.
 pub trait SegmentedBackend: Backend {
+    /// Require the owner to support pinning every published segment at once.
+    /// Owners must reject unsupported shapes before the first attempt.
+    const NEEDS_PINNED_SEGMENTS: bool = false;
+
     /// Includes all per-cell metadata. Initialization and destruction are
     /// local and infallible. No backend may retain pointers to retired cells
     /// or require another attempt to finish releasing them. A panic during

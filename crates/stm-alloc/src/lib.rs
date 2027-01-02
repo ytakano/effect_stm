@@ -61,7 +61,7 @@ pub mod spi {
         pub(super) id: usize,
         pub(super) width: usize,
         pub(super) fixed: B::Store<N>,
-        pub(super) table: Table<B::Cell, S>,
+        pub(super) table: Table<B::Cell>,
     }
 }
 
@@ -85,7 +85,7 @@ struct Descriptor<C> {
     users: AtomicUsize,
 }
 
-struct Table<C, const S: usize> {
+struct Table<C> {
     owner: usize,
     width: usize,
     segments: Vec<Descriptor<C>>,
@@ -113,12 +113,17 @@ impl Snapshot {
     }
 }
 
-struct View<'a, C, const S: usize = 0> {
+/// Upper bound for backends that pin the entire published prefix.
+/// A 64-bit target uses up to 256 KiB for the two temporary arrays.
+/// Fixed log backends do not use this table and have no such limit.
+pub const MAX_PINNED_SEGMENTS: usize = 8192;
+
+struct View<'a, C> {
     segments: &'a [Descriptor<C>],
     width: usize,
 }
 
-impl<C, const S: usize> SegmentGuard<C> for View<'_, C, S> {
+impl<C> SegmentGuard<C> for View<'_, C> {
     type Cell<'a>
         = AtomicRef<'a, C>
     where
@@ -138,12 +143,16 @@ impl<C, const S: usize> SegmentGuard<C> for View<'_, C, S> {
             0 => Some(publish(&[], self.width)),
             1..=4 => self.pin::<4, T>(publish),
             5..=32 => self.pin::<32, T>(publish),
-            _ => self.pin::<S, T>(publish),
+            33..=128 => self.pin::<128, T>(publish),
+            129..=512 => self.pin::<512, T>(publish),
+            513..=2048 => self.pin::<2048, T>(publish),
+            2049..=MAX_PINNED_SEGMENTS => self.pin::<MAX_PINNED_SEGMENTS, T>(publish),
+            _ => None,
         }
     }
 }
 
-impl<C, const S: usize> View<'_, C, S> {
+impl<C> View<'_, C> {
     #[inline(never)]
     fn pin<const MAX: usize, T>(&self, publish: impl FnOnce(&[&[C]], usize) -> T) -> Option<T> {
         let n = self.segments.len();
@@ -160,14 +169,14 @@ impl<C, const S: usize> View<'_, C, S> {
 }
 
 /// Pins a snapshot through all backend cleanup, including implicit abort.
-pub struct Guard<'a, C, const S: usize = 0> {
-    view: View<'a, C, S>,
+pub struct Guard<'a, C> {
+    view: View<'a, C>,
     users: &'a AtomicUsize,
     snapshot: Snapshot,
     exclusive: bool,
 }
 
-impl<C, const S: usize> SegmentGuard<C> for Guard<'_, C, S> {
+impl<C> SegmentGuard<C> for Guard<'_, C> {
     type Cell<'a>
         = AtomicRef<'a, C>
     where
@@ -183,7 +192,7 @@ impl<C, const S: usize> SegmentGuard<C> for Guard<'_, C, S> {
     }
 }
 
-impl<C, const S: usize> Drop for Guard<'_, C, S> {
+impl<C> Drop for Guard<'_, C> {
     fn drop(&mut self) {
         if self.exclusive {
             self.users.store(0, SeqCst);
@@ -195,26 +204,26 @@ impl<C, const S: usize> Drop for Guard<'_, C, S> {
 
 const BUSY: BeginError = BeginError::Fault(Fault::Conflict(ConflictReason::Begin));
 
-impl<C, const S: usize> Table<C, S> {
+impl<C> Table<C> {
     fn current(&self) -> Snapshot {
         Snapshot(self.current.load(SeqCst))
     }
 
-    fn view(&self, published: usize) -> View<'_, C, S> {
+    fn view(&self, published: usize) -> View<'_, C> {
         View {
             segments: &self.segments[..published],
             width: self.width,
         }
     }
 
-    fn acquire(&self, exclusive: bool) -> Result<Guard<'_, C, S>, BeginError> {
+    fn acquire(&self, exclusive: bool) -> Result<Guard<'_, C>, BeginError> {
         if self.issued.is_poisoned() {
             return Err(BeginError::Poisoned);
         }
         self.register(self.current(), exclusive)
     }
 
-    fn register(&self, snapshot: Snapshot, exclusive: bool) -> Result<Guard<'_, C, S>, BeginError> {
+    fn register(&self, snapshot: Snapshot, exclusive: bool) -> Result<Guard<'_, C>, BeginError> {
         let published = snapshot.published();
         let view = self.view(published);
         let users = view.segments.last().map_or(&self.empty_users, |d| &d.users);
@@ -260,6 +269,7 @@ impl<B: SegmentedBackend, const N: usize, const S: usize> Store<B, N, S> {
     pub fn try_new(fixed: [u32; N], width: usize, initial: &[&[u32]]) -> Result<Self, InitError> {
         if width == 0
             || S == 0
+            || (B::NEEDS_PINNED_SEGMENTS && S > MAX_PINNED_SEGMENTS)
             || core::alloc::Layout::array::<B::Cell>(width).is_err()
             || initial.len() > u32::MAX as usize
             || initial.len() > S
@@ -354,7 +364,7 @@ impl<B: SegmentedBackend, const N: usize, const S: usize> Store<B, N, S> {
 
 impl<B: SegmentedBackend, const N: usize, const S: usize> SegmentedStore for Store<B, N, S> {
     type Backend = B;
-    type Tx<'a, const R: usize, const W: usize> = B::SegmentTx<'a, N, R, W, Guard<'a, B::Cell, S>>;
+    type Tx<'a, const R: usize, const W: usize> = B::SegmentTx<'a, N, R, W, Guard<'a, B::Cell>>;
 
     fn begin<'a, const R: usize, const W: usize>(
         &'a self,
@@ -392,6 +402,28 @@ mod tests {
             drop(guard);
             assert!(db.table.acquire(true).is_ok());
         }
+    }
+
+    #[test]
+    fn publication_stack_follows_the_live_prefix_and_is_bounded_at_setup() {
+        use stm_backends::Growing;
+        type Dynamic = Growing<crate::logs::Blocks>;
+        let initial = [&[1][..]; 33];
+        let db = Store::<GlobalLock, 1, 131072>::try_new([0], 1, &initial).unwrap();
+        let guard: Guard<'_, _> = db.table.acquire(false).unwrap();
+        assert_eq!(guard.with_segments(|s, _| s.len()), Some(33));
+        assert!(matches!(
+            Store::<Dynamic, 1, { MAX_PINNED_SEGMENTS + 1 }>::try_new([0], 1, &[]),
+            Err(InitError::InvalidShape)
+        ));
+        let db = Store::<Dynamic, 1, MAX_PINNED_SEGMENTS>::try_new([0], 1, &initial).unwrap();
+        assert_eq!(
+            db.table
+                .acquire(false)
+                .unwrap()
+                .with_segments(|s, _| s.len()),
+            Some(33)
+        );
     }
 
     #[test]

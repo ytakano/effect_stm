@@ -220,6 +220,7 @@ impl<H: Observer, M: VersionGroups, P: LogFamily, D: Diagnostics> GrowingBackend
 impl<H: Observer, M: VersionGroups, P: LogFamily, D: Diagnostics> SegmentedBackend
     for Engine<H, M, P, D>
 {
+    const NEEDS_PINNED_SEGMENTS: bool = true;
     type Cell = Cell;
     fn init_cell(value: u32) -> Cell {
         Cell::new(value)
