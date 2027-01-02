@@ -15,7 +15,7 @@ has a separate build. See the [crate map](docs/developer/crates.md) (Japanese).
    values and reuse of the same scratch space. Document any change to the
    work or memory required by an attempt and by a complete request.
 4. Follow the [documentation policy](docs/developer/documentation.md)
-   (Japanese). Write Rust comments and rustdoc in English. Keep detailed
+   (Japanese). Write crate READMEs, Rust comments and rustdoc in English. Keep detailed
    guides in Japanese and link new pages from an index.
 
 ## Verify and submit

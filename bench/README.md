@@ -262,8 +262,8 @@ Global Lock は解放状態から始めるため最初の強い CAS は必ず成
 このため、全ワーカーの成功数の合計が0の行は検査で拒否し、同じ組の全方式を集計から除外する。
 個別のワーカーや操作の成功数が0になることは許す。
 
-[DCTL](../crates/stm-backends/README.md#dctl) は `dctl-bounded`、
-[DCOTL](../crates/stm-backends/README.md#dcotl) は `dcotl-bounded` で選択する。
+[DCTL](../crates/stm-backends/guide.md#dctl) は `dctl-bounded`、
+[DCOTL](../crates/stm-backends/guide.md#dcotl) は `dcotl-bounded` で選択する。
 計測用のワーカーごとに開始ゲートの手前で作業領域を用意し、ID 発行を試みる。
 未割当の場合は計測中の `begin` で発行を試みる。
 `private-inc` の配置検査では値から書き手兼ロック語までの間に版がある。
@@ -272,14 +272,14 @@ Global Lock は解放状態から始めるため最初の強い CAS は必ず成
 DCOTL は未読セルの上書きを許すが、標準5負荷の更新はいずれも更新先を先に読む。
 ロック取得後の検証で検出した競合は `Validation` に数える。
 
-[2PLSF](../crates/stm-backends/README.md#2plsf) の ID は `2plsf-bounded`。
+[2PLSF](../crates/stm-backends/guide.md#2plsf) の ID は `2plsf-bounded`。
 作業領域の準備は計測前に済ませ、試行ごとの参加枠の確保と解放は計測に含める。
 全ワーカーが使う参加枠の管理語があるため、並列時は `read8` と `private-inc` でも
 開始時の競合があり得る。読者同士は同じセルを同時に読める。
 共有の更新先がある負荷では読取時と書込ロック取得時の競合も認める。
 通常の計測には優先順位の割当回数や待機時間の収集を加えない。
 
-[Multiverse](../crates/stm-backends/README.md#multiverse) の ID は `multiverse-bounded`。
+[Multiverse](../crates/stm-backends/guide.md#multiverse) の ID は `multiverse-bounded`。
 初回は単一版を使い、競合後は同じワーカーの次の試行を多版で始める。
 作業領域を再利用するため、最後の試行の競合は次の要求の経路にも影響する。
 `read8` だけを実行する負荷では、初期状態から更新がないため切替は起きない。
@@ -450,7 +450,7 @@ NOrec では他の成功により語が元の値に戻ると、再検証後の2�
 不一致時は[異常の調査](#再集計と異常の調査)に従い、入力とワーカー詳細の同じ要求位置を照合する。
 成功だけでマスクの XOR を再計算し、スロット0の最終値と残り1,023セルの不変性を確認する。
 各ビットの成功が m 回なら旧値1は ⌊m/2⌋ 回。1ワーカーでは各ビットの旧値が0から交互に現れる。
-並行時の順序は[適合試験の履歴再生](../crates/stm-conformance/README.md#dsl-拡張の試験)で別途検査する。
+並行時の順序は[適合試験の履歴再生](../crates/stm-conformance/guide.md#dsl-拡張の試験)で別途検査する。
 
 ## ring 単独の短縮試験
 
@@ -518,7 +518,7 @@ FIFO の戻り順と取出し済みスロットも含む全セルを照合する
 各ワーカー内の位置の進み方、空や満杯に届く可能性も検査する。同じワーカーで未挿入の ID を
 先に取り出すことはできない。各取出しワーカーの観測した初期 ID が昇順で挿入 ID に先行し、
 同一生産者の ID は取出し順とその後に続く残存順の双方で昇順となることも確認する。これらは必要条件であり、
-並行 FIFO 順は[小規模な履歴の再生](../crates/stm-conformance/README.md#m6-2-の実行条件での照合)で確認する。
+並行 FIFO 順は[小規模な履歴の再生](../crates/stm-conformance/guide.md#m6-2-の実行条件での照合)で確認する。
 
 通常の入力で空・満杯が生じない場合も次の試験で両方を再現できる。試験専用に Global Lock の取得を競合させ、
 2ワーカー分の固定入力で実 AOT の挿入・取出しを実行する。各操作800要求のうち満杯1件・空1件を
@@ -573,7 +573,7 @@ diff -r "results/array-sum8-latency-$stamp/inputs" "results/array-sum8-diagnosti
   診断の CAS・再検証は0件、読取ログの検索で成功1件あたり0〜7項目を順に調べ、合計28項目を走査する。
 
 不一致時は[異常の調査](#再集計と異常の調査)に従い、要求ごとに入力の b と成功値 `8b + 28`、
-初期値と最終値を全セルで照合する。更新と並行する読取は[適合試験の履歴再生](../crates/stm-conformance/README.md#m6-2-の実行条件での照合)で確認する。
+初期値と最終値を全セルで照合する。更新と並行する読取は[適合試験の履歴再生](../crates/stm-conformance/guide.md#m6-2-の実行条件での照合)で確認する。
 
 ## list8 単独の短縮試験
 
@@ -643,7 +643,7 @@ diff -r "results/list8-latency-$stamp/inputs" "results/list8-diagnostic-$stamp/i
   途中の中止が複数あるときは、保存した件数と読取総数から求めた範囲を使う。
 
 不一致時は[異常の調査](#再集計と異常の調査)に従い、操作順、探索キー、交換成功数、ルートと全リンクを再計算する。
-9件以上、循環、不正参照、読取容量16での17セル読取は[適合試験で再生](../crates/stm-conformance/README.md#m6-2-の実行条件での照合)する。
+9件以上、循環、不正参照、読取容量16での17セル読取は[適合試験で再生](../crates/stm-conformance/guide.md#m6-2-の実行条件での照合)する。
 通常の8件での `Aborted(3)`、空リストの `WouldBlock` や容量失敗は異常として組全体を除外する。
 
 ## 計時区間と計数の定義
