@@ -107,6 +107,8 @@ pub(super) fn context(rt: &TokenStream, words: usize) -> TokenStream {
                 self.__cx.last_conflict_slot()
             }
             #[doc(hidden)]
+            pub fn scratch_ref(&self) -> &B::Scratch<R,W> { self.__cx.scratch_ref() }
+            #[doc(hidden)]
             pub fn scratch(&mut self) -> &mut B::Scratch<R,W> {
                 self.__cx.scratch()
             }

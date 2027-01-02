@@ -3,6 +3,7 @@ mod dispatch;
 #[cfg(feature = "version-groups")]
 mod groups;
 mod local;
+mod logs;
 mod nodes;
 mod storage;
 use super::{
@@ -231,8 +232,8 @@ pub(super) fn module(mut checked: CheckedModule, rt: TokenStream, api: Api) -> T
                 }
             }
         }
+        let dispatch = dispatch::store(m, &rt, api);
         let api = storage::emit(m, &rt, api, &checked.parameter_names, grouping, local_words);
-        let dispatch = dispatch::store(m, &rt);
         return quote! {
             pub mod #name {
                 use #rt::containers as __c;

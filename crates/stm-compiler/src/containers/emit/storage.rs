@@ -245,9 +245,7 @@ pub(super) fn emit(
         _ => TokenStream::new(),
     };
     let client = match api {
-        Api::WorkerWithDefault(facade)
-            if facade == Facade::Std || (hosted && facade == Facade::Alloc) =>
-        {
+        Api::WorkerWithDefault(facade) if facade == Facade::Std || facade == Facade::Alloc => {
             client::emit(
                 m,
                 rt,
@@ -454,11 +452,12 @@ fn constructors(
                 }
             }
         });
-        let default_storage = (api == Api::WorkerWithDefault(Facade::Std)).then(|| {
-            quote! {
-                type __Storage<B> = #storage;
-            }
-        });
+        let default_storage = (matches!(api, Api::WorkerWithDefault(Facade::Std | Facade::Alloc)))
+            .then(|| {
+                quote! {
+                    type __Storage<B> = #storage;
+                }
+            });
         return quote! {
             #default_storage
             pub type Stm<B>=__Db<#storage>;

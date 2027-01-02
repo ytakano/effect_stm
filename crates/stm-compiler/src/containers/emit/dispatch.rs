@@ -4,7 +4,7 @@ use super::{Kind, Method, Module, Step, Store, arg, ty, value_location};
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 
-fn destinations(store: &Store, code: &[Step]) -> Vec<usize> {
+pub(super) fn destinations(store: &Store, code: &[Step]) -> Vec<usize> {
     // Collect the last three distinct words in reverse order. Since these
     // are physical offsets, alias resolution needs no run-time arguments.
     fn push(slots: &mut Vec<usize>, slot: usize) {
@@ -104,7 +104,8 @@ fn destinations(store: &Store, code: &[Step]) -> Vec<usize> {
     keys
 }
 
-pub(super) fn store(m: &Module, rt: &TokenStream) -> TokenStream {
+pub(super) fn store(m: &Module, rt: &TokenStream, api: super::Api) -> TokenStream {
+    let logs = super::logs::emit(m, rt, api);
     let growable = m.store.shared_layout().unwrap().growable.is_some();
     let normalize = growable.then(|| quote! {
         .map(|slot| {
@@ -263,6 +264,7 @@ pub(super) fn store(m: &Module, rt: &TokenStream) -> TokenStream {
                 fn clone(&self) -> Self { *self }
             }
 
+            #logs
             #growth
             #calls
             impl<S: super::__View> #rt::dispatch::AsyncStore for super::__Database<S>
