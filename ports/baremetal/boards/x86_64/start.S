@@ -86,6 +86,8 @@ low_top:
 #ifdef PROBES
 io_pd:  .skip 4096
 idt:    .skip 4096
+    .skip 256 * 1024
+high_top:
 
 .section .rodata
 idtr:
@@ -210,6 +212,25 @@ wake_irq:
     call on_request
     mov $LAPIC, %edx
     movl $0, 0xb0(%rdx)         // Local APIC EOI.
+    test %eax, %eax
+    jz resume
+
+    // Leave the full low-task context on its own stack. Return from the IRQ
+    // into the high task with IF set. Its only input is the saved low RSP.
+    mov %rsp, %r11
+    pushq $16
+    pushq $high_top
+    pushq $0x202
+    pushq $8
+    pushq $high_entry
+    iretq
+
+high_entry:
+    sub $16, %rsp
+    mov %r11, (%rsp)
+    call high_task
+    cli
+    mov (%rsp), %rsp
 resume:
     fxrstor64 (%rsp)
     add $512, %rsp
@@ -224,4 +245,16 @@ resume:
     pop %rax
 spurious:
     iretq
+
+// The deferred path starts in the low task, outside an interrupt frame.
+// The dispatcher admits at most one activation on the high stack.
+.global dispatch_high
+dispatch_high:
+    mov %rsp, %r11
+    mov $high_top, %rsp
+    sub $16, %rsp
+    mov %r11, (%rsp)
+    call high_task
+    mov (%rsp), %rsp
+    ret
 #endif
