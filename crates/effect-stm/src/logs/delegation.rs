@@ -1,6 +1,6 @@
 //! Capacity-limited execution of a single prepared submission.
 
-use super::{LogDelegation, LogStats, LogUsage, Program};
+use super::{LogDelegation, LogSide, LogStats, LogUsage, Program};
 use crate::{
     ConflictReason, Error, Fault, Policy, SegmentedError,
     containers::{Failure, Report},
@@ -12,6 +12,11 @@ use crate::{
 
 type Capacity = (usize, usize);
 
+mod ports;
+pub use ports::{run_async, run_sync};
+
+/// Wrap a generated store for a borrowed or owned delegation runtime.
+/// Each worker starts with `R` inline reads and `W` inline writes.
 pub struct Adapter<D, const R: usize, const W: usize>(pub D);
 
 #[derive(Clone, Copy)]
@@ -30,10 +35,21 @@ struct Part {
     usage: LogUsage,
 }
 
-#[derive(Default)]
-pub struct Context<C> {
-    pub inner: C,
+/// Private scratch and diagnostics, accessible while the worker is idle.
+pub struct Context<D: Program<R, W>, const R: usize, const W: usize> {
+    pub(super) inner: D::Context,
     first: Option<Part>,
+    shortage: Option<LogSide>,
+}
+
+impl<D: Program<R, W>, const R: usize, const W: usize> Default for Context<D, R, W> {
+    fn default() -> Self {
+        Self {
+            inner: D::Context::default(),
+            first: None,
+            shortage: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -90,7 +106,7 @@ type Dispatched<T, H> = dispatch::Report<Reply<T>, Failed<H>>;
 impl<D: Program<R, W>, const R: usize, const W: usize> Adapter<D, R, W> {
     fn execute<I, H>(
         &self,
-        cx: &mut Context<D::Context>,
+        cx: &mut Context<D, R, W>,
         packet: Packet<D::Args, I>,
         policy: Policy,
         dependency: impl FnOnce(Option<Access>) -> H,
@@ -133,7 +149,7 @@ impl<D: Program<R, W>, const R: usize, const W: usize> Adapter<D, R, W> {
 
 impl<D: Program<R, W>, const R: usize, const W: usize> AsyncStore for Adapter<D, R, W> {
     type Backend = D::B;
-    type Context = Context<D::Context>;
+    type Context = Context<D, R, W>;
     type Request = Packet<D::Args, u64>;
     type Reply = Reply<D::Reply>;
     type Failure = Failed<()>;
@@ -168,7 +184,7 @@ impl<D: Program<R, W>, const R: usize, const W: usize> AsyncStore for Adapter<D,
 
 impl<D: Program<R, W>, const R: usize, const W: usize> Store for &Adapter<D, R, W> {
     type Backend = D::B;
-    type Context = Context<D::Context>;
+    type Context = Context<D, R, W>;
     type Request = Packet<D::Args, Self>;
     type Reply = Reply<D::Reply>;
     type Failure = Failed<Option<Access>>;
@@ -224,10 +240,10 @@ fn finish<T, H>(
         Err(error) => (Err(error.failure), error.part, error.shortage),
     };
     if report.attempts != 0 {
-        stats.capacity_skips += u128::from(!eligible);
-        stats.not_started += u128::from(not_started);
-        stats.delegated +=
-            u128::from(matches!(role, Role::Member(_)) && !not_started && part.attempts != 0);
+        stats.capacity_skips = stats.capacity_skips.saturating_add(u128::from(!eligible));
+        stats.not_started = stats.not_started.saturating_add(u128::from(not_started));
+        let delegated = matches!(role, Role::Member(_)) && !not_started && part.attempts != 0;
+        stats.delegated = stats.delegated.saturating_add(u128::from(delegated));
     }
     stats.record_usage(part.usage);
     if report.attempts > part.attempts {
@@ -249,14 +265,14 @@ fn finish<T, H>(
 }
 
 /// Submit once with the issuer's capacity already limited by verified bounds.
-pub async fn issue<
+pub(super) async fn issue<
     D: Program<R, W>,
     P: WakerPort<Q>,
     const Q: usize,
     const R: usize,
     const W: usize,
 >(
-    worker: &mut AsyncWorker<'_, Adapter<D, R, W>, P, Q>,
+    worker: &mut AsyncWorker<'_, Adapter<D, R, W>, P, Q, impl crate::delegation::Delegation>,
     packet: Prepared<D::Args>,
     cap: Capacity,
     mode: LogDelegation,
@@ -281,8 +297,8 @@ pub async fn issue<
 }
 
 /// Borrowed counterpart for runtimes with an explicit yield hook.
-pub fn issue_sync<D: Program<R, W>, const R: usize, const W: usize>(
-    worker: &mut RuntimeWorker<'_, &Adapter<D, R, W>>,
+fn issue_sync<D: Program<R, W>, const R: usize, const W: usize>(
+    worker: &mut RuntimeWorker<'_, &Adapter<D, R, W>, impl crate::delegation::Delegation>,
     packet: Prepared<D::Args>,
     cap: Capacity,
     mode: LogDelegation,
@@ -375,7 +391,11 @@ mod tests {
         fn manager() -> Result<(), SetupError> {
             Ok(())
         }
-        fn grow(&self, _: &mut (), _: VerifiedShortage) -> Result<bool, Infallible> {
+        fn grow(
+            &self,
+            _: &mut (),
+            _: VerifiedShortage,
+        ) -> crate::segmented::GrowthStep<Infallible> {
             unreachable!()
         }
         fn scratch(cx: &mut Local<B>) -> &mut B::Scratch<1, 1> {
