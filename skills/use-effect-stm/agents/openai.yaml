@@ -1,0 +1,4 @@
+interface:
+  display_name: "Use EffectSTM"
+  short_description: "Build and test Rust transactions with EffectSTM"
+  default_prompt: "Use $use-effect-stm to implement and test atomic updates to shared state in this Rust application."
