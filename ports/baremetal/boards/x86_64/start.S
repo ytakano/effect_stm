@@ -32,8 +32,10 @@ _start:
     // The PC's xAPIC MMIO page lies in PDPT[3], PDE[503]. Map it uncached.
     movl $(io_pd + 3), pdpt + 3*8
     movl $0xfee0009b, io_pd + 503*8
+    xor %esi, %esi              // BSP
 #endif
 
+enable_long_mode:
     mov %cr4, %eax
     or $0x220, %eax             // PAE and OSFXSR for interrupt state saves
     mov %eax, %cr4
@@ -52,6 +54,9 @@ _start:
 .balign 8
 gdt:
     .quad 0, 0xaf9a000000ffff, 0xcf92000000ffff
+#ifdef PROBES
+    .quad 0xcf9a000000ffff       // 32-bit code for the AP
+#endif
 gdtr:
     .word gdtr - gdt - 1
     .long gdt
@@ -62,9 +67,14 @@ long_mode:
     mov %ax, %ds
     mov %ax, %es
     mov %ax, %ss
+#ifdef PROBES
+    test %esi, %esi
+    jnz secondary
+#endif
     mov $low_top, %rsp
 #ifdef PROBES
     call init_interrupts
+    call start_secondary
     sti
 #endif
     call run_trials
@@ -88,6 +98,8 @@ io_pd:  .skip 4096
 idt:    .skip 4096
     .skip 256 * 1024
 high_top:
+    .skip 256 * 1024
+secondary_top:
 
 .section .rodata
 idtr:
@@ -98,6 +110,55 @@ idtr:
 .set LAPIC, 0xfee00000
 .set TICK,  0x20
 .set WAKE,  0x30
+.set AP_BASE, 0x8000
+
+// The probe machine has exactly two CPUs with xAPIC IDs 0 and 1. QEMU
+// accepts INIT followed by one SIPI without a physical reset delay.
+start_secondary:
+    mov $ap_boot, %esi
+    mov $AP_BASE, %edi
+    mov $(ap_end - ap_boot), %ecx
+    rep movsb
+    mfence
+    mov $LAPIC, %edx
+    movl $0x01000000, 0x310(%rdx)
+    movl $0x4500, 0x300(%rdx)
+    movl $0x01000000, 0x310(%rdx)
+    movl $(0x4600 + (AP_BASE >> 12)), 0x300(%rdx)
+    ret
+
+.code16
+ap_boot:
+    cli
+    cld
+    xor %ax, %ax
+    mov %ax, %ds
+    lgdtl AP_BASE + ap_gdtr - ap_boot
+    mov %cr0, %eax
+    and $0x9fffffff, %eax       // Enable caching (clear CD and NW).
+    or $1, %eax                 // Enter protected mode.
+    mov %eax, %cr0
+    ljmpl $24, $ap32
+ap_gdtr:
+    .word gdtr - gdt - 1
+    .long gdt
+ap_end:
+
+.code32
+ap32:
+    mov $16, %eax
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %ss
+    mov $1, %esi
+    jmp enable_long_mode
+
+.code64
+secondary:
+    // Only the BSP receives interrupts. The second worker runs NoControl.
+    mov $secondary_top, %rsp
+    call secondary_main
+    jmp halt
 
 // All entry points are in the low 4 GiB. The upper halves of the interrupt
 // gates (IST=0, DPL=0) are already zeroed at boot.
