@@ -41,7 +41,7 @@ If the user asks only for method selection, recommend a method, explain the choi
 
 ## Apply the method to EffectSTM
 
-See [Section 6.3 of the implementation plan](../../../plan/rust_stm_implementation_plan.md#63-opacityと弱メモリの検証) and [Checking and replaying concurrent executions](../../../crates/stm-conformance/README.md).
+See [Memory consistency and publication](../../../docs/spec/memory_model.md) and [Checking and replaying concurrent executions](../../../crates/stm-conformance/README.md).
 
 - For the initial implementation, use `SeqCst` for shared values and metadata. Base the verdict on a bounded, sequentially consistent search that exercises the implementation's read and commit paths.
 - To check opacity, verify that every finite prefix of the history, including aborted and in-progress attempts, admits a legal sequential history that respects real-time order. Distinguish speculative internal reads from values returned to the program.

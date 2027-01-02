@@ -3,11 +3,11 @@
 ## STAMP の評価
 
 [論文用の8アプリ最大規模評価](paper/README.md)は、固定入力の全処理を1反復とし、予熱を含む13,104周を実行する。
-[測定仕様](../plan/paper_eval.md)と[日本語原稿](../paper/ja/)を参照。
+[測定仕様](../plan/archive/paper_eval.md)と[日本語原稿](../paper/ja/)を参照。
 
 [STAMP 4アプリの本実験](stamp/README.md)は別の予定表を使用する。
-`bench/stamp/run.sh plan` で回数と時間を確認できる。[実施条件](../plan/experiment_schedule.md)と
-[時計検査](../plan/benchmark_clock.md)を参照。以下は従来の実験の再現手順。
+`bench/stamp/run.sh plan` で回数と時間を確認できる。[実施条件](../plan/archive/experiment_schedule.md)と
+[時計検査](../plan/archive/benchmark_clock.md)を参照。以下は従来の実験の再現手順。
 
 ## 既存の比較と短縮試験
 
@@ -17,18 +17,18 @@
 I19・I20 の[計時の比較と検査](evaluation/clock.md)には `stm-bench controlled clock` を使う。
 現行の I19（STM 7方式と Mutex 2方式）は
 [専用の CLI と短縮設定](evaluation/README.md)で実行する。
-[空き管理の最大40構成の代表測定と区画増減](../plan/pool_evaluation.md)には
+[空き管理の最大40構成の代表測定と区画増減](../plan/archive/pool_evaluation.md)には
 [Pool 専用の CLI と短縮手順](evaluation/pool.md)を使う。
 [生成コードと手書き Rust の比較](evaluation/codegen.md)は `stm-bench codegen` で実行する。
 [M6-3c の資源計測](evaluation/resources/README.md)は別ビルドで型サイズ、コード・静的領域、
-スタック高水位を取得する。[通常起動での検証結果](../docs/resources_validation.md)も参照。
+スタック高水位を取得する。[通常起動での検証結果](../docs/validation/resources.md)も参照。
 [固定長と区画版の比較・メモリ順序の比較](evaluation/comparison.md)は
 [専用の候補ビルド](evaluation/variants.md)を使い、`stm-bench segment` と `stm-bench ordering` で実行する。
 以下で「本測定」と呼ぶ `full = true` の手順は
 従来の固定9負荷の保存・再生用であり、主評価の完了判定には使わない。
 
-主評価では[ワーカー専用の記録領域](../plan/controlled_evaluation.md#計測中のデータ記録)を事前に確保して常駐させる。
-1 測定ごとに全ワーカーの完了後、メモリ上で検査して[集計値と検査結果](../plan/controlled_evaluation.md#測定ごとの保存内容)を保存する。
+主評価では[ワーカー専用の記録領域](../plan/archive/controlled_evaluation.md#計測中のデータ記録)を事前に確保して常駐させる。
+1 測定ごとに全ワーカーの完了後、メモリ上で検査して[集計値と検査結果](../plan/archive/controlled_evaluation.md#測定ごとの保存内容)を保存する。
 遅延は整数 ns ごとの度数を残す。入力列と要求別の記録は異常時だけ書き出し、保存と次の測定を重ねない。
 
 ## 短縮スイートと G05
@@ -57,7 +57,7 @@ I19・I20 の[計時の比較と検査](evaluation/clock.md)には `stm-bench co
 [拡張4負荷](smoke-extended-32.toml)を測る場合は `--features version32` で両幅を組み込む。
 G05 では `collect` と `approve` の両方に `--version32` を指定する。
 方式名は共通で、`version_bits` と診断の有無から実行型を決める。両幅を比較するときは
-[専用の G05 手順と資源記録](../docs/version_width.md)に従う。
+[専用の G05 手順と資源記録](../docs/validation/version_width.md)に従う。
 
 `build.version64` と `build.version32` はビルドの対応、`config.version_bits` は選択幅を表す。64ビット設定の実行 ID は
 `v64-` で始まる。`schedule.backends` に実行型の `measured_id`、適用した幅 `backend_version_bits`、
@@ -653,7 +653,7 @@ diff -r "results/list8-latency-$stamp/inputs" "results/list8-diagnostic-$stamp/i
   [入出力の変換](../crates/stm-bench/src/measure/padded.rs)では、未使用ノードを含む全リンクを検査し、
   0を空、1〜32をノード番号として扱う。取引は空を確認してから0始まりの添字に変換する。
   初期値の変換と終了後の全語の回収は計測区間に含めない。
-  [移行前後の照合](../docs/shared_validation.md)では全9取引のプログラムと生成器が変わっている。異なるビルドの測定行は混用しない。
+  [移行前後の照合](../docs/validation/shared.md)では全9取引のプログラムと生成器が変わっている。異なるビルドの測定行は混用しない。
 - 全モードで別ストアによるウォームアップ後に初期配列から再生成する。スレッド生成、固定、作業領域と要求数分の結果領域の確保を終えた全員が揃ってから開始ゲートを解放する。各ワーカーは入力の添字と基点を検査し、要求順に論理添字と引数を用意してから準備完了を通知する。全ワーカーの終了後にこの配列を解放する。
   準備に失敗した場合は開始を取り消し、生成済みスレッドをすべて回収する。失敗したワーカーの番号と原因は `failure.txt` で確認できる。
   `elapsed_ns` はゲート解放の直前から最後のワーカーが結果を書き終えた直後までの単調時計 `Instant` の差。処理率とその比に使うのは `throughput` の値だけ。

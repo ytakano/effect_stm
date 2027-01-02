@@ -16,7 +16,7 @@ wide = []
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
-# The shared, retry and or_else guides are included as doctests.
+# Compile the shared, retry, or_else and async delegation guides as doctests.
 effect-stm = { workspace = true, features = ["std", "tl2"] }
 stm-fixtures = { path = "fixtures" }
 stm = { workspace = true, features = ["macros", "explicit-layout"] }

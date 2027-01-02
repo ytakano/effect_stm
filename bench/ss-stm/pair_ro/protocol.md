@@ -1,6 +1,6 @@
 # セル別 SS-STM の比較手順
 
-[結果と判断](README.md) ｜ [実装仕様](../../../plan/ss_stm.md#固定長セル別版のログ探索) ｜
+[結果と判断](README.md) ｜ [実装仕様](../../../plan/archive/ss_stm.md#固定長セル別版のログ探索) ｜
 [Issue #44](https://github.com/ytakano/effect_stm/issues/44) ｜ [Issue #43](https://github.com/ytakano/effect_stm/issues/43)
 
 ## 何を比較するか

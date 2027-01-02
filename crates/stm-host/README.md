@@ -1,15 +1,15 @@
 # 区画を所有するホスト側ストア
 
-標準 API では [`pub shared`](../../docs/shared.md) のコンテナに `#[growable]` を付け、
+標準 API では [`pub shared`](../../docs/user/shared.md) のコンテナに `#[growable]` を付け、
 `Stm::<B>::hosted(effect_stm::alloc::Host)` にバイト予算を設定する。通常の `run` は区画を増やさない。
 [自動拡張](#空き不足からの拡張と再投入)には `run_with_growth`、手動の追加や回収には `db.management()` を使う。
 
-`std` を有効にすると、固定長と区画版のどちらでも、[条件待ち](../../docs/retry.md)には `HostWait` を使える。
+`std` を有効にすると、固定長と区画版のどちらでも、[条件待ち](../../docs/user/retry.md)には `HostWait` を使える。
 `HostWait::new()` の既定は256枠で、32枠ごとに256個の読者語を予約する。
 `HostWait::with_capacity(1024)?` で同時待機枠数を指定できる。
 区画版では常に全員に通知するため、`HostWait::with_reader_budget(1024, 0)?` とすれば読者語の予約を省ける。
-[測定例](../../docs/selective_wakeup_validation.md#ホストの既定値)に各構成の費用を示す。
-旧 `HostWait<Q>` は [`HostWaitPort<Q>` に移行](../../docs/retry.md#ポートの選択と旧-api-からの移行)する。
+[測定例](../../docs/validation/selective_wakeup.md#ホストの既定値)に各構成の費用を示す。
+旧 `HostWait<Q>` は [`HostWaitPort<Q>` に移行](../../docs/user/retry.md#ポートの選択と旧-api-からの移行)する。
 待機中の取引を起こす更新、タイムアウトと取消し、保守時の受付停止も同ガイドを参照。
 
 次の例は `effect-stm` の `features = ["alloc"]` を使う。
@@ -62,7 +62,7 @@ S が3なら未公開の3件目には表の記述子だけを予約する。ノ�
 実行例は [segmented.rs](tests/segmented.rs) の `commit_abort_reuse` にある。
 
 - SS-STM、Global Lock、TL2、NOrec、DCTL、DCOTL、2PLSF、Multiverse が使える。
-  Global Lock 以外は診断型と排他保守にも対応する。[32・64ビットの版幅](../../docs/version_width.md)で `SeqCst` を使う。
+  Global Lock 以外は診断型と排他保守にも対応する。[32・64ビットの版幅](../../docs/user/advanced/version_width.md)で `SeqCst` を使う。
   以下の `PoolStore` で追加と末尾の回収を行う。
   ホストは64ビット atomic を要求し、通常依存に `atomic_refcell`、`stm`、`stm-spi` を使う。方式の feature はアプリ側で選ぶ。
 - この API は検証済みコードから使う低水準 SPI。通常ハンドルはストアを借用する。
@@ -198,9 +198,9 @@ cargo +stable test --locked -p stm-conformance --test backend
 
 以下の `pub layout` の例では `effect-stm` の `features = ["alloc", "tl2", "explicit-layout"]` に
 各例の空き管理方式を加える。
-[`pub layout` で宣言した配置](../../docs/typed_layout.md)は `effect_stm::alloc::segmented(layout)` で包み、
+[`pub layout` で宣言した配置](../../docs/user/advanced/typed_layout.md)は `effect_stm::alloc::segmented(layout)` で包み、
 生成された `Stm::<B>::with_layout` に渡す。
-`SegmentedPool<S,L,T>` は1ストア1個。[ノード参照](../../plan/node_references.md)を含む T も使える。空き管理は全7バックエンドと独立に選べる。
+`SegmentedPool<S,L,T>` は1ストア1個。[ノード参照](../../docs/spec/containers/README.md)を含む T も使える。空き管理は全7バックエンドと独立に選べる。
 下の例は `free-list` を使い、初期区画が1個、最大2個、各区画に1ノード、各ノードに次の要素を参照する next フィールドを持つ。
 
 ```rust
@@ -486,7 +486,7 @@ assert_eq!((run.user_counts.attempts, run.management_counts.attempts), (2, 2));
 権利の破棄では取引を実行せず、予約も自動で戻らない。強制終了からの自動復旧は保証しない。
 DCTL・DCOTL の `Stm(Error::WriterIdExhausted)` では、発行済みの作業領域を持つ
 `Manager` に切り替え、元の権利で公開または取消しだけを再開する。
-[ID 枯渇だけなら退避しない](../../docs/rebase.md#dctldcotl-の書き手-id-枯渇への移行)。
+[ID 枯渇だけなら退避しない](../../docs/user/advanced/rebase.md#dctldcotl-の書き手-id-枯渇への移行)。
 管理中の `Stm(Error::VersionExhausted)` や `Poisoned` では更新を停止する。
 全利用者を停止し、未完了の権利を退避してから[保守](#区画版の排他保守と再開)を行う。
 破損した表では値を信頼せずストアを破棄する。
@@ -747,7 +747,7 @@ DCTL・DCOTL、2PLSF、Multiverse は検査込みで O(1 + N + S + H + (K + Q)M)
 DCTL・DCOTL は時計を1、版と書き手を0に戻し、発行済み ID と共有 ID 発行器を保つ。
 2PLSF は参加枠、通知32枠、全ロックの解放を確認し、順位の時計を1に戻す。
 Multiverse は偶数と登録8枠の空きを確認し、シーケンス番号と全開始版を2に戻し、各旧版2枠を消す。
-準備済みの実体は初期状態の検査だけを行う。[保守契約と停止手順](../../docs/rebase.md)を参照。
+準備済みの実体は初期状態の検査だけを行う。[保守契約と停止手順](../../docs/user/advanced/rebase.md)を参照。
 
 全方式で保守の追加作業領域とスタックは O(1)。共通14語に加え、ワーカー別の先頭は
 1語ずつ所属と上限を確認する。空き数0と全先頭が0であることの一致も調べる。

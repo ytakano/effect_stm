@@ -1,6 +1,6 @@
 # K-means の処理回数と競合理由
 
-[測定仕様](../../../../../plan/paper_eval.md)に従い、[診断版](environment.json)で
+[測定仕様](../../../../../plan/archive/paper_eval.md)に従い、[診断版](environment.json)で
 SS-STM と TL2 の各4構成を1並列と7並列で各1周実行した。
 [全16周](observations.csv.gz)で[出力](quality.csv.gz)を照合し、時計検査と合わせて全周が合格した。
 個々の取引は計時せず、診断版の所要時間も性能比較には使わない。

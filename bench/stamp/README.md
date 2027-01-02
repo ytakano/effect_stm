@@ -1,7 +1,7 @@
 # HX90 での STAMP 4アプリケーションの評価
 
 本測定には HX90 の専用起動を使う。 通常起動での動作確認は性能結果に含めない。
-[実験計画](../../plan/stamp_evaluation.md)と[予定表の生成・集計](schedule.py)を参照。
+[実験計画](../../plan/archive/stamp_evaluation.md)と[予定表の生成・集計](schedule.py)を参照。
 
 ## 実行手順
 
@@ -43,7 +43,7 @@ bench/stamp/run.sh summarize results/stamp
 
 ## Issue #42 の自動版共有だけを測る
 
-[自動推論](../../plan/ss_version_groups.md)の評価は、過去の比較全体とは別の出力先で実行する。
+[自動推論](../../plan/archive/ss_version_groups.md)の評価は、過去の比較全体とは別の出力先で実行する。
 通常の実行手順と同じ専用起動、入力、最大8試行、2秒計測、時計検査、保存規則を使う。
 以下の `OLD` には過去の `72ad07f` の本測定を保存したディレクトリを指定する。
 
@@ -102,7 +102,7 @@ python3 -B bench/ss-stm/stamp_report.py bench/ss-stm/version-groups/comparison.c
    全員の準備後にプロセスの仮想メモリ量と RAM、RLIMIT_MEMLOCK を照合し、`mlockall(MCL_CURRENT)` に成功した場合だけ開始する。
 2. 記録は128バイト境界の各ワーカー専用メモリに置く。全応答・正常終了・返信待ち各2,048階級、保留32標本、時計検査最大256点×3読取りを事前に初期化する。
    1人あたり上限は再投入込みで 2³² 呼出し。上限超過は組の失敗。記録経路にはロックや共有集計を使わない。アプリの同期、受付終了、開始・完了通知は共有する。
-3. [時計検査](../../plan/benchmark_clock.md)は全方式で共通。開始・終了と原則100 msごとに TSC を独立した CLOCK_MONOTONIC_RAW と照合する。
+3. [時計検査](../../plan/archive/benchmark_clock.md)は全方式で共通。開始・終了と原則100 msごとに TSC を独立した CLOCK_MONOTONIC_RAW と照合する。
    行の前後に clocksource、組の前後に起動 ID とカーネルログを確認する。過去の不安定警告も記録する。抽出は seed、ワーカー番号、8呼出しのブロック番号から1位置を決める。
    遅延は bind 前から応答までを TSC で測る。委譲メンバーの返信待ちは採用標本だけ既存の Instant でも計るため、全件計時にはその費用も入る。分位点は整数 ns の階級上端（最大値で制限）で推定し、64 ns 未満は1 ns、その後は2倍ごとに32階級。標本0件は欠測。
 4. STM の1呼出しは初回込み最大8試行。RetryLimit の場合だけ同じ入力で最大16,384回再投入する。

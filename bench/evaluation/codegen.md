@@ -1,6 +1,6 @@
 # RQ1 生成コードと手書き Rust の比較
 
-[実装計画第7.2節](../../plan/rust_stm_implementation_plan.md#72-実行条件)の M6-3b では、
+[実装計画第7.2節](../../plan/archive/rust_stm_implementation_plan.md#72-実行条件)の M6-3b では、
 同一の TL2 で取引本体を切り替え、要求ごとの結果を照合する。
 [固定設定](../codegen.toml)は1ワーカー、試行上限1、64ビット、`SeqCst`、外部バックオフなし。
 1,024セル、書込容量8、読取容量は送金16、拡張4負荷17。予算256は全取引の K 以上である。

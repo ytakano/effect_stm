@@ -1,4 +1,13 @@
-//! Public EffectSTM API and backend-independent retry policy.
+//! Backend-independent runtime and retry policy for generated transactions.
+//!
+//! Applications depend on `effect-stm`. Use `effect_stm::stm_module!` to define
+//! a checked transaction and call a generated worker method or use
+//! `bind(...).run(...)` for a detailed report. This crate exposes the underlying
+//! macro with the `macros` feature.
+//!
+//! Backend authors and internal tools use [`Backend`], [`Attempt`] and [`spi`].
+//! Calling [`Backend::begin`] directly is possible, but handwritten bodies
+//! bypass DSL effect checks and the instruction budget derived from TIR.
 
 #![no_std]
 #![forbid(unsafe_code)]

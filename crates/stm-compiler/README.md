@@ -1,13 +1,13 @@
 # 共有状態と区画版 Pool の生成・検証
 
-標準 API では `stm` の `macros` を有効にし、[`pub shared`](../../docs/shared.md) に
+標準 API では `stm` の `macros` を有効にし、[`pub shared`](../../docs/user/shared.md) に
 値やコンテナを宣言する。コンパイラが容量から固定部と区画の配置を決め、各取引の
 `READ_BOUND` と `WRITE_BOUND` の最大値を `Context<B>` の既定値に使う。
 ホストで同じ共有宣言を検査するには `stm_compiler::containers::compile` を使う。
 通常のアプリは `stm-compiler` を実行時依存に加える必要がない。
 
 以下は区画の形状や空き管理方式を明示するための
-[型付き Layout](../../docs/typed_layout.md) の説明である。
+[型付き Layout](../../docs/user/advanced/typed_layout.md) の説明である。
 `stm` の `features = ["macros", "explicit-layout"]` と、必要な空き管理方式を有効にする。
 
 `stm_module!` はビルド時に DSL を `stm-ir` の検証済み命令に展開し、選択された方式ごとに Rust の本体を生成する。
@@ -18,7 +18,7 @@
 
 ## 使い方
 
-DSL の `SegmentedPool<S,L,T>` は最大 S 区画、1区画 L 個、[ノード型 T](../../plan/node_references.md) を表す。
+DSL の `SegmentedPool<S,L,T>` は最大 S 区画、1区画 L 個、[ノード型 T](../../docs/spec/containers/README.md) を表す。
 T は `u32` または同じモジュールで宣言した型で、省略できない。S と L は正、U = S × L は
 2³¹ 未満。区画版 Pool は一つのストアに1個とし、追加の値や配列には `Fixed<L, T>` を使う。
 固定部では Fixed の宣言順を保ち、区画版のヘッダをその末尾に置く。

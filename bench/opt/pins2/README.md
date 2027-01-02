@@ -1,6 +1,6 @@
 # OPT7 区画版 TL2 の参照保持
 
-[仕様](../../../plan/seq_cst_optimization.md#opt7-区画版-tl2-の参照保持)に対する
+[仕様](../../../plan/archive/seq_cst_optimization.md#opt7-区画版-tl2-の参照保持)に対する
 [候補](pins.patch)。比較元は `cf691ff`。通常ビルドには含めない。
 [OPT4](../backends/README.md#区画版-tl2-の書戻し)との変更点は次の3点。
 

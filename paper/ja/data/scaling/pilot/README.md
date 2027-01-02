@@ -1,6 +1,6 @@
 # 5方式のタスク完了時間の予備測定
 
-[実験2の計画](../../../../../plan/paper_eval.md#実験2の5方式比較第6系列)に従い、
+[実験2の計画](../../../../../plan/archive/paper_eval.md#実験2の5方式比較第6系列)に従い、
 2027年1月1日 01:23〜01:29（UTC）に最大入力の全160条件を1周ずつ実行した。
 [通常版](environment.json)は [K-means の比較](../../kmeans/pilot/decision.json)と同じ実行ファイルで、
 8入力の SHA-256 は[全アプリの記録](../../pilot/decision.json)と一致した。

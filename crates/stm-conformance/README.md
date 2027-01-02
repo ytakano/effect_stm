@@ -1,26 +1,26 @@
 # 並行実行の検査と再生
 
-[選択的起床の検証記録](../../docs/selective_wakeup_validation.md)に、複数ブロックの登録表、
+[選択的起床の検証記録](../../docs/validation/selective_wakeup.md)に、複数ブロックの登録表、
 依存先の切替、区画版の全員通知と再投入の比較を示す。
 
-[`retry()` の検証記録](../../docs/retry_validation.md)では、条件未成立による中止、起床と取消し、
+[`retry()` の検証記録](../../docs/validation/retry.md)では、条件未成立による中止、起床と取消し、
 保守との競合、実装の履歴探索、待機コストの測定を個別に再現できる。
 
-[`or_else` の検証記録](../../docs/or_else_validation.md)には、固定長の参照実行との照合、
+[`or_else` の検証記録](../../docs/validation/or_else.md)には、固定長の参照実行との照合、
 区画と待機の統合試験、左の読取を保持した履歴の検査、退避領域と処理量の測定手順を示す。
 
-[共有状態 DSL](../../docs/shared.md) の `common`、`transfer`、`sequential` は同じ入力でハンドル版とも照合する。
+[共有状態 DSL](../../docs/user/shared.md) の `common`、`transfer`、`sequential` は同じ入力でハンドル版とも照合する。
 `shared` は値・別名と失敗時の再利用、`shared_model` は独立モデル、`shared_storage` は回収と拡張を検査する。
 `opacity` の `shared::` は各語の直後に相手を実行し、`model` 有効時には固定部と区画が混在する例も検査する。
 以下の物理配置・ハンドル・世代・空き管理の例は `stm/explicit-layout` と
-`stm-workloads/explicit-layout` を有効にする。従来の命令数と計測版の差は[検証記録](../../docs/shared_validation.md)にまとめた。
+`stm-workloads/explicit-layout` を有効にする。従来の命令数と計測版の差は[検証記録](../../docs/validation/shared.md)にまとめた。
 
 標準の取引は Global Lock、TL2、NOrec、DCTL、DCOTL、2PLSF、Multiverse で検査する。
 固定長の共通試験、送金、逐次照合と途中観測には [SS-STM の2型](#ss-stm-と要求委譲)も加える。
 共通試験では各方式で同じ AOT 取引を使い、C09 は方式ごとに 100 seed × 1,000 要求を
 独立した配列モデルと照合する。C04 の再試行回数や入力の評価回数は試験用の方式で検査する。
 固定長の DSL 拡張の従来の固有試験と履歴探索には主に3方式を使う。
-[型付き Layout](../../docs/typed_layout.md) の公開境界、複数語の履歴、固定長 Pool と自動拡張の行列は全7方式を対象とする。
+[型付き Layout](../../docs/user/advanced/typed_layout.md) の公開境界、複数語の履歴、固定長 Pool と自動拡張の行列は全7方式を対象とする。
 [区画をまたぐ型付きリスト](#区画をまたぐ型付きリスト) は全8方式、排他保守は版のある7方式で検査する。
 
 ルートで以下を実行する。通常のテストでも、停止点を使った C05〜C07 と C10、履歴検査器の単体テスト、
@@ -44,12 +44,12 @@ cargo +stable test --locked -p stm-bench --test cli
 ## SS-STM と要求委譲
 
 [既読位置](tests/ss_reread.rs) と [競合履歴](tests/opacity/ss_hints.rs) の試験は、
-既定の [pair-ro](../../plan/ss_stm.md#固定長セル別版のログ探索) を使う。
+既定の [pair-ro](../../docs/spec/backends/ss_stm.md) を使う。
 2周目の別名と順序の変化、同じセルと別セルへの書込み、同値の再公開、読み取った後の競合、
 再試行時の書込み省略、失敗後のロックと作業領域の再利用を検査する。
 書込み先が異なる場合も、必要な予算と1不足する予算で検査する。履歴検査は決めた交代順を対象にする。
 
-[`ss-pair-ro` の区画版と版共有](../../plan/ss_stm.md#区画版待機版共有のログ探索)では、
+[`ss-pair-ro` の区画版と版共有](../../docs/spec/backends/ss_stm.md)では、
 [区画表を保持した試行](tests/opacity/segmented/instrument.rs)からも実際のヒントを転送する。
 競合した試行と再試行、予算不足での中止、読取り専用の確定と区画表の解放を履歴で照合する。
 [自動拡張と条件待機](../effect-stm/tests/delegated.rs)では、区画を追加して起床しても
@@ -126,7 +126,7 @@ cargo +stable tree --locked -p stm-delegation --edges normal,no-proc-macro
 
 ## 長い取引
 
-[上限付きループ](../../plan/long_transactions.md)の検証では、生成コードを論理 ID で動く参照実装と照合する。
+[上限付きループ](../../docs/spec/dsl/README.md)の検証では、生成コードを論理 ID で動く参照実装と照合する。
 予算は実行経路長 `k` と静的上限 `K` の前後を含める。競合は各 SPI 操作へ個別に注入する。
 実際の方式では同じワーカーを中止直後に再利用し、独立した配列モデルとも照合する。
 `opacity` では最終回に失敗する試行も含め、実行履歴の全接頭辞を検査する。
@@ -140,7 +140,7 @@ cargo +stable test --locked --release -p stm-conformance --features version32 --
 cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity -- long:: --skip exhaustive_
 ```
 
-[検証記録](../../docs/long_transactions_validation.md)にスタックとコードサイズ、QEMU の再実行手順を示す。
+[検証記録](../../docs/validation/long_transactions.md)にスタックとコードサイズ、QEMU の再実行手順を示す。
 
 ## 版幅ごとの回帰試験
 
@@ -194,7 +194,7 @@ do
 done
 ```
 
-[実装計画第9.3節](../../plan/rust_stm_implementation_plan.md#93-ciと測定のコマンド仕様)の
+[検証手順](../../docs/developer/testing.md)の
 単独方式と全方式を64ビット単独、32ビット単独、両幅の3構成で検査する。下記は Stable の各ターゲットが導入済みのときの例。
 
 ```sh
@@ -578,7 +578,7 @@ STM_REPLAY="$(grep -m1 '^search-swap ' target/stm-opacity/nodes-tl2-bounded.txt)
 
 ### 固定プールと空き管理
 
-[参照フィールド](../../plan/node_references.md)を持つ型 T では、名前付き配置の `nodes: Pool<L, T, FreeList>` に1つのプールを宣言し、
+[参照フィールド](../../docs/spec/containers/README.md)を持つ型 T では、名前付き配置の `nodes: Pool<L, T, FreeList>` に1つのプールを宣言し、
 `db.nodes()` または `db.pool_for_worker(worker)` を各取引に渡す。スカラーの `Pool<L, u32>` も同じ形状の同じ予約を使う。
 追加の値や配列は別の Fixed 領域に宣言する。物理画像や不正なリンクを調べる試験は[試験専用の生成モジュール](fixtures/src/lib.rs)の内部で実行する。
 先頭の2セルは root、tail。その後にノードごとの状態1セルと参照を含む全フィールド C セルを置く。
@@ -827,7 +827,7 @@ fn example<B: stm::Backend>() -> Result<(), stm::Error> {
 | advance | 17 | 10 | 16 | 1 | 1 |
 | scatter | 13 | 7 | 12 | 1 | 2 |
 
-[上限と予算](../../plan/dsl_value_types.md#上限と予算)に従い、値引数の合計幅と1値の幅は各16、
+[上限と予算](../../docs/spec/dsl/README.md)に従い、値引数の合計幅と1値の幅は各16、
 ハンドルは32個、展開後は256命令・64レジスタまで。`legacy` は開始点 `cf4c507` の
 [112構成](tests/v2.txt)の引数、戻り値、v2 ハッシュ、I・regs・K・R・W を照合する。
 新しい値を含む差分試験は `run_typed` で入力の型・成分を先に照合し、全予算
@@ -891,7 +891,7 @@ STM_REPLAY="$(grep '^quota-audited ' target/stm-opacity/quota-norec-bounded.txt 
 `i128` で計算した期待値と照合する。符号別の8ビット全入力、16ビットの境界と固定 seed、
 8整数型間の64組の変換、7方式での巻き戻しと再利用を検査する。
 [明示レイアウトの差分試験](tests/differential/small.rs)は全語の操作履歴と予算も照合する。
-[再現手順と資源の測定結果](../../docs/small_integers_validation.md)を参照。
+[再現手順と資源の測定結果](../../docs/validation/small_integers.md)を参照。
 
 [integers](../stm-workloads/src/integers.rs) の4取引は先に `u32` の印を読み、
 下位1ビットを反転した値を書込ログに記録する。演算結果の `value` と、入力を比較した
@@ -938,7 +938,7 @@ STM_REPLAY="$(grep '^integers-i64-rem ' target/stm-opacity/integers-tl2-bounded.
 
 [比較の試験](tests/comparisons.rs)は、全順序の性質と等値の一致、Map と Set の分割・重複・範囲検索、
 辞書の所属と文字列の順序を検査する。[入れ子の試験](tests/differential/comparison.rs)は
-各予算と競合注入で両辺の評価順と更新の破棄を照合する。[資源の記録](../../docs/comparison_validation.md)も参照。
+各予算と競合注入で両辺の評価順と更新の破棄を照合する。[資源の記録](../../docs/validation/comparison.md)も参照。
 
 ```sh
 cargo +stable test --locked -p stm-conformance --test comparisons
@@ -965,11 +965,11 @@ python3 -B verification/floating-point/verify.py
 ```
 
 最後のコマンドは2ターゲットのリンク、命令列検査、QEMU での実行を行う。
-必要なツール、計測範囲と結果は[浮動小数点の検証記録](../../docs/floating_point_validation.md)を参照。
+必要なツール、計測範囲と結果は[浮動小数点の検証記録](../../docs/validation/floating_point.md)を参照。
 
 ## 列挙型のノード
 
-[格納仕様](../../plan/enum_nodes.md)と[使用例](../stm-workloads/src/states.rs)を参照。
+[格納仕様](../../docs/spec/containers/README.md)と[使用例](../stm-workloads/src/states.rs)を参照。
 全7方式の固定長・区画版、各語で交代する2試行の履歴、List と TreeMap の分岐を次のコマンドで検査する。
 
 ```sh
@@ -1215,7 +1215,7 @@ fn example<B: stm::Backend>() -> Result<(), stm::Error> {
 符号付き整数は2の補数で表す。`revise_packet` は旧値を読み、root と `next`を対象ノードに向け、
 全体またはフィールドごとに書き込む。この Arena は19セル。単一の64ビットフィールドを
 選んだときはその2語だけを読み書きする。配置と命令の内訳は
-[符号化と課金](../../plan/typed_nodes.md#n4-の符号化と課金)を参照。
+[符号化と課金](../../docs/spec/containers/README.md)を参照。
 
 | 取引 | I | regs | K | R | W |
 |---|---:|---:|---:|---:|---:|

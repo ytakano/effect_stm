@@ -206,7 +206,7 @@ def report(data, grow, folder, revision):
 通常版はセル別の SS-STM、恒等表は同じ改良版で各語の版を独立させた対照。倍率は同一 seed の比を6組作ってから中央値を求めた。
 CAS・検証・走査は別の診断実行で測定した完了1件当たりの回数。上限は試行枠を使い切った回数を完了件数で割った値。
 Jain 指数は各人の稼働時間当たり完了件数に基づく。</p>
-<p>{links}</p><p><a href="../bench/ss-stm/defaults.md">結果の解釈・再現手順</a>　<a href="../plan/ss_version_groups.md">実装・計算量</a>　<a href="shared.md">既定と無効化の使い方</a></p>
+<p>{links}</p><p><a href="../bench/ss-stm/defaults.md">結果の解釈・再現手順</a>　<a href="../plan/archive/ss_version_groups.md">実装・計算量</a>　<a href="user/shared.md">既定と無効化の使い方</a></p>
 <small>実装 {escape(revision)}</small></main></body></html>"""
 
 

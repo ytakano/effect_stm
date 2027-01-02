@@ -182,7 +182,7 @@ def report(data, revision, binary):
 走査項目数を完了1件当たりで示す。管理 CAS は区画管理取引の分で、区画表の借用操作を含まない。
 ストアは最大公開区画数での履歴込み予算、作業領域は Context と Manager の型サイズの和。実スタック高水位は未測定。</p>
 <p><a href="../bench/ss-stm/version-groups/growable.jsonl">全864行</a> ・
-<a href="../plan/ss_version_groups.md">実装と再現手順</a></p>
+<a href="../plan/archive/ss_version_groups.md">実装と再現手順</a></p>
 <small>実装 {escape(revision)}<br>実行ファイル SHA-256 <code style="overflow-wrap:anywhere">{escape(binary)}</code></small>
 </main></body></html>"""
 

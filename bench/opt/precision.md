@@ -102,7 +102,7 @@ array-sum8 が18/24。走査数だけから処理時間の内訳は求められ�
 
 **単独で全条件を満たす候補は0件。** 併用対象はなく、WM1 では OPT5 と同じ VW4 を使う。
 今回の通常起動という例外は OPT6〜OPT10 で終了する。WM2 後の本測定には
-[第7.2節](../../plan/rust_stm_implementation_plan.md#72-実行条件)の専用起動条件を適用する。
+[第7.2節](../../plan/archive/rust_stm_implementation_plan.md#72-実行条件)の専用起動条件を適用する。
 
 各条件24対、欠測0件。目標は対象の処理率比1.05以上。各欄は「合格 / 保留 / 不合格」の条件数で、
 区間全体で判定した。対象外は処理率比0.97以上、成功率差は順に処理率測定と遅延測定の結果。
@@ -139,7 +139,7 @@ array-sum8 が18/24。走査数だけから処理時間の内訳は求められ�
 - 実装は `cf691ff3ef7b96a63188926e50ffcef112793445` の `crates`（木 `4e708b53c61e89857b04880b2540d9f4c119664a`）。
   固定長・区画版とも32・64ビット、SeqCst、線形探索、従来の生成規則と予算検査を維持する。
   再検証、時計、再試行、保守の契約に変更はない。候補のパッチは実験用コピーにのみ適用した。
-- Rust 1.99.1 stable、[VW4 の release ビルド](../../docs/version_width.md)。
+- Rust 1.99.1 stable、[VW4 の release ビルド](../../docs/validation/version_width.md)。
   Cargo.lock の SHA-256 は `cf591b1574eba720ac09019c0d675948827cd0edf30cee64c238120bf4ed3752`、
   generator_id は `aea5b32a0e6245c44436986257ad46b55cf7c58129902034faa25c2bb554948d`。
   G05 確認済みの `results/opt/final-wide/stm-bench` と `results/opt/final-diagnostic/stm-bench` を再使用した。

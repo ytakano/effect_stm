@@ -8,7 +8,7 @@
 `Runtime` の構築は明示的に行う。直接実行だけなら委譲用の領域を確保しない。
 
 非同期タスクではストアを所有する `AsyncRuntime` を使えます。
-[Tokio の実行例と Awkernel の接続手順](../../docs/async_delegation.md)を参照してください。
+[Tokio の実行例と Awkernel の接続手順](../../docs/user/async_delegation.md)を参照してください。
 以下はストアを借用する同期版 `Runtime` の説明です。
 
 ## 送金を実行する
@@ -84,7 +84,7 @@ ID を消費せず `WorkerError::Capacity` を返す。空き枠を取得でき�
 
 ## 動的ストアでの委譲と再投入
 
-全8方式で [`#[growable]` のある `pub shared`](../../docs/shared.md#ホストでの拡張と回復) に
+全8方式で [`#[growable]` のある `pub shared`](../../docs/user/growth.md#ホストでの拡張と回復) に
 同じ `Runtime` を使える。`worker.run(call)` と `worker.run_report(call)` は区画を追加しない。
 空き不足からの自動拡張には、発行元ごとに `Manager` を用意して
 `worker.run_with_growth(call, &mut manager, growth)` を使う。利用例は
@@ -117,7 +117,7 @@ ID を消費せず `WorkerError::Capacity` を返す。空き枠を取得でき�
   直接の `call.run` では従来のコンテナ用レポートに診断値も残る。
 - 明示レイアウトの値、`Var`、`Array` の要求には `effect_stm::Error` を使う。
   `pub store`、明示的な Arena・Pool 引数はこの委譲の対象外。
-  [条件待ち](../../docs/retry.md)の登録や非同期実行は従来の API を使う。
+  [条件待ち](../../docs/user/retry.md)の登録や非同期実行は従来の API を使う。
 - 再試行するのは競合だけである。明示中止は `Aborted(code)`、成立しなかった
   `check` や `retry()` は選択肢を使い切ると `WouldBlock` で終了する。
   `RetryLimit { last }` は上限を使い切った最後の競合理由を持つ。
@@ -127,7 +127,7 @@ ID を消費せず `WorkerError::Capacity` を返す。空き枠を取得でき�
 
 ## 進行と保守
 
-発行元は最初は直接実行し、読取と失敗も含めた完了履歴で[参加を判定](../../plan/ss_stm.md#5-参加判定と委譲の手順)する。
+発行元は最初は直接実行し、読取と失敗も含めた完了履歴で[参加を判定](../../docs/spec/delegation/README.md)する。
 参加中の更新も初回は発行元で試す。競合時は取得した STM 資源を解放してから、
 残り A−1 試行を同じ入力で行う。加入成功後は担当者だけが実行する。
 各要求の検証、コミット、返信は独立しており、受付先は正しさの判定に使わない。
@@ -140,7 +140,7 @@ FIFO と飢餓回避の保証はない。実行中の panic が巻き戻され�
 
 版をリセットするときは受付を止め、全要求を終え、ワーカーと `Runtime` を破棄する。
 所有者が `db.rebase()` に成功してから新しい `Runtime` とワーカーを作る。
-[SS-STM の両版幅](../../docs/rebase.md#いつ止めるか)で確定値を保てる。失敗した要求を再投入する場合は別要求として扱う。
+[SS-STM の両版幅](../../docs/user/advanced/rebase.md#いつ止めるか)で確定値を保てる。失敗した要求を再投入する場合は別要求として扱う。
 
 ## メモリの見積もり
 

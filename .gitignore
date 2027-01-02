@@ -25,3 +25,6 @@ rustc-ice-*.txt
 
 # Local benchmark runs and release audit evidence
 /results/
+
+# Local paper caches from checkouts before the documentation migration
+/docs/papers/pdf/
