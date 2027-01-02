@@ -18,6 +18,15 @@ _start:
     b .Lclear
 .Lready:
 #ifdef PROBES
+    // Publish the initialized image before PSCI CPU_ON via QEMU's HVC
+    // conduit. Only the boot CPU configures and receives interrupts.
+    dsb sy
+    ldr x0, =0xc4000003
+    mov x1, #1
+    adr x2, .Lsecondary
+    mov x3, #0
+    hvc #0
+    cbnz w0, .Lfailed
     bl .Lsetup_irq
 #endif
     bl run_trials
@@ -59,6 +68,14 @@ _start:
     .ltorg
 
 #ifdef PROBES
+.Lsecondary:
+    msr daifset, #0xf
+    ldr x0, =__secondary_stack
+    mov sp, x0
+    bl .Lsetup_cpu
+    bl secondary_main
+    b .Lpark
+
 .equ GICD, 0x08000000
 .equ GICC, 0x08010000
 .equ TIMER, 27                     // Virtual timer PPI.

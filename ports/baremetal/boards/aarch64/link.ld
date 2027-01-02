@@ -14,6 +14,7 @@ SECTIONS {
     }
     /DISCARD/ : { *(.eh_frame*) *(.note*) *(.comment*) }
     ASSERT(. <= 0x40400000, "image overlaps reserved stacks")
+    __secondary_stack = 0x40500000;
     __high_stack = 0x40600000;
     __boot_stack = 0x40700000;
     __result = 0x40800000;
