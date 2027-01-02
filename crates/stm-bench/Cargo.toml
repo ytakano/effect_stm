@@ -72,3 +72,7 @@ required-features = ["default-groups"]
 [[example]]
 name = "deque_index"
 required-features = ["growable-groups"]
+
+[[example]]
+name = "shared_nodes"
+required-features = ["version-groups"]

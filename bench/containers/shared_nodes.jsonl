@@ -1,0 +1,14 @@
+{"attempts":100000,"backend":"ss-stm-64","cas":null,"ns":11406447,"ok":[50000,50000],"reasons":[0,0,0,0,0],"requests":100000,"round":0,"scanned":null,"shared":false,"validations":null}
+{"attempts":140738,"backend":"ss-stm-64","cas":null,"ns":17831069,"ok":[49988,37193],"reasons":[0,11917,41640,0,0],"requests":100000,"round":0,"scanned":null,"shared":true,"validations":null}
+{"attempts":145399,"backend":"ss-stm-64","cas":null,"ns":18292445,"ok":[49661,36974],"reasons":[0,11940,46824,0,0],"requests":100000,"round":1,"scanned":null,"shared":true,"validations":null}
+{"attempts":100000,"backend":"ss-stm-64","cas":null,"ns":11794978,"ok":[50000,50000],"reasons":[0,0,0,0,0],"requests":100000,"round":1,"scanned":null,"shared":false,"validations":null}
+{"attempts":100000,"backend":"ss-stm-64","cas":null,"ns":11905258,"ok":[50000,50000],"reasons":[0,0,0,0,0],"requests":100000,"round":2,"scanned":null,"shared":false,"validations":null}
+{"attempts":148877,"backend":"ss-stm-64","cas":null,"ns":19484646,"ok":[49434,41454],"reasons":[0,15033,42956,0,0],"requests":100000,"round":2,"scanned":null,"shared":true,"validations":null}
+{"attempts":148017,"backend":"ss-stm-64","cas":null,"ns":19004972,"ok":[49025,39672],"reasons":[0,14491,44829,0,0],"requests":100000,"round":3,"scanned":null,"shared":true,"validations":null}
+{"attempts":100000,"backend":"ss-stm-64","cas":null,"ns":12030485,"ok":[50000,50000],"reasons":[0,0,0,0,0],"requests":100000,"round":3,"scanned":null,"shared":false,"validations":null}
+{"attempts":100000,"backend":"ss-stm-64","cas":null,"ns":12319142,"ok":[50000,50000],"reasons":[0,0,0,0,0],"requests":100000,"round":4,"scanned":null,"shared":false,"validations":null}
+{"attempts":145000,"backend":"ss-stm-64","cas":null,"ns":18513983,"ok":[49904,39160],"reasons":[0,12268,43668,0,0],"requests":100000,"round":4,"scanned":null,"shared":true,"validations":null}
+{"attempts":142091,"backend":"ss-stm-64","cas":null,"ns":18354604,"ok":[49923,38168],"reasons":[0,12475,41525,0,0],"requests":100000,"round":5,"scanned":null,"shared":true,"validations":null}
+{"attempts":100000,"backend":"ss-stm-64","cas":null,"ns":12010720,"ok":[50000,50000],"reasons":[0,0,0,0,0],"requests":100000,"round":5,"scanned":null,"shared":false,"validations":null}
+{"attempts":100000,"backend":"ss-stm-64-diagnostic","cas":200000,"ns":13902249,"ok":[50000,50000],"reasons":[0,0,0,0,0],"requests":100000,"round":0,"scanned":6950000,"shared":false,"validations":1150000}
+{"attempts":149345,"backend":"ss-stm-64-diagnostic","cas":271390,"ns":22254997,"ok":[49721,38716],"reasons":[0,13650,47258,0,0],"requests":100000,"round":0,"scanned":9904396,"shared":true,"validations":1662578}

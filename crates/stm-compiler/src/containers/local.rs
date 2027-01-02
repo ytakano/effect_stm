@@ -177,7 +177,9 @@ impl Builder<'_> {
                 return Err(Error::new(id.span(), "duplicate or reserved local name"));
             }
             declarations.parse::<Token![:]>()?;
-            if declarations.peek(syn::token::Bracket) || declarations.peek2(Token![<]) {
+            if declarations.peek(syn::token::Bracket)
+                || (declarations.peek2(Token![<]) && !declarations.peek(kw::Ref))
+            {
                 if helper {
                     return Err(Error::new(
                         id.span(),
@@ -201,7 +203,11 @@ impl Builder<'_> {
                 self.scratch.insert(id, (locals.len(), local));
                 locals.push(local);
             } else {
-                let t = element(&declarations, self.store.definitions())?;
+                let t = if declarations.peek(kw::Ref) {
+                    shared::reference_type(&declarations, self.store, self.fields)?
+                } else {
+                    element(&declarations, self.store.definitions())?
+                };
                 let local = self.mutable.len();
                 self.mutable.insert(id, (local, t));
                 initializers.push(Initializer::parse(
@@ -260,6 +266,13 @@ impl Builder<'_> {
                         | Step::Cast(..)
                         | Step::Construct { .. }
                         | Step::Project(..)
+                        | Step::Call(
+                            Operation {
+                                method: Method::Null | Method::IsNull | Method::SameRef,
+                                ..
+                            },
+                            _
+                        )
                 )
             }) {
                 return Err(impure_initializer(at));

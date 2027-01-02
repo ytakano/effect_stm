@@ -37,6 +37,8 @@ mod observe;
 mod replay;
 #[path = "opacity/shared.rs"]
 mod shared;
+#[path = "opacity/shared_nodes.rs"]
+mod shared_nodes;
 #[path = "opacity/ss_hints.rs"]
 mod ss_hints;
 
@@ -710,7 +712,6 @@ mod pool_races;
 #[path = "opacity/quota_races.rs"]
 mod quota_races;
 
-#[cfg(feature = "model")]
 #[path = "support/fixture.rs"]
 mod fixture;
 

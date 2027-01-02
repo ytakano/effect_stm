@@ -118,6 +118,7 @@ fn convert(e: ReferenceFailure) -> Failure {
         ReferenceFailure::Invalid => Failure::Invalid,
         ReferenceFailure::Empty => Failure::Empty,
         ReferenceFailure::Full => Failure::Full,
+        ReferenceFailure::StillReferenced => Failure::StillReferenced,
         ReferenceFailure::Missing => Failure::Missing,
         ReferenceFailure::Limit => Failure::Limit,
         ReferenceFailure::PoolExhausted => Failure::PoolExhausted,

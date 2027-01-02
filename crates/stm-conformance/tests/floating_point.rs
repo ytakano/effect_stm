@@ -33,11 +33,14 @@ impl Store for Empty {
 }
 
 macro_rules! emit {
+    ([$($defs:tt)*] [$($direct:tt)*] [$($shared:tt)*] $($body:tt)*) => {
+        stm::stm_module! { pub mod direct { $($defs)* $($direct)* $($body)* } }
+        stm::stm_module! { pub mod shared { $($defs)* pub shared { dummy: u32 = 0 } $($shared)* $($body)* } }
+        pub(super) const DIRECT: &str = stringify!(pub mod direct { $($defs)* $($direct)* $($body)* });
+        pub(super) const SHARED: &str = stringify!(pub mod shared { $($defs)* pub shared { dummy: u32 = 0 } $($shared)* $($body)* });
+    };
     ([$($defs:tt)*] $($body:tt)*) => {
-        stm::stm_module! { pub mod direct { $($defs)* $($body)* } }
-        stm::stm_module! { pub mod shared { $($defs)* pub shared { dummy: u32 = 0 } $($body)* } }
-        pub(super) const DIRECT: &str = stringify!(pub mod direct { $($defs)* $($body)* });
-        pub(super) const SHARED: &str = stringify!(pub mod shared { $($defs)* pub shared { dummy: u32 = 0 } $($body)* });
+        emit! { [$($defs)*] [] [] $($body)* }
     };
 }
 

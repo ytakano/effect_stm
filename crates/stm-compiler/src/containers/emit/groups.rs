@@ -163,8 +163,9 @@ impl Analysis {
             let ty = match *step {
                 Step::Call(op, ref args) => {
                     let read = matches!(op.method, Method::Read | Method::ReadField(_));
-                    if matches!(op.method, Method::Write | Method::WriteField(_))
-                        || (self.mode == Mode::Rlar && read)
+                    if matches!(store.fields()[op.field].kind, Kind::Value(..))
+                        && (matches!(op.method, Method::Write | Method::WriteField(_))
+                            || (self.mode == Mode::Rlar && read))
                     {
                         let index = match store.fields()[op.field].kind {
                             Kind::Value(_, Some(_)) => {

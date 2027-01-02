@@ -118,7 +118,22 @@ pub(super) fn emit(
         .transactions
         .iter()
         .any(|t| t.args.contains(&Ty::SymbolId));
-    for (field, decl) in store.fields().iter().zip(m.shared.as_ref().unwrap()) {
+    for (index, (field, decl)) in store
+        .fields()
+        .iter()
+        .zip(m.shared.as_ref().unwrap())
+        .enumerate()
+    {
+        // Roots start at zero. Neither roots nor pools cross the public value ABI.
+        match field.kind {
+            Kind::Root(_) => continue,
+            Kind::Pool(..) => {
+                let pool = nodes::pool(store, index);
+                encode.push(quote!(#pool.initialize(&mut __words);));
+                continue;
+            }
+            _ => {}
+        }
         let name = &decl.name;
         symbols |= matches!(
             field.kind,
