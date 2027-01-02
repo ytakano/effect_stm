@@ -159,3 +159,104 @@ fn exact_budget_for_single_word_access_and_reuse_after_abort() {
     assert_eq!(call.run_metered(&mut cx, policy(change::K)).result, Ok(10));
     assert!(db.into_values().d().eq([[20]]));
 }
+
+mod growth {
+    use super::*;
+    use stm::spi::SegmentedBackend;
+
+    fixture! {
+        pub mod chain {
+            pub shared {
+                #[growable(initial = 24)]
+                d: Deque<u32, 24>,
+                queue: Queue<u32, 1>,
+                #[growable] other: Deque<u32, 2>,
+            }
+            fn value(i: u32) -> u32 { read(d[i]) }
+            pub transaction front(x: u32) -> u32 { d.push_front(x); d.len() }
+            pub transaction back(x: u32) -> u32 { d.push_back(x); d.len() }
+            pub transaction remove() -> u32 { d.pop_front() }
+            pub transaction undo() -> u32 { d.pop_back() }
+            pub transaction inspect(i: u32) -> u32 { value(i) }
+            pub transaction shift(x: u32) -> u32 {
+                let old = d.pop_front();
+                d.push_back(old);
+                write(d[0], x);
+                let next = value(0);
+                d.push_front(d.pop_back());
+                value(1) + next
+            }
+            pub transaction send() -> u32 { d.move_to(queue); d.len() }
+            pub transaction receive() -> u32 {
+                queue.move_to(other);
+                other.move_to(d);
+                value(d.len() - 1)
+            }
+        }
+    }
+
+    fn check<B: SegmentedBackend>() {
+        use chain::*;
+        let builder = Stm::<B>::hosted(stm_host::Host);
+        let bytes = builder.maximum_bytes().unwrap();
+        let db = builder.budget(bytes).new().unwrap();
+        let mut cx = Context::<B>::new();
+        let m = stm_compiler::containers::compile(SOURCE.parse().unwrap()).unwrap();
+        let mut model = Model::new(&m.store);
+        let mut expected = std::collections::VecDeque::new();
+        macro_rules! check {
+            ($op:ident $(, $x:expr)*) => {{
+                let expected = reference(&m, &mut model, stringify!($op), $op::PROGRAM_HASH, &[$(Value::U32($x)),*]);
+                let actual = $op::bind(&db, $($x),*).unwrap().run_metered(&mut cx, policy($op::K)).result;
+                assert_eq!(actual.map(Value::U32), expected, "{}", stringify!($op));
+                actual
+            }}
+        }
+        assert_eq!(check!(inspect, 0), Err(Failure::Stm(Fault::OutOfBounds)));
+        // Fill the first node from both ends so that it later becomes a
+        // full interior node with a nonzero head. Both ends can be partial.
+        for v in 1..=24 {
+            if v <= 3 || v == 9 || v == 10 {
+                expected.push_front(v);
+                assert_eq!(check!(front, v), Ok(v));
+            } else {
+                expected.push_back(v);
+                assert_eq!(check!(back, v), Ok(v));
+            }
+        }
+        assert_eq!(check!(back, 25), Err(Failure::Full));
+        // Repeated moves rotate the directory and force ID reuse.
+        for round in 0..40 {
+            for (i, x) in expected.iter().enumerate() {
+                assert_eq!(check!(inspect, i as u32), Ok(*x));
+            }
+            let x = 100 + round;
+            assert_eq!(check!(shift, x), Ok(2 * x));
+            expected[1] = x;
+            assert_eq!(check!(send), Ok(23));
+            assert_eq!(check!(send), Err(Failure::Full));
+            assert_eq!(check!(receive), Ok(expected[0]));
+            expected.rotate_left(1);
+        }
+        while !expected.is_empty() {
+            if expected.len().is_multiple_of(2) {
+                assert_eq!(check!(remove), Ok(expected.pop_front().unwrap()));
+            } else {
+                assert_eq!(check!(undo), Ok(expected.pop_back().unwrap()));
+            }
+        }
+        assert_eq!(check!(remove), Err(Failure::Empty));
+        assert_eq!(check!(front, 77), Ok(1));
+        assert_eq!(check!(inspect, 0), Ok(77));
+        let image = db.into_values().unwrap();
+        assert!(image.d().eq([77]));
+        assert_eq!(image.other().len(), 0);
+        assert_eq!(image.queue().len(), 0);
+    }
+
+    #[test]
+    fn partial_ends_rotated_middle_and_cross_pool_moves_match_the_model() {
+        check::<SsStm>();
+        check::<Tl2>();
+    }
+}

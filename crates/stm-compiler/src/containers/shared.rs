@@ -333,20 +333,37 @@ pub(super) fn module(
         return Err(input.error("expected a transaction"));
     }
     for (id, function) in &helpers {
-        Builder::compile_function(id.clone(), function, &store, &fields, &helpers)?;
+        let (helper, _) =
+            Builder::compile_function(id.clone(), function, &store, &fields, &helpers)?;
+        store
+            .check_logical(&helper.args, helper.output, &helper.code)
+            .map_err(|error| helper.error(error))?;
     }
-    let mut checked = CheckedModule::new(module, store, Some(declarations));
+    // Every helper call is inlined into its caller's builder. Only public
+    // bodies (including every branch and loop) contribute index requirements.
+    let mut indexed = BTreeSet::new();
+    let mut pending = Vec::with_capacity(public.len());
     for (id, function) in public {
-        checked.push(Builder::compile_function(
-            id,
-            &function,
-            &checked.module.store,
-            &fields,
-            &helpers,
-        )?);
-        checked
-            .parameter_names
-            .push(function.params.into_iter().map(|(name, _)| name).collect());
+        let (tx, indices) = Builder::compile_function(id, &function, &store, &fields, &helpers)?;
+        indexed.extend(indices);
+        let names = function.params.into_iter().map(|(name, _)| name).collect();
+        pending.push((tx, names));
+    }
+    let store = if indexed.is_empty() {
+        store
+    } else {
+        let indexed = indexed.into_iter().collect::<Vec<_>>();
+        Store::shared_indexed(defs, &shapes, &indexed).ok_or_else(|| {
+            Error::new(
+                braces.span.close(),
+                "shared layout with Deque indices exceeds capacity",
+            )
+        })?
+    };
+    let mut checked = CheckedModule::new(module, store, Some(declarations));
+    for (tx, names) in pending {
+        checked.push(tx.verify(&checked.module.store)?);
+        checked.parameter_names.push(names);
     }
     Ok(checked)
 }

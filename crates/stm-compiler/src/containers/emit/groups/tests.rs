@@ -977,3 +977,12 @@ fn recycled_nodes_respect_every_owners_write_boundaries() {
         write(key..key + 5); // copy
     }
 }
+
+#[test]
+fn indexed_deques_disable_groups_for_the_entire_reusable_pool() {
+    let fields = quote!(#[growable] d: Deque<Record, 8>, #[growable] other: List<u64, 4>);
+    let ordinary = node_plan(fields.clone(), quote!(other.push_back(1u64);));
+    assert!(!ordinary.is_empty());
+    let indexed = node_plan(fields, quote!(other.push_back(1u64); write(d[0].x, 1);));
+    assert!(indexed.is_empty());
+}

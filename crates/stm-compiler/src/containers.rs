@@ -11,7 +11,7 @@ use crate::{
 pub(crate) use emit::codec_methods;
 use proc_macro2::{Delimiter, Literal, Span, TokenStream, TokenTree};
 pub use shared::Declaration;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use stm_ir::{
     Definitions, MAX_INSTRUCTIONS, MAX_REGISTERS, MAX_SCALARS, Type, TypeDef, Value, Values,
     containers::{
@@ -49,6 +49,51 @@ pub struct Transaction {
     pub local_words: u32,
     /// Maximum live writes at each or_else entry, in preorder.
     pub branch_writes: Vec<u32>,
+}
+
+// Lowering records only logical operands. Resource bounds and emission
+// metadata depend on the final layout shared by all public transactions.
+struct Lowered {
+    name: Ident,
+    args: Vec<Ty>,
+    output: Ty,
+    code: Vec<Step>,
+}
+
+impl Lowered {
+    fn error(&self, error: VerificationError) -> Error {
+        let id = &self.name;
+        match error {
+            VerificationError::Invalid => Error::new(
+                id.span(),
+                "invalid store transaction or resource bound overflow",
+            ),
+            VerificationError::ArrayTempWords(n) => Error::new(
+                id.span(),
+                format!(
+                    "{id} requires {n} TEMP_WORDS (maximum {MAX_ARRAY_TEMP_WORDS} for array values)"
+                ),
+            ),
+        }
+    }
+
+    fn verify(self, store: &Store) -> Result<(Transaction, Vec<Ty>)> {
+        let verified = store
+            .check_for_emission(&self.args, self.output, &self.code)
+            .map_err(|error| self.error(error))?;
+        Ok((
+            Transaction {
+                name: self.name,
+                args: self.args,
+                output: self.output,
+                code: self.code,
+                bounds: verified.bounds,
+                local_words: verified.local_words,
+                branch_writes: verified.branch_writes,
+            },
+            verified.arithmetic,
+        ))
+    }
 }
 
 // Scan only top-level items, ignoring transactions and type bodies. This
@@ -389,6 +434,7 @@ struct Builder<'a> {
     store: &'a Store,
     helpers: Option<&'a HashMap<Ident, control::Function>>,
     active: Vec<Ident>,
+    indexed: BTreeSet<usize>,
     constants: Vec<ConstantValue>,
     loop_depth: usize,
     can_break: bool,
@@ -428,6 +474,7 @@ impl<'a> Builder<'a> {
         Self {
             helpers,
             active: Vec::new(),
+            indexed: BTreeSet::new(),
             constants: Vec::new(),
             loop_depth: 0,
             can_break: false,
@@ -491,50 +538,25 @@ impl<'a> Builder<'a> {
         braced!(body in input);
         builder.output = output;
         builder.block(&body, 0)?;
-        builder.finish(id, args)
-    }
-
-    fn finish(self, id: Ident, args: Vec<Ty>) -> Result<(Transaction, Vec<Ty>)> {
-        let verified = self
-            .store
-            .check_for_emission(&args, self.output, &self.code)
-            .map_err(|error| match error {
-                VerificationError::Invalid => Error::new(
-                    id.span(),
-                    "invalid store transaction or resource bound overflow",
-                ),
-                VerificationError::ArrayTempWords(n) => Error::new(
-                    id.span(),
-                    format!("{id} requires {n} TEMP_WORDS (maximum {MAX_ARRAY_TEMP_WORDS} for array values)"),
-                ),
-            })?;
-        let bounds = if self.store.shared_layout().is_some() {
-            verified.bounds
-        } else {
-            // An explicit store always includes its pool header.
-            let mut bounds = self.exits;
-            let (prefix, capacity, width) = self.store.layout();
-            let words = prefix + stm_ir::SEGMENTED_HEADER_WORDS + capacity * (width + 3);
-            bounds.reads = bounds.reads.min(words);
-            bounds.writes = bounds.writes.min(words);
-            bounds.temp_words = bounds
-                .temp_words
-                .checked_add(self.register_words)
-                .ok_or_else(|| Error::new(id.span(), "temporary storage overflow"))?;
-            bounds
-        };
-        Ok((
-            Transaction {
-                name: id,
-                args,
-                output: self.output,
-                code: self.code,
-                bounds,
-                local_words: verified.local_words,
-                branch_writes: verified.branch_writes,
-            },
-            verified.arithmetic,
-        ))
+        let (mut tx, arithmetic) = Lowered {
+            name: id,
+            args,
+            output,
+            code: builder.code,
+        }
+        .verify(store)?;
+        // An explicit store always includes its pool header.
+        let mut bounds = builder.exits;
+        let (prefix, capacity, width) = store.layout();
+        let words = prefix + stm_ir::SEGMENTED_HEADER_WORDS + capacity * (width + 3);
+        bounds.reads = bounds.reads.min(words);
+        bounds.writes = bounds.writes.min(words);
+        bounds.temp_words = bounds
+            .temp_words
+            .checked_add(builder.register_words)
+            .ok_or_else(|| Error::new(tx.name.span(), "temporary storage overflow"))?;
+        tx.bounds = bounds;
+        Ok((tx, arithmetic))
     }
 
     fn bind(&mut self, id: Ident, r: usize) -> Result<()> {
@@ -1070,17 +1092,21 @@ impl<'a> Builder<'a> {
         {
             self.expect(*operands.last().unwrap(), target, span)?;
         }
-        let (output, bounds) = self.store.verify(op, &types).ok_or_else(|| {
+        let invalid = || {
             Error::new(
                 span,
                 "invalid container operation, operand types, destination or literal scan bound",
             )
-        })?;
-        if self.helpers.is_none() {
+        };
+        let output = if self.helpers.is_some() {
+            self.store.logical_result(op, &types).ok_or_else(invalid)?
+        } else {
+            let (output, bounds) = self.store.verify(op, &types).ok_or_else(invalid)?;
             self.bounds
                 .append(bounds)
                 .ok_or_else(|| Error::new(span, "container bounds overflow"))?;
-        }
+            output
+        };
         self.push(Step::Call(op, operands), output, span)
     }
 

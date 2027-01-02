@@ -155,6 +155,7 @@ struct Savepoint {
 
 struct Verifier<'a> {
     store: &'a Store,
+    placement: Placement,
     locals: &'a [Local],
     value_locals: Vec<Ty>,
     values: Values,
@@ -259,8 +260,29 @@ impl Store {
         output: Ty,
         code: &[Step],
     ) -> Result<Emission, VerificationError> {
+        self.check(args, output, code, Placement::Final)
+    }
+
+    /// Validate a helper even if it will never be inlined. No index is
+    /// required yet, and no bounds or emission metadata are returned.
+    pub fn check_logical(
+        &self,
+        args: &[Ty],
+        output: Ty,
+        code: &[Step],
+    ) -> Result<(), VerificationError> {
+        self.check(args, output, code, Placement::Logical).map(drop)
+    }
+
+    fn check(
+        &self,
+        args: &[Ty],
+        output: Ty,
+        code: &[Step],
+        placement: Placement,
+    ) -> Result<Emission, VerificationError> {
         let (emission, uses_arrays) = self
-            .analyze(args, output, code)
+            .analyze(args, output, code, placement)
             .ok_or(VerificationError::Invalid)?;
         let words = emission.bounds.temp_words;
         if uses_arrays && words > MAX_ARRAY_TEMP_WORDS {
@@ -269,7 +291,13 @@ impl Store {
         Ok(emission)
     }
 
-    fn analyze(&self, args: &[Ty], output: Ty, code: &[Step]) -> Option<(Emission, bool)> {
+    fn analyze(
+        &self,
+        args: &[Ty],
+        output: Ty,
+        code: &[Step],
+        placement: Placement,
+    ) -> Option<(Emission, bool)> {
         if args.len() > MAX_SCALARS || code.len() > MAX_INSTRUCTIONS {
             return None;
         }
@@ -280,6 +308,7 @@ impl Store {
         };
         let mut v = Verifier {
             store: self,
+            placement,
             locals: &[],
             value_locals: Vec::new(),
             values: Values {
@@ -757,7 +786,9 @@ impl Verifier<'_> {
                             self.reg(id)?
                         };
                     }
-                    let (ty, cost) = self.store.verify(op, &args[..ids.len()])?;
+                    let (ty, cost) =
+                        self.store
+                            .operation(op, &args[..ids.len()], self.placement)?;
                     if let Method::DequeRead { inner, .. } | Method::DequeWrite { inner, .. } =
                         op.method
                     {

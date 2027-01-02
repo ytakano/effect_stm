@@ -166,6 +166,12 @@ pub struct Store {
     shared_layout: Option<SharedLayout>,
 }
 
+#[derive(Clone, Copy)]
+enum Placement {
+    Logical,
+    Final,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
     Read,
@@ -321,14 +327,25 @@ impl Store {
         Some((target, stride, offset))
     }
 
-    /// Check the complete signature before computing any resource bound.
+    /// During lowering, the set of growable deques needing an index is
+    /// unknown. Return just the result type so no preliminary costs escape.
+    pub fn logical_result(&self, op: Operation, args: &[Ty]) -> Option<Ty> {
+        self.operation(op, args, Placement::Logical)
+            .map(|(ty, _)| ty)
+    }
+
+    /// Check the complete signature and physical layout before reporting bounds.
     pub fn verify(&self, op: Operation, args: &[Ty]) -> Option<(Ty, Bounds)> {
+        self.operation(op, args, Placement::Final)
+    }
+
+    fn operation(&self, op: Operation, args: &[Ty], placement: Placement) -> Option<(Ty, Bounds)> {
         use Kind::*;
         use Method::*;
         use Ty::Unit;
         let field = *self.fields.get(op.field)?;
         if let DequeRead { inner, .. } | DequeWrite { inner, .. } = op.method {
-            if op.limit.is_some() || !matches!(field.kind, RingDeque(..)) {
+            if op.limit.is_some() {
                 return None;
             }
             let (target, _, _) = self.deque_target(op)?;
@@ -337,10 +354,22 @@ impl Store {
             } else {
                 &[WORD][..]
             };
+            // Bound management reads and control flow separately. With one
+            // item per node the lookup skips resolving the first node.
+            let (metadata, steps) = match field.kind {
+                RingDeque(..) => (2, 3),
+                VecDeque(_, block) => {
+                    if matches!(placement, Placement::Final) {
+                        field.index_capacity()?;
+                    }
+                    if block == 1 { (6, 4) } else { (14, 12) }
+                }
+                _ => return None,
+            };
             let n = target.words(&self.definitions)?;
             let (output, reads, writes) = match (op.method, args.strip_prefix(indices)?) {
-                (DequeRead { .. }, []) => (target, 2 + n, 0),
-                (DequeWrite { .. }, [value]) if *value == target => (Unit, 2, n),
+                (DequeRead { .. }, []) => (target, metadata + n, 0),
+                (DequeWrite { .. }, [value]) if *value == target => (Unit, metadata, n),
                 _ => return None,
             };
             return Some((
@@ -348,8 +377,7 @@ impl Store {
                 Bounds {
                     reads,
                     writes,
-                    // Call, length, outer bound, ring head and optional inner bound.
-                    ticks: reads + writes + 4 + u32::from(inner),
+                    ticks: reads + writes + steps + 1 + u32::from(inner),
                     // Use the ring's transfer allowance only for the selected value.
                     temp_words: 4 * n + 128,
                 },
@@ -522,12 +550,19 @@ impl Store {
             }
             (List(t) | VecDeque(t, _), _) => {
                 let n = width(t)?;
+                // Creating or releasing a block can touch the index head,
+                // count and one ID. A move charges its pop and push separately.
+                let index = if modifies && field.index_capacity().is_some() {
+                    3
+                } else {
+                    0
+                };
                 // At most four endpoint resolutions plus allocation, free
                 // or owner transfer. Each additional node costs one resolve.
                 (
-                    40 + n + limit * (4 + n),
-                    24 + n + payload,
-                    limit + 32,
+                    40 + n + limit * (4 + n) + index,
+                    24 + n + payload + index,
+                    limit + 32 + index,
                     8 * n + 128,
                 )
             }

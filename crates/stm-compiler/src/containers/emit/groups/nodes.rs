@@ -44,6 +44,11 @@ pub(super) fn writes_data(store: &Store, op: Operation) -> bool {
 
 pub(super) fn infer(store: &Store) -> Option<Vec<usize>> {
     let (_, _, payload) = store.shared_layout()?.growable?;
+    // Any growable field can reuse the same node. The whole-slot partition
+    // below cannot prove complete writes for indexed element projections.
+    if store.fields().iter().any(|f| f.index_capacity().is_some()) {
+        return None;
+    }
     // Tx::state / Tx::resolve use [state, payload..., owner, free link].
     let owner = 1 + payload as usize;
     let mut cuts = vec![false; owner + 2];

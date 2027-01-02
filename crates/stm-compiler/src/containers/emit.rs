@@ -296,13 +296,17 @@ fn container(store: &Store, field: usize) -> TokenStream {
             } else {
                 quote!(Ring)
             };
-            let buffer = t.array_words(store.definitions()).map(|n| {
-                let n = n as usize;
-                quote!(,#n)
-            });
+            let buffer = t.array_words(store.definitions()).map(|n| n as usize);
+            let params = if let Some(index) = field.index_capacity() {
+                let index = index as usize;
+                let buffer = buffer.unwrap_or(64);
+                quote!(,#buffer,#index)
+            } else {
+                buffer.map(|n| quote!(,#n)).unwrap_or_default()
+            };
             let t = value(t);
             let c = c as usize;
-            quote!(__c::#name::<#t,#c #limit #buffer>::new(#base))
+            quote!(__c::#name::<#t,#c #limit #params>::new(#base))
         }
         Kind::List(t) => {
             let t = value(t);

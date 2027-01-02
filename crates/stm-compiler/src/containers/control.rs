@@ -96,7 +96,7 @@ impl<'a> Builder<'a> {
         store: &'a Store,
         fields: &'a HashMap<Ident, usize>,
         helpers: &'a HashMap<Ident, Function>,
-    ) -> Result<(Transaction, Vec<Ty>)> {
+    ) -> Result<(Lowered, BTreeSet<usize>)> {
         let mut builder = Self::new(store, fields, Some(helpers));
         let parse = |builder: &mut Self| {
             builder.output = f.result;
@@ -127,7 +127,13 @@ impl<'a> Builder<'a> {
                 return Err(original);
             }
         }
-        builder.finish(id, f.params.iter().map(|(_, t)| *t).collect())
+        let lowered = Lowered {
+            name: id,
+            args: f.params.iter().map(|(_, t)| *t).collect(),
+            output: f.result,
+            code: builder.code,
+        };
+        Ok((lowered, builder.indexed))
     }
 
     fn leave_scope(&mut self, scope: usize) {
@@ -546,10 +552,7 @@ impl<'a> Builder<'a> {
             }
             Kind::RingDeque(item, capacity) => {
                 if declaration.initial.is_some() {
-                    return Err(Error::new(
-                        id.span(),
-                        "indexing a growable Deque is unsupported",
-                    ));
+                    self.indexed.insert(field);
                 }
                 // A later operand can change the head or length. Keep only
                 // the logical indices until the call runs after all operands.

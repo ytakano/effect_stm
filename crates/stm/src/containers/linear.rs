@@ -396,16 +396,28 @@ impl Chain {
     }
 }
 
-/// A deque of B-element circular blocks in the shared pool. Only the two
-/// outer blocks can be partially full. No operation relocates a live item.
-#[derive(Clone, Copy)]
-pub struct Deque<T, const B: usize, const MAX: u32 = { u32::MAX }, const BUF: usize = 64>(
-    Chain,
-    PhantomData<T>,
-);
+mod index;
 
-impl<T: Codec, const B: usize, const MAX: u32, const BUF: usize> Deque<T, B, MAX, BUF> {
-    pub const HEADER: usize = Chain::HEADER;
+/// A deque of B-element circular blocks in the shared pool. Only the two
+/// outer blocks can be partially full. A nonzero Q reserves a ring of block
+/// IDs for indexed accesses. No operation relocates a live item.
+#[derive(Clone, Copy)]
+pub struct Deque<
+    T,
+    const B: usize,
+    const MAX: u32 = { u32::MAX },
+    const BUF: usize = 64,
+    const Q: usize = 0,
+>(Chain, PhantomData<T>);
+
+impl<T: Codec, const B: usize, const MAX: u32, const BUF: usize, const Q: usize>
+    Deque<T, B, MAX, BUF, Q>
+{
+    pub const HEADER: usize = if Q == 0 {
+        Chain::HEADER
+    } else {
+        (Chain::HEADER + 2).saturating_add(Q)
+    };
     pub const NODE: usize = Chain::LINKS.saturating_add(Ring::<T, B, BUF>::HEADER);
 
     pub const fn new(base: usize) -> Self {
@@ -415,13 +427,29 @@ impl<T: Codec, const B: usize, const MAX: u32, const BUF: usize> Deque<T, B, MAX
     pub fn len<const M: bool>(&self, tx: &mut Tx<'_, impl Attempt, M>) -> Result<u32> {
         if B == 0
             || B > u32::MAX as usize
+            || Self::NODE == usize::MAX
             || Self::NODE > tx.layout.width
             || T::WORDS == 0
             || T::WORDS > BUF
         {
             return Err(Failure::Invalid);
         }
-        self.0.len(tx)
+        if Q != 0
+            && (Q > u32::MAX as usize
+                || Self::HEADER == usize::MAX
+                || self
+                    .0
+                    .base
+                    .checked_add(Self::HEADER)
+                    .is_none_or(|end| end > tx.layout.prefix))
+        {
+            return Err(Failure::Invalid);
+        }
+        let len = self.0.len(tx)?;
+        if Q != 0 && len > MAX {
+            return Err(Failure::Invalid);
+        }
+        Ok(len)
     }
 
     fn block(node: Node) -> Ring<T, B, BUF> {
@@ -458,6 +486,9 @@ impl<T: Codec, const B: usize, const MAX: u32, const BUF: usize> Deque<T, B, MAX
         // Pool allocation clears the ring header, even when reusing a node.
         block.push(tx, end, value)?;
         self.0.extend(tx, node, end)?;
+        if Q != 0 {
+            self.index_push(tx, len, end, node.id)?;
+        }
         tx.write(self.0.base, new_len)
     }
 
@@ -479,6 +510,9 @@ impl<T: Codec, const B: usize, const MAX: u32, const BUF: usize> Deque<T, B, MAX
         if pop {
             tx.tick()?;
             if block.len(tx)? == 0 {
+                if Q != 0 {
+                    self.index_pop(tx, len, end, id)?;
+                }
                 self.0.detach(tx, node)?;
                 tx.free(self.0.base, id)?;
             }
@@ -704,6 +738,7 @@ impl<T: Codec, const MAX: u32> List<T, MAX> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod indexed_deque;
 
     struct Scratch<const N: usize>([u32; N]);
 
