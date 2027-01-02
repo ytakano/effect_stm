@@ -233,7 +233,7 @@ cargo +stable run --locked --release -p stm-conformance --features version64 \
 全予定 ID の順序と件数が一致し、欠落・重複・不一致・除外は0件。別ディレクトリに再集計した
 `paired.csv`、`summary.csv`、`report.md` もバイト単位で一致した。
 標準3方式と7方式の入力20ファイルが一致した。
-[版幅比較](../user/advanced/version_width.md#同じ実行ファイルでの短縮試験)では両幅の入力ファイルを照合し、
+[版幅比較](version_width.md#同じ実行ファイルでの短縮試験)では両幅の入力ファイルを照合し、
 Global Lock を除き処理率と遅延で各80・240・64対、診断で80・64対の計912対を検査した。
 
 ## 独立レビューと修正

@@ -44,7 +44,7 @@
 ## 比較元を保存する
 
 [BENCH の手順](../README.md#証跡の収集と判定)に従い VW4 で通常版と診断版を別々に確認する。
-[両幅の短縮試験](../../docs/user/advanced/version_width.md#同じ実行ファイルでの短縮試験)を行い、実行ファイル、
+[両幅の短縮試験](../../docs/validation/version_width.md#同じ実行ファイルでの短縮試験)を行い、実行ファイル、
 同じディレクトリの `stm-bench.<SHA-256>.g05.json`、証跡ディレクトリ、設定、入力と結果を保存する。
 証跡の絶対パスを維持する。実装比較では生成器やバイナリ自体の差を認めるため、
 幅だけを比較する `version_width.py` と分けている。
@@ -88,7 +88,7 @@ diff results/opt/{pair,replay}/paired.csv
 read (0x202270) を8回呼ぶ。連続添字でも通常のログ探索が残る。read8 の8引数は別名を許す。
 transfer は TL2 で整列・ロック取得・自己ロックの版の照合を含み、NOrec と検証費用が異なる。
 通常の診断版で保持時間を返すのは Global Lock のみ。他方式の単独書込は
-[version_cost](../../docs/user/advanced/version_width.md#時間と上限)で別に測る。
+[version_cost](../../docs/validation/version_width.md#時間と上限)で別に測る。
 
 送金プローブのスタック書込みの観測値は初期化8,224〜69,760バイト、実行312〜480バイト。
 いずれも最大は Multiverse の64ビット型。実行1回で触れた範囲であり最悪時の保証はない。
@@ -210,5 +210,5 @@ p99 の2列は成功時と管理操作でそれぞれ5%を超えて増えた条�
 WM1 の参照先は冒頭のリビジョンの `crates`（Git の木 `4e708b53c61e89857b04880b2540d9f4c119664a`）、
 Cargo.lock の SHA-256 は `cf591b1574eba720ac09019c0d675948827cd0edf30cee64c238120bf4ed3752`、
 保存した通常版・診断版の generator_id は `aea5b32a0e6245c44436986257ad46b55cf7c58129902034faa25c2bb554948d`。
-ビルド条件は [VW4 の手順](../../docs/user/advanced/version_width.md)を使う。
+ビルド条件は [VW4 の手順](../../docs/validation/version_width.md)を使う。
 測定した履歴、バイナリ、G05 の証跡はローカルの `results/opt/` と `results/vw/` に保存した。

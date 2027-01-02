@@ -9,18 +9,23 @@ Optional features add growable containers, condition waiting and request delegat
 
 ## Quick start
 
-Use stable Rust (edition 2024). Clone this repository and create a binary crate
-in a new directory directly under the repository root. Add the following to its
-`Cargo.toml`, keeping its existing `[package]` section.
+Use stable Rust (edition 2024). From the root of a clone, create
+`quickstart/src` with `mkdir -p quickstart/src`. Save this complete file as
+`quickstart/Cargo.toml`. The empty workspace keeps the example independent.
 
 ```toml
+[package]
+name = "quickstart"
+version = "0.1.0"
+edition = "2024"
+
 [workspace]
 
 [dependencies]
 effect-stm = { path = "../crates/effect-stm" }
 ```
 
-Save this as `src/main.rs` and run `cargo +stable run` in the new crate.
+Save this as `quickstart/src/main.rs` and run `cargo +stable run` inside `quickstart`.
 
 ```rust
 use effect_stm::prelude::*;

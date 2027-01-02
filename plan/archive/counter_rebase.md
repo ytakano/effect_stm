@@ -17,7 +17,7 @@ RB4 の[固定長 DCTL・DCOTL](../../crates/stm-backends/README.md#固定長-dc
 RB5 では[固定長6方式の横断検査](../../crates/stm-backends/README.md#固定長の排他保守を横断して検査する)と
 [区画版の保守前後の履歴検査](../../crates/stm-conformance/README.md#区画版の保守を挟んだ検査)を完了した。
 [Issue #9](https://github.com/ytakano/effect_stm/issues/9) で区画版の保守とその前後の履歴検査を6方式に広げた。
-[利用手順と費用の測定例](../../docs/user/advanced/rebase.md)では停止・合流、保守、再開を分けて扱う。
+[利用手順と費用の測定例](../../docs/validation/rebase.md)では停止・合流、保守、再開を分けて扱う。
 以下の例は32ビット版の数値を使う。64ビット版でも方式別の上限を読み替えて全受入条件を検査する。
 
 ## 1. 排他保守の契約

@@ -6,17 +6,23 @@
 
 ## 最小構成
 
-Stable Rust、Edition 2024 を使う。例えばリポジトリ直下に独立した利用クレートを置く場合は
-その `Cargo.toml` に以下を加える。既定の SS-STM を固定容量で使う。アロケータは不要である。
+Stable Rust、Edition 2024 を使う。リポジトリ直下で `mkdir -p quickstart/src` を実行し、
+以下を `quickstart/Cargo.toml` として保存する。`[workspace]` で本体と独立したクレートになる。
+既定の SS-STM を固定容量で使う。アロケータは不要である。
 
 ```toml
+[package]
+name = "quickstart"
+version = "0.1.0"
+edition = "2024"
+
 [workspace]
 
 [dependencies]
 effect-stm = { path = "../crates/effect-stm" }
 ```
 
-次の例を `src/main.rs` に保存して `cargo +stable run` で実行する。
+次の例を `quickstart/src/main.rs` に保存し、`quickstart` で `cargo +stable run` を実行する。
 
 ```rust
 use effect_stm::prelude::*;

@@ -10,9 +10,15 @@ DSL の副作用制限と TIR の命令予算の検査は適用されません�
 
 ## 最小構成
 
-リポジトリ直下に独立した利用クレートを置く場合の `Cargo.toml` の設定です。
+リポジトリ直下に `quickstart/src` を作成し、以下を `quickstart/Cargo.toml` として保存します。
+次の Rust コードを `quickstart/src/main.rs` に置き、`quickstart` で `cargo +stable run` を実行します。
 
 ```toml
+[package]
+name = "quickstart"
+version = "0.1.0"
+edition = "2024"
+
 [workspace]
 
 [dependencies]
@@ -49,7 +55,7 @@ fn main() -> Result<(), Failure> {
 | 必要なこと | 使う API |
 |---|---|
 | 初期値を実行時に渡す | [`with_initial` と `Initial`](../../docs/user/shared.md#送金と実行時初期化) |
-| 試行回数や命令予算を制限する | [`db.worker_with(policy)`](../../docs/user/transactions.md#試行上限の変更と実行結果の確認) |
+| 通常の固定長ストアで試行回数や命令予算を制限する | [`db.worker_with(policy)`](../../docs/user/transactions.md#試行上限の変更と実行結果の確認) |
 | 試行回数や競合理由を調べる | [`bind` と `run` の返すレポート](../../docs/user/transactions.md#試行上限の変更と実行結果の確認) |
 | ワーカーごとに読取・書込ログを拡張する | [`builder().log_growth::<R, W>(limits)`](../../docs/user/advanced/ss_growing_logs.md) |
 | コンテナを動的に拡げる | [`#[growable]` と `new()`](../../docs/user/growth.md#ホストでの拡張と回復) |

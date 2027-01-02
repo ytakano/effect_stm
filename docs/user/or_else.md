@@ -103,6 +103,6 @@ fn main() {
 両枝で消費した命令予算と共有読取は累積する。書込枠は巻き戻した分を再利用できる。
 生成された取引の `K`、`READ_BOUND`、`WRITE_BOUND` と、退避領域を含む `TEMP_WORDS` を確認する。
 既定の `Context<B>` はモジュール内の全取引を実行できる容量を取る。
-固定長・区画版の全7方式で利用できる。外部方式では選択式を使う取引の試行型に
+固定長・区画版の全8方式で利用できる。外部方式では選択式を使う取引の試行型に
 [`BranchWrites`](../../crates/stm-spi/src/attempt_log.rs) が必要になる。
 [仕様と上限の計算](../spec/waiting/README.md)、[検証と測定結果](../validation/or_else.md)も参照。

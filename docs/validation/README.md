@@ -14,7 +14,7 @@
 | コンテナ | [配列の格納](shared_container_arrays.md)、[Deque の添字](shared_deque_index.md)、[ノードの再利用と参照](shared_node_references.md) |
 | 待機・通知 | [条件待ち](retry.md)、[代替分岐の復元](or_else.md)、[選択的起床](selective_wakeup.md) |
 | SS-STM | [ログ拡張の検査](ss_growing_logs.md)、[固定容量との短縮比較](ss_growing_logs_bench.md)、[委譲の比較](../../bench/ss-stm/README.md) |
-| 版管理 | [枯渇と回復](../../bench/exhaustion/README.md)、[版幅と型サイズ](../user/advanced/version_width.md) |
+| 版管理 | [枯渇と回復](../../bench/exhaustion/README.md)、[版幅と型サイズ](version_width.md)、[排他保守の測定](rebase.md) |
 | 区画・Pool | [区画の回復](d5a_recovery.md)、[固定長との比較](d5a_wm3a.md)、[Pool の測定準備](pool_evaluation.md) |
 | 評価基盤 | [一括更新](controlled.md)、[保存と復旧](evaluation_storage.md)、[資源計測](resources.md) |
 

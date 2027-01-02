@@ -22,7 +22,7 @@
 `all-backends` で全方式を選べる。通常の計測では診断用の型を使わない。
 版管理語の幅 b は既定で64ビット。[32ビット版を明示的に選ぶ](#版幅を型で選ぶ)こともできる。
 [版幅の選択](../../docs/user/advanced/version_width.md)と
-[実際の配置](../../docs/user/advanced/version_width.md#vw3-の資源記録)も参照。
+[実際の配置](../../docs/validation/version_width.md#vw3-の資源記録)も参照。
 以下の例は `stm`、`stm-workloads` と、各方式の feature を有効にした `stm-backends` を使用する。
 `stm-workloads` の標準の `bank` と `loops` は1,024セルを持つ。`explicit-layout` は不要。
 最初の例では `dctl-bounded` を使い、作業領域を切り替えた後の再試行を確認する。

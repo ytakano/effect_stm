@@ -131,7 +131,7 @@ ID 発行済みで必要な容量を持つ `Manager` で、同じ実体の `publ
 
 ## 5. 資源と性能評価
 
-[既存の測定](../../docs/user/advanced/version_width.md)では x86_64 Linux の通常型 `DctlWide`・`DcotlWide`
+[既存の測定](../../docs/validation/version_width.md)では x86_64 Linux の通常型 `DctlWide`・`DcotlWide`
 （版64ビット、ID 32ビット）は、1セル24、`Store<1024>` 24,584、`Scratch<16,8>` 792、
 `Tx<1024,16,8>` 32バイトだった。同じ環境で `repr(C)` の値・版・書き手の順を保つと、
 オフセット16の書き手が末尾の空き4バイトを使うため、ID 拡張後もセルとストアは同じ大きさと見込む。

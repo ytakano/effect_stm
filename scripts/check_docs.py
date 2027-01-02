@@ -42,13 +42,14 @@ def parse(path):
                 suffix += 1
                 name = f"{base}-{suffix}"
             anchors.add(name)
-        anchors.update(re.findall(r'<(?:a|section|h[1-6])\s+(?:name|id)="([^"]+)"', line))
+        line = re.sub(r"`[^`]*`", "", line)
+        anchors.update(re.findall(r'<[\w-]+\s+[^>]*?\b(?:name|id)="([^"]+)"', line))
         for match in LINK.finditer(line):
             links.append((number, match[1] or match[2]))
     return anchors, links
 
 
-def check(files):
+def check(files, root=ROOT):
     documents = {p: parse(p) for p in files if p.suffix in (".md", ".html")}
     edges = defaultdict(set)
     errors = []
@@ -59,7 +60,7 @@ def check(files):
             if url.scheme or url.netloc:
                 continue
             target = (source.parent / unquote(url.path)).resolve() if url.path else source
-            location = f"{source.relative_to(ROOT)}:{number}"
+            location = f"{source.relative_to(root)}:{number}"
             if target in directories:
                 if target / "README.md" not in documents:
                     continue
@@ -67,19 +68,21 @@ def check(files):
             if target not in files:
                 errors.append(f"{location}: missing target {href}")
             elif target in documents:
-                edges[source].add(target)
+                # Historical plans cannot be the only index for current guides.
+                if not source.is_relative_to(root / "plan") or target.is_relative_to(root / "plan"):
+                    edges[source].add(target)
                 if url.fragment and unquote(url.fragment) not in documents[target][0]:
                     errors.append(f"{location}: missing anchor {href}")
     reached = set()
-    pending = [ROOT / "README.md"]
+    pending = [root / "README.md"]
     while pending:
         page = pending.pop()
         if page not in reached:
             reached.add(page)
             pending.extend(edges[page])
     for path in sorted(documents.keys() - reached):
-        if not path.is_relative_to(ROOT / ".codex"):
-            errors.append(f"{path.relative_to(ROOT)}: unreachable from README.md")
+        if not path.is_relative_to(root / ".codex"):
+            errors.append(f"{path.relative_to(root)}: unreachable from README.md")
     return errors
 
 
