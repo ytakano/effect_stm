@@ -18,6 +18,13 @@ _start:
     b .Lclear
 .Lready:
 #ifdef PROBES
+    // No stack access precedes this fill.
+    ldr x0, =__boot_stack_bottom
+    ldr x1, =0xa55a5aa5a55a5aa5
+1:  stp x1, x1, [x0], #16
+    cmp sp, x0
+    b.hi 1b
+
     // Publish the initialized image before PSCI CPU_ON via QEMU's HVC
     // conduit. Only the boot CPU configures and receives interrupts.
     dsb sy
@@ -75,6 +82,24 @@ _start:
     bl .Lsetup_cpu
     bl secondary_main
     b .Lpark
+
+// Sample after stopping the timer, from the low task. Count changed
+// words from the deepest write to the top, including IRQ frames. Holes
+// below the last write and values matching the paint can hide usage.
+// The high and secondary stacks are separate and are not measured.
+.global stack_used
+stack_used:
+    ldr x0, =__boot_stack_bottom
+    ldr x1, =__boot_stack
+    ldr w2, =0xa55a5aa5
+1:  ldr w3, [x0]
+    cmp w3, w2
+    b.ne 2f
+    add x0, x0, #4
+    cmp x0, x1
+    b.lo 1b
+2:  sub x0, x1, x0
+    ret
 
 .equ GICD, 0x08000000
 .equ GICC, 0x08010000
