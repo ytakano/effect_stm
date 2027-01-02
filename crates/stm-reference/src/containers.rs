@@ -896,6 +896,8 @@ impl<'a> Model<'a> {
             .iter()
             .any(|f| matches!(f, Field::Values(v) if v.is_empty()))
             || signature.len() != inputs.len()
+            || (self.schema.shared_layout().is_none()
+                && signature.iter().any(|ty| matches!(ty, Ty::Array(..))))
             || !signature
                 .iter()
                 .zip(inputs)

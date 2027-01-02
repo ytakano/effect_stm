@@ -42,6 +42,30 @@ fn word(n: u32) -> Step {
 }
 
 #[test]
+fn array_arguments_require_shared_and_match_the_entire_signature() {
+    let explicit = Store::new(Definitions::default(), &[Kind::Var], 0).unwrap();
+    let shared = Store::shared(
+        Definitions::default(),
+        &[field(Kind::RingQueue(WORD, 1), 1, None)],
+    )
+    .unwrap();
+    let args = [Ty::Array(Type::U32, 2)];
+    let code = [Param(0), Return(0)];
+    let input = Value::Array(vec![U32(2), U32(3)]);
+    let run = |store, arg| Model::new(store).run(&args, &code, &[arg]);
+    assert_eq!(run(&explicit, input.clone()), Err(Failure::Invalid));
+    assert_eq!(
+        run(&shared, Value::Array(vec![U32(1)])),
+        Err(Failure::Invalid)
+    );
+    assert_eq!(
+        run(&shared, Value::Array(vec![U32(1), Bool(true)])),
+        Err(Failure::Invalid)
+    );
+    assert_eq!(run(&shared, input.clone()), Ok(input));
+}
+
+#[test]
 fn typed_initialization_whole_and_projected_aliases_and_enum_return() {
     let defs = Definitions::new(vec![
         TypeDef::Struct(StructDef {
