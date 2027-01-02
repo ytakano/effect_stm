@@ -37,6 +37,8 @@ mod observe;
 mod replay;
 #[path = "opacity/shared.rs"]
 mod shared;
+#[path = "opacity/shared_nodes.rs"]
+mod shared_nodes;
 #[path = "opacity/ss_hints.rs"]
 mod ss_hints;
 
