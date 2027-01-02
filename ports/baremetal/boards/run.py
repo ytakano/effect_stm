@@ -163,7 +163,7 @@ def main():
         width = args.width or (32 if board == "m55" else 64)
         if args.probes:
             image = build(board, width, ["probes"])
-            check(board, image, 0x3ff, True)
+            check(board, image, 0x7ff, True)
             continue
         features = [args.backend] if args.backend else BACKENDS
         for selected in ([[b] for b in features] if args.single else [features]):

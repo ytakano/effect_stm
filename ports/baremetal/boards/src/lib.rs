@@ -2,6 +2,8 @@
 #![no_std]
 #[cfg(feature = "probes")]
 mod probes;
+#[cfg(feature = "probes")]
+mod tasks;
 
 use effect_stm::{Backend, Fault, Policy, backends::*, containers::Failure};
 #[cfg(any(feature = "dctl", feature = "dcotl"))]

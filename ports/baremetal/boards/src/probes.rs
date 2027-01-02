@@ -11,13 +11,13 @@ unsafe extern "C" {
     fn irq_mask() -> u32;
     fn irq_restore(masked: u32);
     fn irq_masked() -> u32;
-    fn trigger_irq();
+    pub(super) fn trigger_irq();
     fn ticks_start();
     fn ticks_stop();
     fn stack_used() -> u32;
 }
 
-struct Boot;
+pub(super) struct Boot;
 
 impl CpuLocal for Boot {
     fn local() -> &'static LocalState {
@@ -38,14 +38,14 @@ impl IrqPort for Boot {
     }
 }
 
-type Mask = MaskLocalIrq<Boot>;
+pub(super) type Mask = MaskLocalIrq<Boot>;
 
-fn masked() -> bool {
+pub(super) fn masked() -> bool {
     // SAFETY: Read-only access to the current CPU's interrupt mask.
     unsafe { irq_masked() != 0 }
 }
 
-static REQUESTS: AtomicU32 = AtomicU32::new(0);
+pub(super) static REQUESTS: AtomicU32 = AtomicU32::new(0);
 
 // SAFETY: Startup references only these fixed ABI symbols. QMP reads the
 // counters and interrupted PCs from RAM after the completion marker.
@@ -63,15 +63,6 @@ extern "C" fn on_tick(pc: usize) {
         PROBE_INFO[0].store(index as u32 + 1, SeqCst);
     }
 }
-
-#[unsafe(no_mangle)]
-extern "C" fn on_request() -> u32 {
-    REQUESTS.fetch_add(1, SeqCst);
-    0
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn high_task() {}
 
 #[cfg(not(target_arch = "arm"))]
 #[unsafe(no_mangle)]
@@ -114,7 +105,8 @@ fn sample() -> bool {
 }
 
 pub(super) fn run() -> u32 {
-    let flags = u32::from(nested()) | u32::from(sample()) << 1;
+    let flags =
+        u32::from(nested()) | u32::from(sample()) << 1 | u32::from(super::tasks::run()) << 2;
     // SAFETY: The startup code painted the low stack before any calls.
     PROBE_INFO[1].store(unsafe { stack_used() }, SeqCst);
     flags
