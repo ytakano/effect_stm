@@ -106,13 +106,25 @@ impl<C: LocalControl, B: Controllable<C> + Rebase> Rebase for Controlled<B, C> {
 // The original Tx uses () even when the port guard has no niche. No
 // discriminant, branch or new Send restriction is needed in this case.
 // A controlled Tx drops its fields after Tx::drop has released all locks.
-#[cfg(any(feature = "ss-stm", feature = "tl2-bounded", feature = "norec-bounded"))]
+#[cfg(any(
+    feature = "ss-stm",
+    feature = "tl2-bounded",
+    feature = "norec-bounded",
+    feature = "dctl-bounded",
+    feature = "dcotl-bounded",
+    feature = "global-try",
+    feature = "multiverse-bounded"
+))]
 mod region {
     use super::LocalControl;
     pub trait Region: Default {
         fn enter(&mut self);
 
-        #[cfg(feature = "norec-bounded")]
+        #[cfg(any(
+            feature = "norec-bounded",
+            feature = "dctl-bounded",
+            feature = "dcotl-bounded"
+        ))]
         #[inline]
         fn leave(&mut self) {
             *self = Self::default();
@@ -140,12 +152,28 @@ mod region {
         }
     }
 }
-#[cfg(any(feature = "ss-stm", feature = "tl2-bounded", feature = "norec-bounded"))]
+#[cfg(any(
+    feature = "ss-stm",
+    feature = "tl2-bounded",
+    feature = "norec-bounded",
+    feature = "dctl-bounded",
+    feature = "dcotl-bounded",
+    feature = "global-try",
+    feature = "multiverse-bounded"
+))]
 pub use region::{Held, Region};
 
 #[cfg(all(
     test,
-    any(feature = "ss-stm", feature = "tl2-bounded", feature = "norec-bounded")
+    any(
+        feature = "ss-stm",
+        feature = "tl2-bounded",
+        feature = "norec-bounded",
+        feature = "dctl-bounded",
+        feature = "dcotl-bounded",
+        feature = "global-try",
+        feature = "multiverse-bounded"
+    )
 ))]
 pub(crate) mod tests {
     extern crate std;

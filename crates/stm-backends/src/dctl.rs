@@ -4,6 +4,7 @@
 //! original reads still held at that instant. Only conflicts tick the clock.
 
 use super::version::{self, AtomicVersion, Version};
+use crate::controlled::{Controllable, Held, Region};
 use crate::layout::{Destinations, Layout, Segments};
 use crate::{
     atomic::{self, Native, Observer},
@@ -116,7 +117,9 @@ pub struct Tx<
     D,
     const OVERWRITE: bool,
     L: Layout<Cell> = (),
+    G: Region = (),
 > {
+    control: G,
     layout: L,
     store: &'a Store<N>,
     scratch: &'a mut Scratch<R, W, D>,
@@ -178,18 +181,20 @@ impl<const N: usize> Store<N> {
         D: Diagnostics,
         const OVERWRITE: bool,
         L: Layout<Cell>,
+        G: Region,
     >(
         &'a self,
         scratch: &'a mut Scratch<R, W, D>,
         next: &AtomicWriter,
         layout: L,
-    ) -> Result<Tx<'a, N, R, W, H, D, OVERWRITE, L>, Fault> {
+    ) -> Result<Tx<'a, N, R, W, H, D, OVERWRITE, L, G>, Fault> {
         scratch.log.reset();
         if scratch.me == 0 {
             scratch.me = allocate::<H>(issuer::<H>(next), &mut scratch.counts)
                 .map_err(|fault| self.failure::<H>(fault, &mut scratch.counts))?;
         }
         Ok(Tx {
+            control: G::default(),
             layout,
             store: self,
             scratch,
@@ -257,6 +262,20 @@ impl<H: Observer, D: Diagnostics, const OVERWRITE: bool> Backend for Bounded<H, 
         store: &'a Store<N>,
         scratch: &'a mut Scratch<R, W, D>,
     ) -> Result<Self::Tx<'a, N, R, W>, Fault> {
+        store.begin(scratch, &NEXT_ID, ())
+    }
+}
+
+impl<C: stm_spi::LocalControl, H: Observer, D: Diagnostics, const OVERWRITE: bool> Controllable<C>
+    for Bounded<H, D, OVERWRITE>
+{
+    type ControlledTx<'a, const N: usize, const R: usize, const W: usize> =
+        Tx<'a, N, R, W, H, D, OVERWRITE, (), Held<C>>;
+
+    fn begin_controlled<'a, const N: usize, const R: usize, const W: usize>(
+        store: &'a Self::Store<N>,
+        scratch: &'a mut Self::Scratch<R, W>,
+    ) -> Result<Self::ControlledTx<'a, N, R, W>, Fault> {
         store.begin(scratch, &NEXT_ID, ())
     }
 }
@@ -395,7 +414,8 @@ impl<
     D,
     const OVERWRITE: bool,
     L: Layout<Cell>,
-> Tx<'_, N, R, W, H, D, OVERWRITE, L>
+    G: Region,
+> Tx<'_, N, R, W, H, D, OVERWRITE, L, G>
 {
     fn rollback(&mut self) {
         for entry in self.scratch.log.writes().iter().take(self.acquired) {
@@ -419,7 +439,8 @@ impl<
     D,
     const OVERWRITE: bool,
     L: Layout<Cell>,
-> Drop for Tx<'_, N, R, W, H, D, OVERWRITE, L>
+    G: Region,
+> Drop for Tx<'_, N, R, W, H, D, OVERWRITE, L, G>
 {
     fn drop(&mut self) {
         self.rollback();
@@ -434,11 +455,14 @@ impl<
     D: Diagnostics,
     const OVERWRITE: bool,
     L: Layout<Cell>,
-> Tx<'_, N, R, W, H, D, OVERWRITE, L>
+    G: Region,
+> Tx<'_, N, R, W, H, D, OVERWRITE, L, G>
 {
     fn prepare(&mut self) -> Result<Version, Fault> {
         let Scratch { log, me, counts } = &mut *self.scratch;
-        for (slot, saved) in log.sorted_write_metadata() {
+        let writes = log.sorted_write_metadata();
+        self.control.enter();
+        for (slot, saved) in writes {
             let cell = self.layout.get(&self.store.cells, slot)?;
             let owner = cell.owner(*me);
             let writer = owner.load::<H>();
@@ -555,8 +579,8 @@ impl<
 }
 
 impl_log_access!(
-    Tx<'_, N, R, W, H, D, OVERWRITE, L>,
-    H: Observer, D: Diagnostics, const OVERWRITE: bool, L: Layout<Cell>
+    Tx<'_, N, R, W, H, D, OVERWRITE, L, G>,
+    G: Region, H: Observer, D: Diagnostics, const OVERWRITE: bool, L: Layout<Cell>
 );
 
 impl<
@@ -567,7 +591,8 @@ impl<
     D: Diagnostics,
     const OVERWRITE: bool,
     L: Layout<Cell>,
-> Attempt for Tx<'_, N, R, W, H, D, OVERWRITE, L>
+    G: Region,
+> Attempt for Tx<'_, N, R, W, H, D, OVERWRITE, L, G>
 {
     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
         self.read_shared(slot)
@@ -586,6 +611,7 @@ impl<
         }
         if let Err(fault) = self.prepare().and_then(|version| self.publish(version)) {
             self.rollback();
+            self.control.leave();
             return Err(self.store.failure::<H>(fault, &mut self.scratch.counts));
         }
         self.acquired = 0;
