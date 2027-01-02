@@ -3,6 +3,7 @@
 | 目的 | 入口 |
 |---|---|
 | ライブラリを開発する | [開発ガイド](developer/README.md)で対象クレート、守るべき性質、変更別の検査を選ぶ |
+| 実装が守る契約を確認する | [現行仕様](spec/README.md)で DSL、並行制御、SPI、待機と委譲の各規則を調べる |
 | 適合性や並行履歴を調べる | [試験と反例の再生](../crates/stm-conformance/README.md)、[履歴の縮小](../crates/stm-conformance/trim_history.md) |
 | 別の環境で動かす | [ベアメタル](../ports/baremetal/README.md)、[ボード別の設定](../ports/baremetal/boards/README.md)、[Awkernel](../ports/awkernel/README.md) |
 

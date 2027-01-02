@@ -1,6 +1,6 @@
 # EffectSTM の開発ガイド
 
-[総合索引](../README.md)
+[総合索引](../README.md) · [現行仕様](../spec/README.md)
 
 変更対象の仕様と、下表の作業に対応する実装を一緒に読む。作業を始める前に、変える挙動、維持する契約、影響する利用側と検査を決める。エージェントの作業分担とレビュー手順は [AGENTS.md](../../AGENTS.md) に従う。
 
@@ -16,3 +16,14 @@
 | 仕様や例を更新する | [文書の保守](documentation.md) | 正本、参照元、リンクと実行例の検査 |
 
 計測条件や結果の検査は [ベンチマークの手引き](../../bench/README.md)、履歴の再生は [並行実行の検査](../../crates/stm-conformance/README.md) を参照する。
+
+## 変更箇所から契約と試験を引く
+
+| 対象 | 仕様 | 実装 | 回帰試験 |
+|---|---|---|---|
+| 生成コード | [DSL](../spec/dsl/README.md) | [コンパイラ](../../crates/stm-compiler/src) | [参照実行との照合](../../crates/stm-conformance/tests/differential.rs) |
+| 取引と再試行 | [共通規則](../spec/transactions.md) | [ランタイム](../../crates/stm/src) | [共通試験](../../crates/stm-conformance/tests/common.rs) |
+| ロック・ログ | [SPI](../spec/spi.md)、[整合性](../spec/memory_model.md)、[各方式](../spec/backends/README.md) | [バックエンド](../../crates/stm-backends/src) | [履歴](../../crates/stm-conformance/tests/opacity.rs)、[弱メモリ](../../verification/weak-memory/README.md) |
+| 共有状態・区画 | [コンテナ](../spec/containers/README.md) | [生成器](../../crates/stm-compiler/src/containers)、[区画管理](../../crates/stm-alloc/src) | [区画回収](../../crates/stm-conformance/trim_history.md) |
+| 待機と通知 | [分岐と再投入](../spec/waiting/README.md) | [待機登録](../../crates/stm/src/wait.rs) | [条件待ち](../../crates/stm-conformance/tests/retry.rs)、[代替分岐](../../crates/stm-conformance/tests/or_else.rs) |
+| 要求委譲 | [実行権と返信](../spec/delegation/README.md) | [委譲ランタイム](../../crates/stm-delegation/src) | [非同期委譲](../../crates/stm-conformance/tests/async_delegation.rs) |
