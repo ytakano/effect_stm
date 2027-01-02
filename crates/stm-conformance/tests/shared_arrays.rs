@@ -187,3 +187,6 @@ mod construction {
         assert_eq!(values.src().len() + values.dst().len(), 0);
     }
 }
+
+#[path = "shared_arrays/local.rs"]
+mod local;
