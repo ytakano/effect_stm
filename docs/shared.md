@@ -193,7 +193,7 @@ fn main() -> Result<(), Failure> {
 - 値は `u8`、`i8`、`u16`、`i16`、`u32`、`i32`、`u64`、`i64`、`f32`、`f64`、`bool`、モジュール内の参照を含まない構造体・列挙型と、その固定長配列を使える。
   初期値は型の合う定数、構築式、配列リテラル、`[value; N]` を受け付ける。長さ1の配列にも添字が要る。
 - 一つでも値の `=` を省くと `new`、`Stm::new`、`Initial::default` は生成されない。
-  `with_initial` にコンテナ以外の全フィールドを渡す。初期値の検査と符号化は構築時に一度だけ行う。
+  `with_initial` に通常の共有値と配列をすべて渡す。初期値の検査と符号化は構築時に一度だけ行う。
 - 整数定数、検査に成功する定数演算・型変換、構築した構造体のフィールド、分岐のない補助関数の戻り値から
   範囲外と分かる添字はコンパイルエラーになる。入力や共有値、制御フローに依存する添字はその式の実行時に検査する。
   `write(rows[i].amount, n)` 後の `read(rows[i])` には新しい金額が見える。全体を書いて個別フィールドを読んでも同様である。
@@ -212,7 +212,7 @@ fn main() -> Result<(), Failure> {
 
 取引の先頭に `local { 名前: 型 = 初期値, ... }` を置く。各変数は1試行の間だけ有効で、
 ループの前後でも条件分岐の中でも更新できる。整数8型、`bool`、`f32`、`f64` と
-参照を含まない構造体・列挙型を使える。初期値には引数、定数、検査付きの演算・変換・構築式を使う。
+参照を含まない構造体・列挙型のほか、[共有ノードの参照](#共有ノードの確保と解放)を使える。初期値には引数、定数、検査付きの演算・変換・構築式を使う。
 共有読取りや補助関数による更新は本体の該当位置で代入する。初期化式から他の可変変数を参照できない。
 補助関数の値変数は呼出しごとに初期化する。変数の読書き自体は共有ログを消費しない。
 
@@ -447,6 +447,74 @@ fn main() -> Result<(), Failure> {
 木のキーには `K: Codec + Ord` を明記する。Map の値は `V: Codec` のままでよい。
 浮動小数点数は列の要素、Map の値に使える。`List.contains` で NaN は自身にも一致しない。
 比較関数を取引に渡す API は設けていない。[検証と資源の記録](comparison_validation.md)も参照。
+
+## 共有ノードの確保と解放
+
+`Pool<Node, 4>` に最大4個のノードを置き、`head` を先頭への共有ルートにする。
+`pop` では次のノードをルートにしてから、元の先頭を解放する。
+元の先頭から次への辺は `free` が取り除く。
+
+```rust
+use effect_stm::prelude::*;
+
+stm_module! {
+    pub mod chain {
+        pub struct Node { value: u32, next: Ref<Node> }
+        pub shared { nodes: Pool<Node, 4>, head: Ref<nodes> }
+
+        pub transaction push(value: u32) -> bool {
+            let r = alloc(nodes);
+            write(nodes[r], Node { value, next: read(head) });
+            write(head, r);
+            true
+        }
+
+        pub transaction pop() -> u32 {
+            let r = read(head);
+            if is_null(r) { retry(); }
+            let item = read(nodes[r]);
+            write(head, item.next);
+            free(nodes, r);
+            item.value
+        }
+    }
+}
+
+fn main() -> Result<(), Failure> {
+    let db = chain::new()?;
+    let mut worker = db.worker();
+    worker.push(7)?;
+    worker.push(42)?;
+    assert_eq!(worker.pop()?, 42);
+    assert_eq!(worker.pop()?, 7);
+    assert_eq!(worker.pop(), Err(Failure::Stm(Fault::WouldBlock)));
+    Ok(())
+}
+```
+
+- ノード型のフィールドにはスカラーと自己型を指す `Ref<Node>` を使える。
+  `nodes[r].next` と `head` の型は `Ref<nodes>`。同じ型の別の Pool とは参照を交換できない。
+  `read(nodes[r].value)` や `write(nodes[r].next, null(nodes))` で個別の欄にもアクセスできる。
+- Pool は空、ルートは空参照で始まる。初期値と `#[growable]` は指定できない。
+  `alloc` は全欄をゼロにして新しい世代の参照を返す。満杯なら `Failure::Full` になる。
+  `Initial` と `into_values()` の結果には Pool もルートも含まれない。必要な値は取引で読み出す。
+- 参照は `let`、`local { cursor: Ref<nodes> = null(nodes) }`、補助関数の引数と戻り値に使える。
+  公開取引の入出力や既存のコンテナには、参照や参照を含むノードを渡せない。
+  `is_null(r)` は空か、`same_ref(r, s)` は番号と世代が同じかを調べる。どちらも生存確認には使えない。
+  解放済みの参照を格納・逆参照した場合や、空参照を逆参照・解放した場合は `Fault::InvalidRef` になる。
+
+**解放する前に、そのノードに向かう辺をすべて外す。** ルートと全生存ノードの参照欄を1本ずつ数える。
+`let` などのローカル参照は数えない。1本でも残ると `Failure::StillReferenced` になり、
+その取引で既に外した辺も元に戻る。この失敗で自動再試行や待機は行わない。
+
+例えば `head → A → B → A` だけがあるときは、A と B をローカル変数に保存し、
+`write(nodes[b].next, null(nodes))`、`write(head, null(nodes))`、`free(nodes, a)`、
+`free(nodes, b)` の順に実行できる。自己ループも先に外す。
+入辺が0になっても自動回収しない。到達不能なノードは容量を占め続け、その出辺も数え続ける。
+**最後の参照を失う前に、同じ取引で解放する。**
+
+[二つの始点から同じ終点を指す例](../crates/stm-workloads/src/shared_graph.rs)と
+[資源・競合の検証記録](shared_node_references_validation.md)も参照。
 
 ## コンテナを組み合わせる
 
@@ -821,6 +889,7 @@ assert_eq!((run.user.result, run.user.role), (Ok(1), Role::Solo));
 |---|---|
 | `Empty`、`Missing`、`Limit` | 空からの取出し、対象なし、走査上限。データや探索条件を確認する |
 | `Full` | 各宣言の上限に達した。取り出して空きを作るか宣言容量を再検討する |
+| `StillReferenced` | 解放対象に向かう辺が残っている。ルートと参照欄を確認する |
 | `PoolExhausted` | 公開済みノードの不足。拡張可能な場合は `shortage` と追加上限を確認する |
 | `Stm(Fault::WouldBlock)` | 通常の `run` で `retry()` または偽の `check` が取引全体の終了理由になった。待機対応ストアの受付停止中にも0試行で返る |
 | `Stm(Fault::Aborted(code))` | 明示中止。アプリケーションのコードを確認する |
@@ -872,7 +941,9 @@ assert_eq!((run.user.result, run.user.role), (Ok(1), Role::Solo));
 | `with_layout` と領域ハンドル | `new` または `with_initial`、`bind(&db, 入力…)` |
 | `Context<B,R,W>` | 通常は `Context<B>`。計測や境界試験では明記可能 |
 
-Arena の参照や世代付き Pool、管理方式の比較には [明示レイアウト](typed_layout.md)を使う。
+`Failure` を網羅する `match` には `Failure::StillReferenced` の処理を追加する。
+`pub shared` の `Pool<T, L>` では入辺が残るノードを解放できない。
+Arena の参照、従来の `Pool<L, T>` や管理方式の比較には [明示レイアウト](typed_layout.md)を使う。
 `stm` で `macros` と `explicit-layout` を有効にする。旧ワークロードは
 `stm-workloads/explicit-layout` を有効にして `stm_workloads::explicit` から読み込む。
 二つの API は別々のモジュールで併用できる。Cargo で feature が統合されるため、標準だけの構成も独立に検査する。
