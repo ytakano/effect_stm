@@ -21,6 +21,17 @@ const POLLS: usize = 4;
 
 /// Up to 32 active attempts per store. Each new attempt starts unranked.
 /// Bounded waiting and fresh priority on retry provide no starvation bound.
+/// Choose [`TwoPlsfNoWait`] to enable local control.
+///
+/// ```compile_fail,E0277
+/// use stm_backends::{Controlled, NoControl};
+/// # #[cfg(feature = "version32")]
+/// # use stm_backends::TwoPlsf32 as TwoPlsf;
+/// # #[cfg(not(feature = "version32"))]
+/// # use stm_backends::TwoPlsf;
+/// fn backend<B: stm_spi::Backend>() {}
+/// backend::<Controlled<TwoPlsf, NoControl>>();
+/// ```
 pub type TwoPlsf = Bounded<Native, ()>;
 
 /// Counts CAS attempts and log/priority entries examined. No read-set

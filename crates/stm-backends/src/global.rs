@@ -11,6 +11,43 @@ use stm_spi::{SegmentGuard, SegmentedBackend};
 /// The holder sees a stable snapshot plus its own buffered writes, so even
 /// aborted attempts need no version checks. Successful attempts serialize
 /// immediately before unlocking, after publishing the entire write set.
+///
+/// With a CPU-local guard, even a freshly started attempt must stay
+/// on the acquiring thread.
+///
+/// ```compile_fail,E0277
+/// use stm_backends::{Controlled, GlobalLock, LocalControl};
+/// use stm_spi::Backend;
+/// struct Port;
+/// struct Guard(core::marker::PhantomData<*mut ()>);
+/// impl LocalControl for Port {
+///     type Guard = Guard;
+///     fn enter() -> Guard { Guard(core::marker::PhantomData) }
+/// }
+/// fn send<T: Send>() {}
+/// send::<<Controlled<GlobalLock, Port> as Backend>::Tx<'static, 1, 1, 1>>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// use stm_backends::{Controlled, GlobalLock, LocalControl};
+/// use stm_spi::Backend;
+/// struct Port;
+/// struct Guard(core::marker::PhantomData<*mut ()>);
+/// impl LocalControl for Port {
+///     type Guard = Guard;
+///     fn enter() -> Guard { Guard(core::marker::PhantomData) }
+/// }
+/// fn share<T: Sync>() {}
+/// share::<<Controlled<GlobalLock, Port> as Backend>::Tx<'static, 1, 1, 1>>();
+/// ```
+///
+/// Control applies only to fixed stores.
+///
+/// ```compile_fail,E0277
+/// use stm_backends::{Controlled, GlobalLock, NoControl};
+/// fn segmented<B: stm_spi::SegmentedBackend>() {}
+/// segmented::<Controlled<GlobalLock, NoControl>>();
+/// ```
 pub struct GlobalLock;
 
 impl GlobalLock {
