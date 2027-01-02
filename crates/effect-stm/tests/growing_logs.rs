@@ -163,3 +163,134 @@ fn a_plain_run_honors_instruction_budget_and_never_grows() {
     assert_eq!(report.result, Err(Failure::Stm(Fault::ReadFull)));
     assert_eq!(db.into_values().a, [0; 258]);
 }
+
+stm_module! {
+    pub mod graph {
+        pub shared { #[growable] items: Deque<u64, 64> }
+        pub transaction push(n: u64) -> u32 { items.push_back(n); items.len() }
+        pub transaction fetch(i: u32) -> u64 { read(items[i]) }
+        pub transaction take_if(i: u32, n: u64) -> u64 {
+            let old = read(items[i]);
+            check(old == n);
+            write(items[i], n + 1u64);
+            old
+        }
+    }
+}
+
+#[test]
+fn segmented_log_growth_and_pool_growth_have_separate_counts() {
+    let db = graph::builder()
+        .log_growth::<0, 0>(limits())
+        .without_version_groups()
+        .build()
+        .unwrap();
+    let mut w = db.worker().unwrap();
+    let first = w.push(5);
+    assert_eq!(first.result.unwrap(), 1);
+    assert_eq!(
+        (
+            first.stats.read_growths,
+            first.stats.write_growths,
+            first.stats.segment_resubmissions
+        ),
+        (1, 1, 1)
+    );
+    assert_eq!(first.stats.attempts, 4);
+    assert_eq!(first.stats.segments_added, 1);
+    assert!(first.stats.management_attempts > 0);
+    assert_eq!(first.stats.management_conflicts, 0);
+    for n in 2..=64 {
+        assert_eq!(w.push(n).result.unwrap(), n as u32);
+    }
+    w.release_log_blocks();
+    let last = w.fetch(63);
+    assert_eq!(last.result.unwrap(), 64);
+    assert_eq!((last.stats.read_growths, last.stats.write_growths), (1, 0));
+    assert_eq!(w.take_if(63, 64).result.unwrap(), 64);
+    assert_eq!(w.fetch(63).result.unwrap(), 65);
+}
+
+#[cfg(feature = "version-groups")]
+#[test]
+fn logical_words_of_one_version_group_use_independent_entries() {
+    let owner = graph::builder()
+        .log_growth::<0, 1>(limits())
+        .version_groups()
+        .build()
+        .unwrap();
+    let mut w = owner.worker().unwrap();
+    w.push(5).result.unwrap();
+    let got = w.take_if(0, 5);
+    assert_eq!(got.result.unwrap(), 5);
+    assert!(got.stats.usage.groups < got.stats.usage.reads);
+    assert_eq!((got.stats.usage.writes, got.stats.usage.locks), (2, 1));
+    assert_eq!(w.fetch(0).result.unwrap(), 6);
+}
+
+// Use the same segmented shape and local update as the #47 graph fixture.
+stm_module! {
+    pub mod sites {
+        pub struct Site { state: u32, peer: u32 }
+        pub shared {
+            #[growable(initial = 4)]
+            blocks: Deque<[Site; 256], 4096>,
+        }
+        pub transaction append(n: u32) -> u32 {
+            blocks.push_back([Site { state: n, peer: n }; 256]);
+            blocks.len()
+        }
+        pub transaction remove() -> u32 { blocks.pop_back(); blocks.len() }
+        pub transaction connect(i: u32, j: u32) -> bool {
+            write(blocks[i / 256][i % 256].peer, j);
+            write(blocks[j / 256][j % 256].peer, i);
+            true
+        }
+        pub transaction scan(i: u32, n: u32) -> u32 {
+            local { sum: u32 = 0 }
+            for offset in 0..bounded(n, 512) {
+                let j = i + offset;
+                sum = sum + read(blocks[j / 256][j % 256].peer);
+            }
+            sum
+        }
+    }
+}
+
+#[test]
+fn graph_worker_crosses_segments_then_reuses_logs_after_trim_and_republication() {
+    use effect_stm::alloc::{Spare, TrimOutcome};
+    let db = sites::builder()
+        .log_growth::<16, 4>(limits())
+        .build()
+        .unwrap();
+    let mut w = db.worker().unwrap();
+    let last = sites::PER_SEGMENT;
+    for i in 0..=last {
+        assert_eq!(w.append(0).result.unwrap(), i + 1);
+    }
+    let boundary = last * 256;
+    w.release_log_blocks();
+    assert!(w.connect(boundary - 1, boundary).result.unwrap());
+    assert_eq!(w.allocated_bytes(), 0);
+    let scan = w.scan(boundary - 256, 512);
+    assert_eq!(scan.result.unwrap(), 2 * boundary - 1);
+    assert!(scan.stats.usage.reads >= 512);
+    assert!(scan.stats.read_blocks >= 2);
+    assert_eq!(w.remove().result.unwrap(), last);
+    let manager = db.store().management();
+    let p = Policy::max_attempts(1)
+        .unwrap()
+        .with_instruction_budget(u32::MAX);
+    let mut trim = manager.trim_manager::<42, 12>(p, 2).unwrap();
+    assert!(matches!(
+        manager.try_trim(&mut trim, Spare::None).result,
+        Ok(TrimOutcome::Removed { id: 1, .. })
+    ));
+    let republished = w.append(3);
+    assert_eq!(republished.result.unwrap(), last + 1);
+    assert_eq!(republished.stats.segments_added, 1);
+    let warm = w.scan(boundary - 256, 512);
+    assert_eq!(warm.result.unwrap(), boundary + 3 * 256);
+    assert_eq!(warm.stats.resubmissions, 0);
+}
