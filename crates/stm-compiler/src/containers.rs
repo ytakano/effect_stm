@@ -1065,6 +1065,11 @@ impl<'a> Builder<'a> {
         ) {
             self.expect(*r, t, span)?;
         }
+        if matches!(op.method, Method::DequeWrite { .. })
+            && let Some((target, _, _)) = self.store.deque_target(op)
+        {
+            self.expect(*operands.last().unwrap(), target, span)?;
+        }
         let (output, bounds) = self.store.verify(op, &types).ok_or_else(|| {
             Error::new(
                 span,

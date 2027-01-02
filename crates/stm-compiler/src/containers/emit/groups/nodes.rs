@@ -16,11 +16,26 @@ pub(super) fn writes_data(store: &Store, op: Operation) -> bool {
     // All containers start empty. A move across pools or between different
     // representations pushes the destination, even for a fixed source.
     let field = match op.method {
-        PushFront | PushBack | Insert => op.field,
+        PushFront | PushBack | Insert | DequeWrite { .. } => op.field,
         MoveTo(dst) if !store.relinks(op.field, dst) => dst,
         Remove if matches!(store.fields()[op.field].kind, Kind::Tree(..)) => op.field,
-        MoveTo(_) | Remove | PopFront | PopBack | Read | Write | ReadField(_) | WriteField(_)
-        | Len | PeekFront | PeekBack | Contains | At | Get | Range | RangeAt => return false,
+        MoveTo(_)
+        | Remove
+        | PopFront
+        | PopBack
+        | Read
+        | Write
+        | ReadField(_)
+        | WriteField(_)
+        | Len
+        | PeekFront
+        | PeekBack
+        | Contains
+        | At
+        | Get
+        | Range
+        | RangeAt
+        | DequeRead { .. } => return false,
     };
     store.fields()[field]
         .shared

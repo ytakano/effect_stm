@@ -172,6 +172,16 @@ pub enum Method {
     Write,
     ReadField(usize),
     WriteField(usize),
+    /// The first argument is a logical position relative to the current front.
+    DequeRead {
+        inner: bool,
+        field: Option<usize>,
+    },
+    /// The value follows the outer and optional inner indices.
+    DequeWrite {
+        inner: bool,
+        field: Option<usize>,
+    },
     Len,
     PushFront,
     PushBack,
@@ -278,12 +288,73 @@ impl Store {
                 == b.shared.is_some_and(|s| s.initial.is_some())
     }
 
+    /// Resolve only the logical declaration. The inner stride (zero without
+    /// an inner index) and the field offset are both in encoded words.
+    pub fn deque_target(&self, op: Operation) -> Option<(Ty, u32, u32)> {
+        let (Method::DequeRead { inner, field } | Method::DequeWrite { inner, field }) = op.method
+        else {
+            return None;
+        };
+        let Kind::RingDeque(item, _) = self.fields.get(op.field)?.shared?.kind else {
+            return None;
+        };
+        let (item, stride) = if inner {
+            let Ty::Array(element, _) = item else {
+                return None;
+            };
+            let ty = Ty::Value(element);
+            (ty, ty.words(&self.definitions)?)
+        } else {
+            (item, 0)
+        };
+        let Some(i) = field else {
+            return Some((item, stride, 0));
+        };
+        let Ty::Value(Type::Struct(id)) = item else {
+            return None;
+        };
+        let fields = &self.definitions.structure(id)?.fields;
+        let target = Ty::Value(fields.get(i)?.1);
+        let offset = fields[..i].iter().try_fold(0u32, |offset, (_, ty)| {
+            offset.checked_add(scalar_words(*ty))
+        })?;
+        Some((target, stride, offset))
+    }
+
     /// Check the complete signature before computing any resource bound.
     pub fn verify(&self, op: Operation, args: &[Ty]) -> Option<(Ty, Bounds)> {
         use Kind::*;
         use Method::*;
         use Ty::Unit;
         let field = *self.fields.get(op.field)?;
+        if let DequeRead { inner, .. } | DequeWrite { inner, .. } = op.method {
+            if op.limit.is_some() || !matches!(field.kind, RingDeque(..)) {
+                return None;
+            }
+            let (target, _, _) = self.deque_target(op)?;
+            let indices = if inner {
+                &[WORD, WORD][..]
+            } else {
+                &[WORD][..]
+            };
+            let n = target.words(&self.definitions)?;
+            let (output, reads, writes) = match (op.method, args.strip_prefix(indices)?) {
+                (DequeRead { .. }, []) => (target, 2 + n, 0),
+                (DequeWrite { .. }, [value]) if *value == target => (Unit, 2, n),
+                _ => return None,
+            };
+            return Some((
+                output,
+                Bounds {
+                    reads,
+                    writes,
+                    // Call, length, outer bound, ring head and optional inner bound.
+                    ticks: reads + writes + 4 + u32::from(inner),
+                    // Use the ring's transfer allowance only for the selected value.
+                    temp_words: 4 * n + 128,
+                },
+            ));
+        }
         if let Value(ty, count) = field.kind {
             let args = if count.is_some() {
                 args.strip_prefix(&[WORD])?

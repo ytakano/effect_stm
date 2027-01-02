@@ -421,6 +421,16 @@ impl Verifier<'_> {
         (self.reg(i)? == ty).then_some(())
     }
 
+    fn check_index(&self, index: usize, capacity: u32) -> Option<()> {
+        self.expect(index, WORD)?;
+        if let Some(i) = self.constants.get(index)?.integer()
+            && !(0..i128::from(capacity)).contains(&i)
+        {
+            return None;
+        }
+        Some(())
+    }
+
     fn function(&mut self, body: &[Step], output: Ty, start: Path, depth: usize) -> Option<Frame> {
         if matches!(output, Ty::Array(..)) {
             self.store.shared_layout()?;
@@ -721,16 +731,10 @@ impl Verifier<'_> {
                     decl.indexed().then_some(Ty::Unit)?
                 }
                 Step::Index { field, index } => {
-                    self.expect(index, WORD)?;
                     let Kind::Value(_, Some(n)) = self.store.fields.get(field)?.kind else {
                         return None;
                     };
-                    if self.constants[index]
-                        .integer()
-                        .is_some_and(|i| i >= i128::from(n))
-                    {
-                        return None;
-                    }
+                    self.check_index(index, n)?;
                     indices.push((field, self.types.len()));
                     WORD
                 }
@@ -754,6 +758,22 @@ impl Verifier<'_> {
                         };
                     }
                     let (ty, cost) = self.store.verify(op, &args[..ids.len()])?;
+                    if let Method::DequeRead { inner, .. } | Method::DequeWrite { inner, .. } =
+                        op.method
+                    {
+                        let Kind::RingDeque(item, capacity) =
+                            self.store.fields[op.field].shared?.kind
+                        else {
+                            return None;
+                        };
+                        self.check_index(ids[0], capacity)?;
+                        if inner {
+                            let Ty::Array(_, len) = item else {
+                                return None;
+                            };
+                            self.check_index(ids[1], len)?;
+                        }
+                    }
                     // A move never exposes the intermediate value as a register.
                     if matches!(op.method, Method::MoveTo(_))
                         && matches!(
