@@ -28,9 +28,14 @@ _start:
     add $4, %edi
     add $0x200000, %eax
     loop 1b
+#ifdef PROBES
+    // The PC's xAPIC MMIO page lies in PDPT[3], PDE[503]. Map it uncached.
+    movl $(io_pd + 3), pdpt + 3*8
+    movl $0xfee0009b, io_pd + 503*8
+#endif
 
     mov %cr4, %eax
-    or $0x20, %eax              // PAE
+    or $0x220, %eax             // PAE and OSFXSR for interrupt state saves
     mov %eax, %cr4
     mov $pml4, %eax
     mov %eax, %cr3
@@ -58,6 +63,10 @@ long_mode:
     mov %ax, %es
     mov %ax, %ss
     mov $low_top, %rsp
+#ifdef PROBES
+    call init_interrupts
+    sti
+#endif
     call run_trials
     cli
     mov %eax, __result
@@ -73,3 +82,146 @@ pdpt:   .skip 4096
 ram_pd: .skip 4096
     .skip 256 * 1024
 low_top:
+
+#ifdef PROBES
+io_pd:  .skip 4096
+idt:    .skip 4096
+
+.section .rodata
+idtr:
+    .word 4095
+    .quad idt
+
+.text
+.set LAPIC, 0xfee00000
+.set TICK,  0x20
+.set WAKE,  0x30
+
+// All entry points are in the low 4 GiB. The upper halves of the interrupt
+// gates (IST=0, DPL=0) are already zeroed at boot.
+.macro gate vector handler
+    mov $\handler, %eax
+    mov %ax, idt + \vector*16
+    movl $0x8e000008, idt + \vector*16 + 2
+    shr $16, %eax
+    mov %ax, idt + \vector*16 + 6
+.endm
+
+init_interrupts:
+    gate TICK timer_irq
+    gate WAKE wake_irq
+    gate 0x27 spurious
+    gate 0xff spurious
+    lidt idtr
+    mov $LAPIC, %edx
+    movl $0x1ff, 0xf0(%rdx)    // Enable local APIC, spurious vector 255.
+
+    // Remap the cascaded 8259s to vectors 32..47. Leave all lines masked
+    // until ticks_start enables PIT channel 0 for PC sampling on the BSP.
+    mov $0x11, %al
+    out %al, $0x20
+    out %al, $0xa0
+    mov $TICK, %al
+    out %al, $0x21
+    mov $(TICK + 8), %al
+    out %al, $0xa1
+    mov $4, %al
+    out %al, $0x21
+    mov $2, %al
+    out %al, $0xa1
+    mov $1, %al
+    out %al, $0x21
+    out %al, $0xa1
+    mov $0xff, %al
+    out %al, $0xa1
+    jmp ticks_stop
+
+.global ticks_start, ticks_stop
+ticks_start:
+    mov $0x34, %al              // Low/high bytes, periodic rate generator.
+    out %al, $0x43
+    mov $119, %al               // 1,193,182 Hz / 119 = approximately 10 kHz.
+    out %al, $0x40
+    xor %eax, %eax
+    out %al, $0x40
+    mov $0xfe, %al
+    out %al, $0x21
+    ret
+ticks_stop:
+    mov $0xff, %al
+    out %al, $0x21
+    ret
+
+.global irq_mask, irq_masked, irq_restore
+irq_mask:
+    pushfq
+    cli
+    jmp read_if
+irq_masked:
+    pushfq
+read_if:
+    pop %rax
+    shr $9, %eax
+    not %eax
+    and $1, %eax
+    ret
+irq_restore:
+    test %edi, %edi
+    jnz 1f
+    sti
+1:
+    ret
+
+// The self-IPI uses normal maskable interrupt delivery, including IF=0.
+.global trigger_irq
+trigger_irq:
+    mov $LAPIC, %edx
+    movl $(0x40000 + WAKE), 0x300(%rdx)
+    ret
+
+// Long mode aligns RSP before pushing the five-word return frame. These
+// nine volatile registers restore alignment for FXSAVE and SysV calls.
+// x86_64-unknown-none has no red zone and uses no AVX state.
+.macro save_context
+    cld
+    push %rax
+    push %rcx
+    push %rdx
+    push %rsi
+    push %rdi
+    push %r8
+    push %r9
+    push %r10
+    push %r11
+    sub $512, %rsp
+    fxsave64 (%rsp)
+.endm
+
+timer_irq:
+    save_context
+    mov 512+9*8(%rsp), %rdi
+    call on_tick
+    mov $0x20, %al
+    out %al, $0x20              // Master PIC EOI.
+    jmp resume
+
+wake_irq:
+    save_context
+    call on_request
+    mov $LAPIC, %edx
+    movl $0, 0xb0(%rdx)         // Local APIC EOI.
+resume:
+    fxrstor64 (%rsp)
+    add $512, %rsp
+    pop %r11
+    pop %r10
+    pop %r9
+    pop %r8
+    pop %rdi
+    pop %rsi
+    pop %rdx
+    pop %rcx
+    pop %rax
+spurious:
+    iretq
+#endif
