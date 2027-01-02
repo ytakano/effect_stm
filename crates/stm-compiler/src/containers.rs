@@ -1009,7 +1009,8 @@ impl<'a> Builder<'a> {
                 (field, method)
             }
         };
-        let kind = self.store.fields()[field].kind;
+        let declaration = self.store.fields()[field];
+        let kind = declaration.kind;
         use Method::*;
         let scan = matches!(
             (kind, method),
@@ -1018,6 +1019,15 @@ impl<'a> Builder<'a> {
         );
         let mut operands = vec![];
         let mut limit = None;
+        if let Some(shared) = declaration.shared
+            && matches!(
+                (shared.kind, method),
+                (Kind::RingDeque(..), PushFront | PushBack) | (Kind::RingQueue(..), PushBack)
+            )
+            && let Some(r) = self.push_array_argument(&args)?
+        {
+            operands.push(r);
+        }
         while !args.is_empty() {
             // Only the final argument is a bound. Earlier literals keep
             // their declared width (for example a u64 map key).

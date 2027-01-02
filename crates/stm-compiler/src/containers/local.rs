@@ -407,14 +407,46 @@ impl Builder<'_> {
         Ok(())
     }
 
+    pub(super) fn is_scratch_array(&self, id: &Ident) -> bool {
+        self.active.len() == 1
+            && matches!(
+                self.scratch.get(id),
+                Some((_, Local::Array(_) | Local::Filled(..)))
+            )
+    }
+
+    /// The shorthand accepts exactly one bare array name, never a subexpression.
+    pub(super) fn push_array_argument(&mut self, args: ParseStream) -> Result<Option<usize>> {
+        if !args.peek(Ident) {
+            return Ok(None);
+        }
+        let look = args.fork();
+        let id = name(&look)?;
+        look.parse::<Option<Token![,]>>()?;
+        if !look.is_empty() || !self.is_scratch_array(&id) {
+            return Ok(None);
+        }
+        name(args)?;
+        args.parse::<Option<Token![,]>>()?;
+        self.local_method(&id, LocalMethod::ToArray, None, id.span())
+            .map(Some)
+    }
+
     pub(super) fn local_op(
         &mut self,
         id: Ident,
         input: ParseStream,
         depth: usize,
     ) -> Result<usize> {
+        self.require_body(id.span())?;
         let (local, kind) = self.scratch[&id];
         if !input.peek(Token![.]) {
+            if self.is_scratch_array(&id) {
+                return Err(Error::new(
+                    id.span(),
+                    format!("use {id}.to_array() to take a local array value"),
+                ));
+            }
             return Err(Error::new(
                 id.span(),
                 "a local container cannot be used as a value",
@@ -460,6 +492,8 @@ impl Builder<'_> {
             "contains" => Contains,
             "insert" => Insert,
             "remove" => Remove,
+            "to_array" => ToArray,
+            "copy_from" => CopyFrom,
             _ => return Err(Error::new(op.span(), "unknown local operation")),
         };
         let operand = if args.is_empty() {
@@ -472,9 +506,33 @@ impl Builder<'_> {
             }
             Some(r)
         };
+        self.local_method(&id, method, operand, op.span())
+    }
+
+    fn local_method(
+        &mut self,
+        id: &Ident,
+        method: LocalMethod,
+        operand: Option<usize>,
+        at: Span,
+    ) -> Result<usize> {
+        let (local, kind) = self.scratch[id];
+        if matches!(method, LocalMethod::ToArray | LocalMethod::CopyFrom) {
+            self.require_body(at)?;
+            let (Local::Array(n) | Local::Filled(_, n)) = kind else {
+                return Err(Error::new(
+                    at,
+                    "to_array and copy_from require a local array",
+                ));
+            };
+            let expected = array::checked(self.store.definitions(), kind.element(), n, at)?;
+            if let (LocalMethod::CopyFrom, Some(r)) = (method, operand) {
+                self.expect(r, expected, at)?;
+            }
+        }
         let ty = kind
             .verify(method, operand.map(|r| self.types[r]))
-            .ok_or_else(|| Error::new(op.span(), "invalid local operation or operand type"))?;
+            .ok_or_else(|| Error::new(at, "invalid local operation or operand type"))?;
         self.push(
             Step::LocalOp {
                 local,
@@ -482,7 +540,7 @@ impl Builder<'_> {
                 operand,
             },
             ty,
-            op.span(),
+            at,
         )
     }
 }

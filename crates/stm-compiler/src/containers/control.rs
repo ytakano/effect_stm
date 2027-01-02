@@ -191,6 +191,12 @@ impl<'a> Builder<'a> {
             } else if self.starts_assignment(input)? {
                 self.assign_local(input, depth)?;
             } else if input.peek(Ident) && input.peek2(Token![=]) && !input.peek2(Token![==]) {
+                let id = name(&input.fork())?;
+                if self.is_scratch_array(&id) {
+                    return Err(input.error(format!(
+                        "use {id}.copy_from(value) to replace a local array"
+                    )));
+                }
                 return Err(input.error("only a local value variable can be assigned"));
             } else if input.peek(Token![if]) {
                 input.parse::<Token![if]>()?;
