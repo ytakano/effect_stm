@@ -215,7 +215,7 @@ pub transaction replace_last(i: u32, site: Site) -> Site {
 | 4. 失敗と並行実行 | 読書き途中の予算・ログ不足、明示中止、移動先満杯、競合再試行、作業配列のない取引の代替分岐で、失敗理由・全共有値・作業領域の再利用を確認する。区画追加後の再投入で local 配列を再初期化し、複数語の新旧混在を中止試行の観測も含め検査する |
 | 5. 利用側 | 静的・動的予算、版共有の有無、直接・委譲、固定と `alloc` の構成を確認する。利用例と実際のストア・ワーカー容量、スタック、追加回数を記録し、提案定数を再評価する |
 
-[Issue #47](https://github.com/ytakano/effect_stm/issues/47) では論理添字からノードへの索引と部分読み書きを扱う。
+[Issue #47](https://github.com/ytakano/effect_stm/issues/47) では[論理添字からノードへの索引と部分読み書き](shared_deque_index.md)を扱う。
 ここで決める配列内の語位置を再利用できる。先頭への追加・削除で論理位置は変わるため、安定 ID を使う例では末尾追加に限る。
 部分更新の導入時には[版共有の境界](../crates/stm-compiler/src/containers/emit/groups/nodes.rs)も再計算する。
 配列全体を常に同時に書くという前提を部分更新へ持ち越さない。
