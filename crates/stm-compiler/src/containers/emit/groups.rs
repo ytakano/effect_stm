@@ -289,7 +289,10 @@ impl Analysis {
                     Ty::Unit
                 }
                 Step::Literal(v) => Ty::Value(v.literal_type().unwrap()),
-                Step::Cast(_, t) | Step::Construct { ty: t, .. } => t,
+                Step::Cast(_, t)
+                | Step::Construct { ty: t, .. }
+                | Step::ArrayLiteral { ty: t, .. }
+                | Step::ArrayRepeat { ty: t, .. } => t,
                 Step::Neg(r) | Step::Not(r) | Step::Binary(_, r, _) => self.types[r],
                 Step::Project(r, ref field) => match self.types[r] {
                     Ty::Value(Type::Struct(id)) => defs

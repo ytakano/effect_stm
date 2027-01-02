@@ -254,3 +254,68 @@ fn boundaries_and_reuse() {
         }
     }
 }
+
+stm::stm_module! {
+    pub mod array_slot {
+        pub shared { epoch: u32 = 0, blocks: Deque<[u64; 2], 1> }
+        pub transaction seed() -> u32 {
+            blocks.push_back([0u64; 2]);
+            blocks.len()
+        }
+        pub transaction replace(cancel: bool) -> u32 {
+            blocks.pop_front();
+            blocks.push_back([8589934593u64, 17179869187u64]);
+            write(epoch, 1);
+            if cancel { abort(8); }
+            1
+        }
+        pub transaction inspect(cancel: bool) -> u32 {
+            local { snapshot: [u64; 2] = [0u64; 2] }
+            let version = read(epoch);
+            snapshot.copy_from(blocks.peek_front());
+            if version == 0 {
+                if snapshot.get(0) != 0u64 { abort(9); }
+                if snapshot.get(1) != 0u64 { abort(9); }
+            }
+            if version == 1 {
+                if snapshot.get(0) != 8589934593u64 { abort(9); }
+                if snapshot.get(1) != 17179869187u64 { abort(9); }
+            }
+            if cancel { abort(7); }
+            version
+        }
+    }
+}
+
+#[test]
+fn replacing_an_array_preserves_every_word_prefix() {
+    use super::shared::{backends, overlap, schedules};
+    use array_slot::*;
+    let policy = Policy::max_attempts(1)
+        .unwrap()
+        .with_instruction_budget(u32::MAX);
+    // The one-slot ring reuses the same four payload cells on every replacement.
+    // The independent image is epoch, length, head, then two low-word-first u64s.
+    let initial = [0, 1, 0, 0, 0, 0, 0];
+    let next = [1, 1, 0, 1, 2, 3, 4];
+    backends::for_backends!(fixed B => {
+        schedules(|first, stop, abort| {
+            let db = Stm::<Observed<B>>::new().unwrap();
+            let mut setup = Context::<Observed<B>>::new();
+            assert_eq!(seed::bind(&db).unwrap().run(&mut setup, policy).result, Ok(1));
+            let (committed, finished, _) = overlap(initial, next, first, stop, abort, |id| {
+                let mut cx = Context::<Observed<B>>::new();
+                if id == 0 {
+                    replace::bind(&db, abort[0]).unwrap().run(&mut cx, policy)
+                } else {
+                    inspect::bind(&db, abort[1]).unwrap().run_metered(&mut cx, policy)
+                }
+            });
+            let values = db.into_values();
+            assert_eq!(values.epoch, u32::from(committed));
+            let expected = if committed { [8_589_934_593, 17_179_869_187] } else { [0, 0] };
+            assert!(values.blocks().eq([expected]));
+            finished
+        });
+    });
+}

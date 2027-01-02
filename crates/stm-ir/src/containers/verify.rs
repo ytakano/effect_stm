@@ -138,6 +138,13 @@ pub struct Emission {
     pub branch_writes: Vec<u32>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationError {
+    Invalid,
+    /// Requested temporary words before enforcing the array transaction cap.
+    ArrayTempWords(u32),
+}
+
 // Keep savepoints in emission order. Their sizes can only be finalized
 // after computing how many writes precede the last iteration of a loop.
 struct Savepoint {
@@ -156,6 +163,7 @@ struct Verifier<'a> {
     instructions: usize,
     components: usize,
     register_words: u32,
+    uses_arrays: bool,
     // Record consumption even on paths whose writes will be discarded.
     stops: Path,
     retries: Path,
@@ -174,7 +182,7 @@ struct Path(Option<Bounds>);
 impl Path {
     fn transfer(&mut self, ty: Ty, defs: &Definitions) -> Option<()> {
         self.append(Bounds {
-            ticks: ty.words(defs)?.checked_sub(1)?,
+            ticks: ty.transfer_ticks(defs)?,
             ..Bounds::default()
         })
     }
@@ -241,6 +249,27 @@ impl Store {
 
     /// Verify the whole program and derive all code generation metadata.
     pub fn verify_for_emission(&self, args: &[Ty], output: Ty, code: &[Step]) -> Option<Emission> {
+        self.check_for_emission(args, output, code).ok()
+    }
+
+    /// Report the requested temporary footprint for source-level diagnostics.
+    pub fn check_for_emission(
+        &self,
+        args: &[Ty],
+        output: Ty,
+        code: &[Step],
+    ) -> Result<Emission, VerificationError> {
+        let (emission, uses_arrays) = self
+            .analyze(args, output, code)
+            .ok_or(VerificationError::Invalid)?;
+        let words = emission.bounds.temp_words;
+        if uses_arrays && words > MAX_ARRAY_TEMP_WORDS {
+            return Err(VerificationError::ArrayTempWords(words));
+        }
+        Ok(emission)
+    }
+
+    fn analyze(&self, args: &[Ty], output: Ty, code: &[Step]) -> Option<(Emission, bool)> {
         if args.len() > MAX_SCALARS || code.len() > MAX_INSTRUCTIONS {
             return None;
         }
@@ -262,6 +291,7 @@ impl Store {
             instructions: args.len(),
             components: 0,
             register_words: 0,
+            uses_arrays: false,
             stops: Path::default(),
             retries: Path::default(),
             cells,
@@ -270,11 +300,15 @@ impl Store {
             savepoints: Vec::new(),
             arithmetic: Vec::new(),
         };
+        let mut param_ticks = 0u32;
         for (i, &ty) in args.iter().enumerate() {
             if ty == Ty::Unit || !matches!(code.get(i),Some(Step::Param(p)) if *p==i) {
                 return None;
             }
             v.push(&code[i], ty, None)?;
+            if matches!(ty, Ty::Array(..)) {
+                param_ticks = param_ticks.checked_add(ty.array_words(self.definitions())?)?;
+            }
             if v.components > MAX_SCALARS {
                 return None;
             }
@@ -291,7 +325,7 @@ impl Store {
             body = rest;
         }
         let start = Path(Some(Bounds {
-            ticks: local.ticks,
+            ticks: local.ticks.checked_add(param_ticks)?,
             reads: u32::from(self.shared_layout().is_none_or(|l| l.growable.is_some())),
             ..Bounds::default()
         }));
@@ -320,14 +354,20 @@ impl Store {
         bounds.temp_words = bounds
             .temp_words
             .checked_add(v.register_words)?
+            // The transaction result can coexist with its source register.
+            // Nested results already have Inline/Match/OrElse registers.
+            .checked_add(output.array_words(self.definitions()).unwrap_or(0))?
             .checked_add(local.temp_words)?
             .checked_add(saved.into_iter().max().unwrap_or(0))?;
-        Some(Emission {
-            local_words: local.words,
-            bounds,
-            arithmetic: v.arithmetic,
-            branch_writes,
-        })
+        Some((
+            Emission {
+                local_words: local.words,
+                bounds,
+                arithmetic: v.arithmetic,
+                branch_writes,
+            },
+            v.uses_arrays,
+        ))
     }
 }
 
@@ -344,11 +384,15 @@ impl Verifier<'_> {
             _ => ty,
         };
         let words = storage.words(&self.store.definitions)?;
+        if matches!(storage, Ty::Array(..)) {
+            self.store.shared_layout()?;
+            self.uses_arrays = true;
+        }
         self.register_words = self.register_words.checked_add(words)?;
         if self.store.shared_layout().is_none() || !matches!(step, Step::Literal(_)) {
             self.components += match storage {
                 Ty::Value(t) => self.values.width(t)?,
-                Ty::FixedStr(_) | Ty::SymbolId => 1,
+                Ty::Array(..) | Ty::FixedStr(_) | Ty::SymbolId => 1,
                 Ty::Unit => 0,
             };
             if self.components > MAX_REGISTERS {
@@ -378,6 +422,10 @@ impl Verifier<'_> {
     }
 
     fn function(&mut self, body: &[Step], output: Ty, start: Path, depth: usize) -> Option<Frame> {
+        if matches!(output, Ty::Array(..)) {
+            self.store.shared_layout()?;
+            self.uses_arrays = true;
+        }
         if output.words(&self.store.definitions)? == 0 {
             return None;
         }
@@ -581,6 +629,26 @@ impl Verifier<'_> {
             let mut inline = None;
             let ty = match *step {
                 Step::Param(_) | Step::LocalDecl(_) => return None,
+                Step::ArrayRepeat { ty, value } => {
+                    let Ty::Array(element, _) = ty else {
+                        return None;
+                    };
+                    self.expect(value, Ty::Value(element))?;
+                    ty
+                }
+                Step::ArrayLiteral { ty, ref values } => {
+                    let Ty::Array(element, len) = ty else {
+                        return None;
+                    };
+                    ty.array_words(self.store.definitions())?;
+                    if values.len() != usize::try_from(len).ok()? {
+                        return None;
+                    }
+                    for &value in values {
+                        self.expect(value, Ty::Value(element))?;
+                    }
+                    ty
+                }
                 Step::LocalFill { local, value } => {
                     let (expected, ty) = fills.next()?;
                     if local != expected {
@@ -604,8 +672,10 @@ impl Verifier<'_> {
                 Step::LocalTransfer { ty, value } => {
                     self.store.shared_layout()?;
                     let defs = self.store.definitions();
-                    self.expect(value, ty.local_target(None, defs)?)?;
-                    if ty.words(defs)? <= 1 {
+                    self.expect(value, ty)?;
+                    if !matches!(ty, Ty::Array(..))
+                        && ty.local_target(None, defs)?.words(defs)? <= 1
+                    {
                         return None;
                     }
                     path.transfer(ty, defs)?;
@@ -684,6 +754,17 @@ impl Verifier<'_> {
                         };
                     }
                     let (ty, cost) = self.store.verify(op, &args[..ids.len()])?;
+                    // A move never exposes the intermediate value as a register.
+                    if matches!(op.method, Method::MoveTo(_))
+                        && matches!(
+                            self.store.fields[op.field].kind,
+                            Kind::RingQueue(Ty::Array(..), _)
+                                | Kind::RingDeque(Ty::Array(..), _)
+                                | Kind::VecDeque(Ty::Array(..), _)
+                        )
+                    {
+                        self.uses_arrays = true;
+                    }
                     path.append(cost)?;
                     ty
                 }
@@ -790,11 +871,13 @@ impl Verifier<'_> {
                         return None;
                     };
                     self.expect(i, ty)?;
+                    self.array_transfer(&mut path, ty)?;
                     flow = Some(Flow::Continue(path));
                     Ty::Unit
                 }
                 Step::Return(i) => {
                     self.expect(i, frame.output?)?;
+                    self.array_transfer(&mut path, frame.output?)?;
                     frame.returns.include_path(path);
                     flow = Some(Flow::Exit);
                     Ty::Unit
@@ -821,6 +904,9 @@ impl Verifier<'_> {
                 }
                 _ => self.expression(step)?,
             };
+            if matches!(step, Step::ArrayRepeat { .. } | Step::ArrayLiteral { .. }) {
+                self.array_transfer(&mut path, ty)?;
+            }
             if matches!(step, Step::Neg(_) | Step::Binary(..)) {
                 self.arithmetic.push(ty);
             }
@@ -839,6 +925,17 @@ impl Verifier<'_> {
             (None, Scope::Branch | Scope::Iteration) => Some(Flow::Continue(path)),
             _ => None,
         }
+    }
+
+    /// The instruction itself already paid for the first word.
+    fn array_transfer(&self, path: &mut Path, ty: Ty) -> Option<()> {
+        if matches!(ty, Ty::Array(..)) {
+            path.append(Bounds {
+                ticks: ty.array_words(self.store.definitions())?.checked_sub(1)?,
+                ..Bounds::default()
+            })?;
+        }
+        Some(())
     }
 
     fn expression(&self, step: &Step) -> Option<Ty> {

@@ -40,6 +40,7 @@ pub enum Value {
     I64(i64),
     F32Bits(u32),
     F64Bits(u64),
+    Array(Vec<Value>),
     Struct {
         id: usize,
         fields: Vec<Value>,
@@ -67,6 +68,13 @@ impl Value {
                     .all(|((_, t), v)| t.is_scalar() && v.matches(Ty::Value(*t), defs, symbols))
         };
         match (self, ty) {
+            (Array(values), Ty::Array(item, n)) => {
+                ty.array_words(defs).is_some()
+                    && values.len() == n as usize
+                    && values
+                        .iter()
+                        .all(|v| v.matches(Ty::Value(item), defs, symbols))
+            }
             (U32(_), WORD)
             | (Bool(_), BOOL)
             | (U8(_), Ty::Value(Type::U8))
@@ -470,7 +478,9 @@ impl Key {
     fn from_total(value: &Value) -> Result<Self> {
         let record = |fields: &[Value]| fields.iter().map(Self::from_total).collect::<Result<_>>();
         Ok(match value {
-            Value::Unit | Value::F32Bits(_) | Value::F64Bits(_) => return Err(Failure::Invalid),
+            Value::Unit | Value::Array(_) | Value::F32Bits(_) | Value::F64Bits(_) => {
+                return Err(Failure::Invalid);
+            }
             Value::Bool(v) => Self::Bool(*v),
             Value::U8(v) => Self::U8(*v),
             Value::I8(v) => Self::I8(*v),
@@ -624,7 +634,7 @@ pub trait Observer {
     /// writes but must keep observations and charges from both alternatives.
     fn branch(&mut self, _event: BranchEvent) {}
 
-    /// Called before each charged step. Parameter bindings are free.
+    /// Called before each charged step. Only array parameters charge for binding.
     fn tick(&mut self) -> Result<()> {
         Ok(())
     }
@@ -886,6 +896,8 @@ impl<'a> Model<'a> {
             .iter()
             .any(|f| matches!(f, Field::Values(v) if v.is_empty()))
             || signature.len() != inputs.len()
+            || (self.schema.shared_layout().is_none()
+                && signature.iter().any(|ty| matches!(ty, Ty::Array(..))))
             || !signature
                 .iter()
                 .zip(inputs)
@@ -950,10 +962,14 @@ impl<'a> Model<'a> {
             let reg = |i: usize| regs.get(i).ok_or(Failure::Invalid);
             let unit = (Ty::Unit, Value::Unit);
             let result = match step {
-                Step::Param(i) => (
-                    *signature.get(*i).ok_or(Failure::Invalid)?,
-                    inputs[*i].clone(),
-                ),
+                Step::Param(i) => {
+                    let ty = *signature.get(*i).ok_or(Failure::Invalid)?;
+                    if matches!(ty, Ty::Array(..)) {
+                        observer.tick()?;
+                        local::transfer(ty, defs, observer)?;
+                    }
+                    (ty, inputs[*i].clone())
+                }
                 Step::LocalDecl(locals) => {
                     if scope.depth != 0
                         || self.schema.shared_layout().is_none()
@@ -996,10 +1012,13 @@ impl<'a> Model<'a> {
                     unit
                 }
                 Step::LocalTransfer { ty, value } => {
-                    if self.schema.shared_layout().is_none()
-                        || ty.local_target(None, defs).is_none()
+                    if self.schema.shared_layout().is_none() || reg(*value)?.0 != *ty {
+                        return Err(Failure::Invalid.into());
+                    }
+                    if matches!(ty, Ty::Array(..)) {
+                        observer.tick()?;
+                    } else if ty.local_target(None, defs).is_none()
                         || ty.words(defs).is_none_or(|n| n <= 1)
-                        || reg(*value)?.0 != *ty
                     {
                         return Err(Failure::Invalid.into());
                     }
@@ -1054,6 +1073,35 @@ impl<'a> Model<'a> {
                         .get_mut(*local)
                         .ok_or(Failure::Invalid)?
                         .apply(*method, arg, defs, observer)?
+                }
+                Step::ArrayRepeat { ty, value } => {
+                    let Ty::Array(item, n) = *ty else {
+                        return Err(Failure::Invalid.into());
+                    };
+                    let (t, v) = reg(*value)?;
+                    if *t != Ty::Value(item) || self.schema.shared_layout().is_none() {
+                        return Err(Failure::Invalid.into());
+                    }
+                    local::transfer(*ty, defs, observer)?;
+                    (*ty, Value::Array(vec![v.clone(); n as usize]))
+                }
+                Step::ArrayLiteral { ty, values } => {
+                    let Ty::Array(item, n) = *ty else {
+                        return Err(Failure::Invalid.into());
+                    };
+                    if values.len() != n as usize || self.schema.shared_layout().is_none() {
+                        return Err(Failure::Invalid.into());
+                    }
+                    local::transfer(*ty, defs, observer)?;
+                    let mut items = Vec::with_capacity(values.len());
+                    for &r in values {
+                        let (t, v) = reg(r)?;
+                        if *t != Ty::Value(item) {
+                            return Err(Failure::Invalid.into());
+                        }
+                        items.push(v.clone());
+                    }
+                    (*ty, Value::Array(items))
                 }
                 Step::Literal(lit) => match *lit {
                     Literal::Constant(n) => (WORD, Value::U32(n)),
@@ -1334,6 +1382,9 @@ impl<'a> Model<'a> {
                 }
                 Step::Yield(i) => {
                     let (t, v) = reg(*i)?;
+                    if matches!(t, Ty::Array(..)) {
+                        local::transfer(*t, defs, observer)?;
+                    }
                     return Ok(Exit::Yield(*t, v.clone()));
                 }
                 Step::Guard(i, code) => {
@@ -1357,6 +1408,9 @@ impl<'a> Model<'a> {
                 Step::Retry => return Err(BodyExit::Retry),
                 Step::Return(i) => {
                     let (ty, v) = reg(*i)?;
+                    if matches!(ty, Ty::Array(..)) {
+                        local::transfer(*ty, defs, observer)?;
+                    }
                     return Ok(Exit::Return(*ty, v.clone()));
                 }
             };

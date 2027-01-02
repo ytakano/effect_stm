@@ -62,13 +62,13 @@ fn disjoint(a: usize, a_words: usize, b: usize, b_words: usize) -> Result<()> {
 /// Fixed ring used by both FIFO queues and double-ended queues.
 /// The header stores length, head index and C consecutive values.
 #[derive(Clone, Copy)]
-pub struct Ring<T, const C: usize> {
+pub struct Ring<T, const C: usize, const BUF: usize = 64> {
     base: usize,
     in_block: bool,
     marker: PhantomData<T>,
 }
 
-impl<T: Codec, const C: usize> Ring<T, C> {
+impl<T: Codec, const C: usize, const BUF: usize> Ring<T, C, BUF> {
     pub const HEADER: usize = 2usize.saturating_add(C.saturating_mul(T::WORDS));
     pub const NODE: usize = 0;
 
@@ -84,6 +84,7 @@ impl<T: Codec, const C: usize> Ring<T, C> {
         if C == 0
             || C > u32::MAX as usize
             || T::WORDS == 0
+            || T::WORDS > BUF
             || Self::HEADER == usize::MAX
             || self
                 .base
@@ -134,7 +135,7 @@ impl<T: Codec, const C: usize> Ring<T, C> {
             Front => Self::offset(head, C - 1),
             Back => Self::offset(head, len as usize),
         };
-        tx.store(self.base + 2 + index * T::WORDS, value)?;
+        tx.store_with_width::<T, BUF>(self.base + 2 + index * T::WORDS, value)?;
         if end == Front {
             tx.write(self.base + 1, index as u32)?;
         }
@@ -157,7 +158,7 @@ impl<T: Codec, const C: usize> Ring<T, C> {
             Front => head,
             Back => Self::offset(head, len as usize - 1),
         };
-        let value = tx.load(self.base + 2 + index * T::WORDS)?;
+        let value = tx.load_with_width::<T, BUF>(self.base + 2 + index * T::WORDS)?;
         if pop {
             if end == Front {
                 tx.write(self.base + 1, Self::offset(head, 1) as u32)?;
@@ -173,9 +174,9 @@ impl<T: Codec, const C: usize> Ring<T, C> {
     pub fn move_to<const M: bool, const D: usize>(
         &self,
         tx: &mut Tx<'_, impl Attempt, M>,
-        dst: &Ring<T, D>,
+        dst: &Ring<T, D, BUF>,
     ) -> Result<()> {
-        disjoint(self.base, Self::HEADER, dst.base, Ring::<T, D>::HEADER)?;
+        disjoint(self.base, Self::HEADER, dst.base, Ring::<T, D, BUF>::HEADER)?;
         let value = self.pop_front(tx)?;
         dst.push_back(tx, value)
     }
@@ -293,24 +294,32 @@ impl Chain {
 /// A deque of B-element circular blocks in the shared pool. Only the two
 /// outer blocks can be partially full. No operation relocates a live item.
 #[derive(Clone, Copy)]
-pub struct Deque<T, const B: usize, const MAX: u32 = { u32::MAX }>(Chain, PhantomData<T>);
+pub struct Deque<T, const B: usize, const MAX: u32 = { u32::MAX }, const BUF: usize = 64>(
+    Chain,
+    PhantomData<T>,
+);
 
-impl<T: Codec, const B: usize, const MAX: u32> Deque<T, B, MAX> {
+impl<T: Codec, const B: usize, const MAX: u32, const BUF: usize> Deque<T, B, MAX, BUF> {
     pub const HEADER: usize = Chain::HEADER;
-    pub const NODE: usize = Chain::LINKS.saturating_add(Ring::<T, B>::HEADER);
+    pub const NODE: usize = Chain::LINKS.saturating_add(Ring::<T, B, BUF>::HEADER);
 
     pub const fn new(base: usize) -> Self {
         Self(Chain { base }, PhantomData)
     }
 
     pub fn len<const M: bool>(&self, tx: &mut Tx<'_, impl Attempt, M>) -> Result<u32> {
-        if B == 0 || B > u32::MAX as usize || Self::NODE > tx.layout.width || T::WORDS == 0 {
+        if B == 0
+            || B > u32::MAX as usize
+            || Self::NODE > tx.layout.width
+            || T::WORDS == 0
+            || T::WORDS > BUF
+        {
             return Err(Failure::Invalid);
         }
         self.0.len(tx)
     }
 
-    fn block(node: Node) -> Ring<T, B> {
+    fn block(node: Node) -> Ring<T, B, BUF> {
         Ring {
             base: node.slot + Chain::LINKS,
             in_block: true,
@@ -624,6 +633,67 @@ mod tests {
             *values = scratch.0;
         }
         result
+    }
+
+    #[test]
+    fn maximum_array_fills_the_ring_buffer_exactly() -> Result<()> {
+        type Max = Ring<[u64; 2048], 1, 4096>;
+        const L: Layout = Layout::new(Max::HEADER, 0, 1);
+        let mut values = [0; L.words()];
+        L.initialize(&mut values);
+        let ring = Max::new(0);
+        let item = core::array::from_fn(|i| (i as u64) << 32 | 123);
+        run(&mut values, L, u32::MAX, |tx| {
+            assert_eq!(tx.store(0, [0u32; 4097]), Err(Failure::Invalid));
+            ring.push_back(tx, item)?;
+            assert_eq!(ring.pop_front(tx)?, item);
+            assert_eq!(ring.len(tx)?, 0);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn wide_arrays_check_buffers_before_access_and_recover_in_order() -> Result<()> {
+        type Item = [u32; 65];
+        type Fixed = Ring<Item, 2, 65>;
+        type Blocks = Deque<Item, 1, 2, 65>;
+        const L: Layout = Layout::new(Fixed::HEADER + Blocks::HEADER, 2, Blocks::NODE);
+        let mut values = [0; L.words()];
+        L.initialize(&mut values);
+        let a = core::array::from_fn(|i| i as u32);
+        let b = [42; 65];
+        run(&mut values, L, 0, |tx| {
+            assert_eq!(
+                Ring::<Item, 2>::new(0).push_back(tx, a),
+                Err(Failure::Invalid)
+            );
+            assert_eq!(
+                Deque::<Item, 1>::new(Fixed::HEADER).peek_front(tx),
+                Err(Failure::Invalid)
+            );
+            Ok(())
+        })?;
+        let ring = Fixed::new(0);
+        let deque = Blocks::new(Fixed::HEADER);
+        let before = values;
+        assert_eq!(
+            run(&mut values, L, 64, |tx| ring.push_back(tx, a)),
+            Err(Failure::Stm(Fault::Budget))
+        );
+        assert_eq!(values, before);
+        run(&mut values, L, u32::MAX, |tx| {
+            ring.push_front(tx, a)?;
+            ring.push_back(tx, b)?;
+            let back = ring.peek_back(tx)?;
+            let front = ring.peek_front(tx)?;
+            deque.push_front(tx, back)?;
+            deque.push_back(tx, front)?;
+            assert_eq!(deque.peek_back(tx)?, a);
+            Ok(())
+        })?;
+        assert!(sequence::<Item>(&values, L, 0, Sequence::Ring(2)).eq([a, b]));
+        assert!(sequence::<Item>(&values, L, Fixed::HEADER, Sequence::Blocks(1)).eq([b, a]));
+        Ok(())
     }
 
     #[test]

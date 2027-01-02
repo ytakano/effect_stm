@@ -16,7 +16,7 @@ pub(super) fn variable(index: usize) -> Ident {
 }
 
 pub(super) fn transfer(item: Ty, defs: &Definitions) -> TokenStream {
-    match item.words(defs).expect("verified transfer width") - 1 {
+    match item.transfer_ticks(defs).expect("verified transfer width") {
         0 => TokenStream::new(),
         ticks => quote!(tx.ticks(#ticks)?;),
     }
@@ -166,10 +166,23 @@ pub(super) fn declare(locals: &[Local], defs: &Definitions) -> TokenStream {
     }
 }
 
-pub(super) fn operation(index: usize, method: LocalMethod, operand: Option<usize>) -> TokenStream {
+pub(super) fn operation(
+    index: usize,
+    decl: Local,
+    method: LocalMethod,
+    operand: Option<usize>,
+) -> TokenStream {
     let name = view(index);
     let arg = operand.map(reg);
     let method = match method {
+        LocalMethod::ToArray => {
+            let (Local::Filled(_, n) | Local::Array(n)) = decl else {
+                unreachable!("verified local array")
+            };
+            let n = n as usize;
+            return quote!(#name.to_array::<#n>()?);
+        }
+        LocalMethod::CopyFrom => return quote!(#name.copy_from(&#arg)?),
         LocalMethod::PushBack => ident("push_back"),
         LocalMethod::PopFront => ident("pop_front"),
         LocalMethod::Push => ident("push"),

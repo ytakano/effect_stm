@@ -22,6 +22,8 @@ pub enum Local {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalMethod {
+    ToArray,
+    CopyFrom,
     PushBack,
     PopFront,
     Push,
@@ -127,10 +129,24 @@ impl Local {
         matches!(self.shape(), Self::Vec(_) | Self::Array(_))
     }
 
+    /// Candidate array value type. Check its encoded width with the store's
+    /// definitions before allowing a transfer, even for an unused result.
+    pub fn array_type(self) -> Option<Ty> {
+        match (self.shape(), self.element()) {
+            (Self::Array(n @ 1..), Ty::Value(t))
+                if t.is_scalar() || matches!(t, crate::Type::Struct(_)) =>
+            {
+                Some(Ty::Array(t, n))
+            }
+            _ => None,
+        }
+    }
+
     /// The base tick covers the first word of an element transfer.
     pub fn ticks(self, method: LocalMethod, defs: &Definitions) -> Option<u32> {
         use LocalMethod::*;
         match method {
+            ToArray | CopyFrom => self.array_type()?.array_words(defs),
             PushBack | PopFront | Push | Pop | Get => self.element().words(defs),
             _ => Some(1),
         }
@@ -140,6 +156,8 @@ impl Local {
         use LocalMethod::*;
         let element = self.element();
         match (self.shape(), method, operand) {
+            (Self::Array(_), ToArray, None) => self.array_type(),
+            (Self::Array(_), CopyFrom, Some(ty)) if ty == self.array_type()? => Some(Ty::Unit),
             (Self::Queue(_), PushBack, Some(ty))
             | (Self::Stack(_) | Self::Vec(_), Push, Some(ty))
                 if ty == element =>

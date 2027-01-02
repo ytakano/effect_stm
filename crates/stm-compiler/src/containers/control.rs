@@ -17,13 +17,13 @@ impl Function {
         while !args.is_empty() {
             let id = name(&args)?;
             args.parse::<Token![:]>()?;
-            params.push((id, ty(&args, defs)?));
+            params.push((id, array::value_type(&args, defs)?));
             if !args.is_empty() {
                 args.parse::<Token![,]>()?;
             }
         }
         input.parse::<Token![->]>()?;
-        let result = ty(input, defs)?;
+        let result = array::value_type(input, defs)?;
         let body;
         braced!(body in input);
         Ok(Self {
@@ -191,6 +191,12 @@ impl<'a> Builder<'a> {
             } else if self.starts_assignment(input)? {
                 self.assign_local(input, depth)?;
             } else if input.peek(Ident) && input.peek2(Token![=]) && !input.peek2(Token![==]) {
+                let id = name(&input.fork())?;
+                if self.is_scratch_array(&id) {
+                    return Err(input.error(format!(
+                        "use {id}.copy_from(value) to replace a local array"
+                    )));
+                }
                 return Err(input.error("only a local value variable can be assigned"));
             } else if input.peek(Token![if]) {
                 input.parse::<Token![if]>()?;
@@ -447,6 +453,14 @@ impl<'a> Builder<'a> {
             }
             let r = self.value_expr(&args, 0, depth)?;
             self.expect(r, *ty, id.span())?;
+            if matches!(ty, Ty::Array(..)) {
+                // Inlined parameters alias the caller's SSA registers.
+                self.push(
+                    Step::LocalTransfer { ty: *ty, value: r },
+                    Ty::Unit,
+                    id.span(),
+                )?;
+            }
             bindings.push((param.clone(), r));
         }
         if !args.is_empty() {

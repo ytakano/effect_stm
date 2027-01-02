@@ -149,6 +149,23 @@ impl Scratch {
             transfer(self.item, defs, observer)?;
         }
         Ok(match (&mut self.data, method, arg) {
+            (Array(values), ToArray | CopyFrom, _) => {
+                let Ty::Value(item) = self.item else {
+                    return Err(Failure::Invalid);
+                };
+                let ty = Ty::Array(item, values.len() as u32);
+                transfer(ty, defs, observer)?;
+                match (method, arg) {
+                    (ToArray, None) => (ty, Value::Array(values.clone())),
+                    (CopyFrom, Some((source, Value::Array(items))))
+                        if *source == ty && items.len() == values.len() =>
+                    {
+                        values.clone_from(items);
+                        (Ty::Unit, Value::Unit)
+                    }
+                    _ => return Err(Failure::Invalid),
+                }
+            }
             (Queue(capacity, queue), PushBack, Some((ty, value))) if *ty == self.item => {
                 if queue.len() >= *capacity as usize {
                     return Err(Failure::Full);

@@ -234,6 +234,19 @@ impl<'a, T: Codec> TypedLocalArray<'a, T> {
         let slot = checked_index(index, self.len()?)?;
         write(self.words, slot, value)
     }
+
+    pub fn to_array<const L: usize>(&self) -> Result<[T; L]> {
+        <[T; L]>::decode(self.words)
+    }
+
+    pub fn copy_from<const L: usize>(&mut self, value: &[T; L]) -> Result<()> {
+        // Local array values cannot contain dictionary references.
+        if self.words.len() != <[T; L]>::WORDS || !value.valid(0) {
+            return Err(Failure::Invalid);
+        }
+        super::codec::encode_array(value, self.words);
+        Ok(())
+    }
 }
 
 #[doc(hidden)]
@@ -372,6 +385,29 @@ mod tests {
         assert_eq!(queue.pop_front(), Err(Failure::Empty));
         assert_eq!(words, [0, 0, 6, 5, 0, 0]);
         TypedLocalQueue::<u64>::finish(&words)
+    }
+
+    #[test]
+    fn local_array_transfers_are_independent_and_check_width_before_replacing() -> Result<()> {
+        let mut words = [0; 4097];
+        let mut local = TypedLocalArray::filled(&mut words[..4096], 7u64)?;
+        let input = core::array::from_fn::<_, 2048, _>(|i| (i as u64) << 32 | 3);
+        local.copy_from(&input)?;
+        let saved = local.to_array::<2048>()?;
+        local.set(2047, 0)?;
+        assert_eq!(saved, input);
+        assert_eq!(local.copy_from(&[77]), Err(Failure::Invalid));
+        assert_eq!(local.to_array::<2047>(), Err(Failure::Invalid));
+        assert_eq!(local.get(0)?, 3);
+        assert_eq!(local.get(2047)?, 0);
+
+        let mut larger = LocalArray::new(&mut words)?;
+        larger.set(4096, 8)?;
+        assert_eq!(larger.copy_from(&[1; 4097]), Err(Failure::Invalid));
+        assert_eq!(larger.to_array::<4097>(), Err(Failure::Invalid));
+        assert_eq!(larger.get(0)?, 0);
+        assert_eq!(larger.get(4096)?, 8);
+        Ok(())
     }
 
     #[test]

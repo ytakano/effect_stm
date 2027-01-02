@@ -156,7 +156,10 @@ impl<'a, A: Attempt, const M: bool> Tx<'a, A, M> {
         Ok(self.raw.write_after_single(slot, v)?)
     }
     pub fn load<T: Codec>(&mut self, slot: usize) -> Result<T> {
-        let mut data = [0; 64];
+        self.load_with_width::<T, 64>(slot)
+    }
+    fn load_with_width<T: Codec, const BUF: usize>(&mut self, slot: usize) -> Result<T> {
+        let mut data = [0; BUF];
         let words = data.get_mut(..T::WORDS).ok_or(Failure::Invalid)?;
         for (i, v) in words.iter_mut().enumerate() {
             *v = self.read(slot.checked_add(i).ok_or(Failure::Invalid)?)?;
@@ -164,8 +167,19 @@ impl<'a, A: Attempt, const M: bool> Tx<'a, A, M> {
         T::decode(words)
     }
     pub fn store<T: Codec>(&mut self, slot: usize, value: T) -> Result<()> {
-        let mut data = [0; 64];
+        self.store_with_width::<T, 64>(slot, value)
+    }
+    fn store_with_width<T: Codec, const BUF: usize>(
+        &mut self,
+        slot: usize,
+        value: T,
+    ) -> Result<()> {
+        let mut data = [0; BUF];
         let words = data.get_mut(..T::WORDS).ok_or(Failure::Invalid)?;
+        // Unit is a valid zero-word payload, malformed arrays are not.
+        if T::WORDS == 0 && !value.valid(0) {
+            return Err(Failure::Invalid);
+        }
         value.encode(words);
         for (i, &v) in words.iter().enumerate() {
             self.write(slot.checked_add(i).ok_or(Failure::Invalid)?, v)?;

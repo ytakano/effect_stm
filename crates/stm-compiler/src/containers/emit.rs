@@ -18,6 +18,11 @@ fn ident(name: &str) -> Ident {
 
 fn ty(t: Ty, defs: &Definitions) -> TokenStream {
     match t {
+        Ty::Array(item, n) => {
+            let item = ty(Ty::Value(item), defs);
+            let n = n as usize;
+            quote!([#item; #n])
+        }
         Ty::Value(t) if t.is_scalar() => {
             let name = crate::generate::scalar_ident(t);
             quote!(__p::#name)
@@ -291,9 +296,13 @@ fn container(store: &Store, field: usize) -> TokenStream {
             } else {
                 quote!(Ring)
             };
+            let buffer = t.array_words(store.definitions()).map(|n| {
+                let n = n as usize;
+                quote!(,#n)
+            });
             let t = value(t);
             let c = c as usize;
-            quote!(__c::#name::<#t,#c #limit>::new(#base))
+            quote!(__c::#name::<#t,#c #limit #buffer>::new(#base))
         }
         Kind::List(t) => {
             let t = value(t);
@@ -472,6 +481,9 @@ struct Targets<'a> {
     helper: Option<&'a syn::Lifetime>,
     retry: Option<&'a syn::Lifetime>,
     variables: &'a [Ty],
+    // A helper changes the return type. A match changes only its own yields.
+    return_ty: Option<Ty>,
+    yield_ty: Option<Ty>,
     level: usize,
 }
 
@@ -487,6 +499,7 @@ impl Targets<'_> {
 
 struct Metadata<'a> {
     access: WordAccess,
+    inputs: &'a [Ty],
     arithmetic: std::vec::IntoIter<Ty>,
     branch_writes: std::slice::Iter<'a, u32>,
     scratch: &'a [stm_ir::containers::Local],
@@ -502,6 +515,11 @@ fn step(
 ) -> TokenStream {
     let dst = reg(pc);
     let level = targets.level;
+    let result_charge =
+        |output: Option<Ty>| match output.and_then(|t| t.array_words(store.definitions())) {
+            Some(n) => quote!(tx.ticks(#n)?;),
+            None => quote!(tx.tick()?;),
+        };
     let failure = |code: Option<usize>| match code {
         Some(r) => {
             let r = reg(r);
@@ -512,7 +530,10 @@ fn step(
     let value = match *s {
         Step::Param(i) => {
             let a = arg(i);
-            return quote!(let #dst=self.#a;);
+            let charge = metadata.inputs[i]
+                .array_words(store.definitions())
+                .map(|n| quote!(tx.ticks(#n)?;));
+            return quote!(#charge let #dst=self.#a;);
         }
         Step::LocalDecl(ref locals) => return local::declare(locals, store.definitions()),
         Step::LocalFill { local, value } => {
@@ -577,8 +598,25 @@ fn step(
             let ticks = metadata.scratch[local]
                 .ticks(method, store.definitions())
                 .expect("verified local operation");
-            let op = local::operation(local, method, operand);
+            let op = local::operation(local, metadata.scratch[local], method, operand);
             return quote!(tx.ticks(#ticks)?; let #dst = #op;);
+        }
+        Step::ArrayRepeat { ty: item, value } => {
+            let Ty::Array(_, n) = item else {
+                unreachable!("verified array")
+            };
+            let n = n as usize;
+            let value = reg(value);
+            let charge = result_charge(Some(item));
+            return quote!(#charge let #dst = [#value; #n];);
+        }
+        Step::ArrayLiteral {
+            ty: item,
+            ref values,
+        } => {
+            let values = values.iter().copied().map(reg);
+            let charge = result_charge(Some(item));
+            return quote!(#charge let #dst = [#(#values),*];);
         }
         Step::Literal(v) => crate::generate::literal(v, quote!(__p)),
         Step::Call(op, ref operands) => {
@@ -687,6 +725,7 @@ fn step(
             let variables = local::value_types(body);
             let inner_targets = Targets {
                 helper: Some(&label),
+                return_ty: Some(output),
                 variables: &variables,
                 level: level + 1,
                 ..targets
@@ -718,7 +757,8 @@ fn step(
                 let code = steps.iter().enumerate().map(|(i, s)| {
                     if let Step::Yield(r) = s {
                         let r = reg(*r);
-                        quote!(tx.tick()?; break #selected #r;)
+                        let charge = result_charge(output);
+                        quote!(#charge break #selected #r;)
                     } else {
                         step(store, pc + i, s, rt, inner, metadata)
                     }
@@ -799,6 +839,10 @@ fn step(
             let subject = reg(subject);
             let def = store.definitions().enumeration(id).unwrap();
             let name = ident(&def.name);
+            let targets = Targets {
+                yield_ty: output,
+                ..targets
+            };
             let cases = def.variants.iter().zip(arms).map(|(v, arm)| {
                 let variant = ident(&v.name);
                 let fields = v.fields.iter().enumerate().map(|(i, (field, _))| {
@@ -821,7 +865,8 @@ fn step(
         }
         Step::Yield(r) => {
             let r = reg(r);
-            return quote!(tx.tick()?; #r);
+            let charge = result_charge(targets.yield_ty);
+            return quote!(#charge #r);
         }
         Step::Guard(cond, code) => {
             let cond = reg(cond);
@@ -843,10 +888,11 @@ fn step(
         }
         Step::Return(r) => {
             let r = reg(r);
+            let charge = result_charge(targets.return_ty);
             if let Some(label) = targets.helper {
-                return quote!(tx.tick()?;break #label #r;);
+                return quote!(#charge break #label #r;);
             }
-            return quote!(tx.tick()?;return __r::Ok(#r););
+            return quote!(#charge return __r::Ok(#r););
         }
     };
     quote!(tx.tick()?;let #dst=#value;)
@@ -1037,6 +1083,7 @@ fn transaction(
     // variant order of a match regardless of the source order of its arms.
     let mut metadata = Metadata {
         access: word_access(tx, store, shared),
+        inputs: &tx.args,
         arithmetic: arithmetic.into_iter(),
         branch_writes: tx.branch_writes.iter(),
         scratch: match tx.code.get(tx.args.len()) {
@@ -1047,6 +1094,7 @@ fn transaction(
     let variables = local::value_types(&tx.code);
     let targets = Targets {
         variables: &variables,
+        return_ty: Some(tx.output),
         ..Targets::default()
     };
     let body = tx

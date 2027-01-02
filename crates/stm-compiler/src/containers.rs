@@ -1,4 +1,5 @@
 //! Store-bound transactions with scoped SSA registers and exhaustive matches.
+mod array;
 mod control;
 mod emit;
 mod local;
@@ -14,8 +15,8 @@ use std::collections::{HashMap, HashSet};
 use stm_ir::{
     Definitions, MAX_INSTRUCTIONS, MAX_REGISTERS, MAX_SCALARS, Type, TypeDef, Value, Values,
     containers::{
-        Binary, Bounds, ConstantValue, Kind, MAX_EXPRESSION_DEPTH, Method, Operation, Step, Store,
-        Ty,
+        Binary, Bounds, ConstantValue, Kind, MAX_ARRAY_TEMP_WORDS, MAX_EXPRESSION_DEPTH, Method,
+        Operation, Step, Store, Ty, VerificationError,
     },
 };
 use syn::{
@@ -147,6 +148,9 @@ fn number(input: ParseStream) -> Result<u32> {
 }
 
 fn ty(input: ParseStream, defs: &Definitions) -> Result<Ty> {
+    if input.peek(syn::token::Bracket) {
+        return Err(input.error("array values are not allowed in this type position"));
+    }
     checked_type(input, defs, None)
 }
 
@@ -184,6 +188,7 @@ fn checked_type(input: ParseStream, defs: &Definitions, key_of: Option<&Ident>) 
 fn comparison_type(defs: &Definitions, ty: Ty) -> String {
     match ty {
         Ty::Value(t) => crate::comparison_type(defs, t),
+        Ty::Array(t, n) => format!("[{}; {n}]", crate::comparison_type(defs, t)),
         Ty::FixedStr(n) => format!("FixedStr<{n}>"),
         Ty::SymbolId => "SymbolId".into(),
         Ty::Unit => "()".into(),
@@ -191,6 +196,9 @@ fn comparison_type(defs: &Definitions, ty: Ty) -> String {
 }
 
 fn element_type(input: ParseStream, defs: &Definitions, container: &Ident) -> Result<Ty> {
+    if input.peek(syn::token::Bracket) {
+        return Err(input.error(format!("array elements are not allowed in {container}")));
+    }
     if !matches!(
         container.to_string().as_str(),
         "TreeMap" | "TreeSet" | "Map" | "Set"
@@ -489,12 +497,16 @@ impl<'a> Builder<'a> {
     fn finish(self, id: Ident, args: Vec<Ty>) -> Result<(Transaction, Vec<Ty>)> {
         let verified = self
             .store
-            .verify_for_emission(&args, self.output, &self.code)
-            .ok_or_else(|| {
-                Error::new(
+            .check_for_emission(&args, self.output, &self.code)
+            .map_err(|error| match error {
+                VerificationError::Invalid => Error::new(
                     id.span(),
                     "invalid store transaction or resource bound overflow",
-                )
+                ),
+                VerificationError::ArrayTempWords(n) => Error::new(
+                    id.span(),
+                    format!("{id} requires {n} TEMP_WORDS (maximum {MAX_ARRAY_TEMP_WORDS} for array values)"),
+                ),
             })?;
         let bounds = if self.store.shared_layout().is_some() {
             verified.bounds
@@ -559,7 +571,7 @@ impl<'a> Builder<'a> {
         self.components += match storage {
             _ if self.helpers.is_some() && matches!(step, Step::Literal(_)) => 0,
             Ty::Value(t) => self.values.width(t).expect("verified type"),
-            Ty::FixedStr(_) | Ty::SymbolId => 1,
+            Ty::Array(..) | Ty::FixedStr(_) | Ty::SymbolId => 1,
             Ty::Unit => 0,
         };
         if matches!(step, Step::Param(_)) && self.components > MAX_SCALARS {
@@ -607,7 +619,13 @@ impl<'a> Builder<'a> {
 
     fn expect(&self, r: usize, t: Ty, span: Span) -> Result<()> {
         if self.types[r] != t {
-            return Err(Error::new(span, "operand type mismatch"));
+            let defs = self.store.definitions();
+            let expected = comparison_type(defs, t);
+            let actual = comparison_type(defs, self.types[r]);
+            return Err(Error::new(
+                span,
+                format!("operand type mismatch, expected {expected}, got {actual}"),
+            ));
         }
         Ok(())
     }
@@ -839,6 +857,9 @@ impl<'a> Builder<'a> {
 
     fn atom(&mut self, input: ParseStream, depth: usize) -> Result<usize> {
         let span = input.span();
+        if input.peek(syn::token::Bracket) {
+            return self.array_expression(input, depth);
+        }
         if input.peek(Token![match]) {
             return self.match_expression(input, depth);
         }
@@ -988,7 +1009,8 @@ impl<'a> Builder<'a> {
                 (field, method)
             }
         };
-        let kind = self.store.fields()[field].kind;
+        let declaration = self.store.fields()[field];
+        let kind = declaration.kind;
         use Method::*;
         let scan = matches!(
             (kind, method),
@@ -997,6 +1019,15 @@ impl<'a> Builder<'a> {
         );
         let mut operands = vec![];
         let mut limit = None;
+        if let Some(shared) = declaration.shared
+            && matches!(
+                (shared.kind, method),
+                (Kind::RingDeque(..), PushFront | PushBack) | (Kind::RingQueue(..), PushBack)
+            )
+            && let Some(r) = self.push_array_argument(&args)?
+        {
+            operands.push(r);
+        }
         while !args.is_empty() {
             // Only the final argument is a bound. Earlier literals keep
             // their declared width (for example a u64 map key).
@@ -1023,6 +1054,17 @@ impl<'a> Builder<'a> {
 
     fn operation(&mut self, op: Operation, operands: Vec<usize>, span: Span) -> Result<usize> {
         let types = operands.iter().map(|&r| self.types[r]).collect::<Vec<_>>();
+        if let (
+            Kind::RingQueue(t, _) | Kind::RingDeque(t, _) | Kind::VecDeque(t, _),
+            Method::PushFront | Method::PushBack,
+            [r],
+        ) = (
+            self.store.fields()[op.field].kind,
+            op.method,
+            operands.as_slice(),
+        ) {
+            self.expect(*r, t, span)?;
+        }
         let (output, bounds) = self.store.verify(op, &types).ok_or_else(|| {
             Error::new(
                 span,

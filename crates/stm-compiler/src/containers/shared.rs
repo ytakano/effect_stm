@@ -87,7 +87,11 @@ fn shape(input: ParseStream, defs: &Definitions) -> Result<(Kind, u32)> {
     }
     name(input)?;
     input.parse::<Token![<]>()?;
-    let first = super::element_type(input, defs, &id)?;
+    let first = if id == "Queue" || id == "Deque" {
+        array::value_type(input, defs)?
+    } else {
+        super::element_type(input, defs, &id)?
+    };
     input.parse::<Token![,]>()?;
     let value = if id == "Map" {
         let t = ty(input, defs)?;
@@ -283,6 +287,22 @@ pub(super) fn module(
         let failed =
             (1..=shapes.len()).find(|&n| Store::shared(defs.clone(), &shapes[..n]).is_none());
         let span = failed.map_or(braces.span.close(), |n| declarations[n - 1].name.span());
+        if let Some(n) = failed.filter(|&n| n <= stm_ir::MAX_CELLS)
+            && let Kind::RingQueue(t, count) | Kind::RingDeque(t, count) = shapes[n - 1].kind
+            && let Some(width) = t.array_words(&defs)
+        {
+            let ty = comparison_type(&defs, t);
+            let words = u64::from(count) * u64::from(width);
+            return Error::new(
+                span,
+                format!(
+                    "invalid shared layout for {count} values of {ty} ({words} payload words), \
+                     maximum {} cells and {} pool nodes",
+                    u32::MAX,
+                    i32::MAX
+                ),
+            );
+        }
         Error::new(
             span,
             "invalid shared layout: expected 1..=32 fields and representable cell and node counts",
