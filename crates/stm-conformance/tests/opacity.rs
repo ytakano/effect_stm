@@ -1114,3 +1114,53 @@ fn c04_grouped_retry_limit_counts_two_conflicts_on_a_locked_sibling() {
         assert_eq!(db.into_values(), [2, 0]);
     }
 }
+
+// The gate models another CPU, which remains runnable during local control.
+// Use a task-local guard so paused owners also exercise non-Send attempts.
+#[test]
+fn c05_c06_c07_c10_controlled_fixed_stores() {
+    use stm_backends::Controlled;
+    struct Local;
+    struct Guard(std::marker::PhantomData<*mut ()>);
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static LIVE: AtomicUsize = AtomicUsize::new(0);
+    impl stm_spi::LocalControl for Local {
+        type Guard = Guard;
+        fn enter() -> Guard {
+            LIVE.fetch_add(1, Relaxed);
+            Guard(std::marker::PhantomData)
+        }
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            LIVE.fetch_sub(1, Relaxed);
+        }
+    }
+    contention::<Controlled<Global<Recorder>, Local>>(true, ConflictReason::Begin);
+    macro_rules! versioned {
+        ($module:path) => {{
+            use $module as width;
+            macro_rules! check {
+                ($backend:ident, $reason:ident) => {
+                    contention::<Controlled<width::model::$backend<Recorder>, Local>>(
+                        false,
+                        ConflictReason::$reason,
+                    );
+                };
+            }
+            check!(SsStm, Read);
+            check!(Tl2, Read);
+            check!(Norec, Begin);
+            check!(Dctl, Read);
+            check!(Dcotl, Read);
+            check!(Multiverse, Begin);
+            check!(TwoPlsfNoWait, Read);
+            contention::<width::model::TwoPlsfNoWait<Recorder>>(false, ConflictReason::Read);
+            concurrent::<Controlled<width::TwoPlsfNoWait, Local>>();
+        }};
+    }
+    versioned!(stm_backends);
+    #[cfg(feature = "version32")]
+    versioned!(stm_backends::v32);
+    assert_eq!(LIVE.load(Relaxed), 0);
+}
