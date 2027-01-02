@@ -134,6 +134,7 @@ fn convert(e: RefError) -> Failure {
         RefError::Limit => Failure::Limit,
         RefError::PoolExhausted => Failure::PoolExhausted,
         RefError::Full => Failure::Full,
+        RefError::StillReferenced => Failure::StillReferenced,
         RefError::Empty => Failure::Empty,
         RefError::Stm(f) => Failure::Stm(f),
     }

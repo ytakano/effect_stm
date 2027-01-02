@@ -1,9 +1,11 @@
 //! Sequential semantics for store-bound transactions. This host-only model
 //! uses standard collections and stages a private copy until Return. It
 //! models logical limits and shared pool capacity, not backend conflicts,
-//! generation counters, log sizes or the cost of accessing physical words.
+//! log sizes or the cost of accessing physical words. Explicit shared pools
+//! track generations because reuse is observable through reference equality.
 
 mod local;
+mod nodes;
 use super::FloatOp;
 use local::Scratch;
 use std::collections::{BTreeMap, VecDeque};
@@ -21,6 +23,7 @@ pub enum Failure {
     Missing,
     Limit,
     PoolExhausted,
+    StillReferenced,
     Stm(Fault),
 }
 type Result<T> = std::result::Result<T, Failure>;
@@ -28,6 +31,11 @@ type Result<T> = std::result::Result<T, Failure>;
 /// Fields, variants and symbols use declaration or registration order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
+    Ref {
+        pool: usize,
+        slot: usize,
+        generation: u32,
+    },
     Unit,
     Bool(bool),
     U32(u32),
@@ -498,7 +506,11 @@ impl Key {
     fn from_total(value: &Value) -> Result<Self> {
         let record = |fields: &[Value]| fields.iter().map(Self::from_total).collect::<Result<_>>();
         Ok(match value {
-            Value::Unit | Value::Array(_) | Value::F32Bits(_) | Value::F64Bits(_) => {
+            Value::Ref { .. }
+            | Value::Unit
+            | Value::Array(_)
+            | Value::F32Bits(_)
+            | Value::F64Bits(_) => {
                 return Err(Failure::Invalid);
             }
             Value::Bool(v) => Self::Bool(*v),
@@ -628,6 +640,8 @@ impl Ordered {
 
 #[derive(Clone)]
 enum Field {
+    Pool(nodes::Pool),
+    Root(Value),
     Var(u32),
     Values(Vec<Value>),
     Linear(Sequence),
@@ -709,6 +723,8 @@ impl<'a> Model<'a> {
             .fields()
             .iter()
             .map(|d| match d.kind {
+                Kind::Pool(..) => Field::Pool(nodes::Pool::default()),
+                Kind::Root(p) => Field::Root(nodes::null(p)),
                 Kind::Var => Field::Var(0),
                 Kind::Value(Ty::Value(Type::F32), None) if d.shared.is_none() => {
                     Field::Values(vec![Value::F32Bits(0)])
@@ -783,7 +799,7 @@ impl<'a> Model<'a> {
         let (mut fixed, mut grow) = (0, 0);
         for (d, field) in self.schema.fields().iter().zip(&self.fields) {
             let count = match field {
-                Field::Var(_) | Field::Values(_) => 0,
+                Field::Pool(_) | Field::Root(_) | Field::Var(_) | Field::Values(_) => 0,
                 Field::Linear(seq) if matches!(d.kind, Kind::List(_)) => seq.values.len(),
                 Field::Linear(seq) => seq.blocks.len(),
                 Field::Tree(tree) => tree.pages.0.iter().map(Vec::len).sum(),
@@ -821,6 +837,7 @@ impl<'a> Model<'a> {
         let decl = self.schema.fields()[op.field];
         let full = |n| decl.shared.is_some_and(|s| n >= s.capacity as usize);
         let output = match &mut self.fields[op.field] {
+            Field::Root(_) | Field::Pool(_) => return self.node_op(op, args),
             Field::Var(v) if op.method == Read => Value::U32(*v),
             Field::Var(v) => {
                 *v = args[0].word()?;
@@ -927,7 +944,7 @@ impl<'a> Model<'a> {
         }
         let mut pending = self.clone();
         let mut regs = Vec::with_capacity(code.len());
-        let Exit::Return(_, value) = pending.block(
+        let Exit::Return(output, value) = pending.block(
             signature,
             code,
             inputs,
@@ -938,7 +955,7 @@ impl<'a> Model<'a> {
         else {
             return Err(Failure::Invalid.into());
         };
-        if pending.scratch.iter().any(Scratch::unfilled) {
+        if output.is_internal() || pending.scratch.iter().any(Scratch::unfilled) {
             return Err(Failure::Invalid.into());
         }
         if pending.scratch.iter().any(Scratch::pending) {
@@ -1147,7 +1164,16 @@ impl<'a> Model<'a> {
                         .iter()
                         .position(|(s, _)| s == name)
                         .ok_or(Failure::Invalid)?;
-                    (Ty::Value(def.fields[n].1), fields[n].clone())
+                    let ty = match reg(*i)?.0 {
+                        Ty::Node(pool, _) => {
+                            self.schema
+                                .node_target(pool, Some(n))
+                                .ok_or(Failure::Invalid)?
+                                .0
+                        }
+                        _ => Ty::Value(def.fields[n].1),
+                    };
+                    (ty, fields[n].clone())
                 }
                 Step::Call(op, ids) => {
                     let mut args = Vec::new();
@@ -1216,6 +1242,31 @@ impl<'a> Model<'a> {
                         return Err(Failure::Stm(Fault::OutOfBounds).into());
                     }
                     (WORD, Value::U32(i))
+                }
+                Step::Construct {
+                    ty: Ty::Node(pool, id),
+                    tag: 0,
+                    fields,
+                } => {
+                    let node = Ty::Node(*pool, *id);
+                    if self.schema.node_target(*pool, None).map(|t| t.0) != Some(node)
+                        || defs.structure(*id).ok_or(Failure::Invalid)?.fields.len() != fields.len()
+                    {
+                        return Err(Failure::Invalid.into());
+                    }
+                    let fields = fields
+                        .iter()
+                        .enumerate()
+                        .map(|(n, i)| {
+                            let (actual, value) = reg(*i)?;
+                            if self.schema.node_target(*pool, Some(n)).map(|t| t.0) != Some(*actual)
+                            {
+                                return Err(Failure::Invalid);
+                            }
+                            Ok(value.clone())
+                        })
+                        .collect::<Result<_>>()?;
+                    (node, Value::Struct { id: *id, fields })
                 }
                 Step::Construct { ty, tag, fields } => {
                     let fields = fields

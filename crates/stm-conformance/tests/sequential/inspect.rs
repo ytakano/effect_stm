@@ -45,12 +45,27 @@ impl<B: Backend> Backend for Inspect<B> {
 
 impl<B: Backend> Inspect<B> {
     pub fn snapshot<const N: usize>() -> [u32; N] {
+        Self::snapshot_with_clock_retry(false)
+    }
+
+    // A separate DCTL/DCOTL reader can encounter the last writer's current
+    // timestamp. That conflict advances the clock, so one new begin suffices.
+    pub fn snapshot_with_clock_retry<const N: usize>(retry: bool) -> [u32; N] {
         let store = CURRENT.with_borrow(|current| current.as_ref().unwrap().upgrade().unwrap());
         let store = store.downcast_ref::<B::Store<N>>().unwrap();
         let mut scratch = B::scratch::<1, 0>();
         std::array::from_fn(|slot| {
             let mut tx = B::begin::<N, 1, 0>(store, &mut scratch).unwrap();
-            let value = tx.read(slot).unwrap();
+            let value = match tx.read(slot) {
+                Err(Fault::Conflict(stm::ConflictReason::Read)) if retry => {
+                    tx.abort();
+                    let mut next = B::begin::<N, 1, 0>(store, &mut scratch).unwrap();
+                    let value = next.read(slot).unwrap();
+                    next.commit().unwrap();
+                    return value;
+                }
+                result => result.unwrap(),
+            };
             tx.commit().unwrap();
             value
         })
