@@ -6,7 +6,7 @@
 
 **Rust でアクセス対象を静的に求める先例は [TORTIS](https://web.mit.edu/ha22286/www/papers/RTSS21.pdf) に、TL2 系と NOrec 系を共通 API で比較する先例は [optx-stm](https://docs.rs/crate/optx-stm/latest/source/README.md) にある。** EffectSTM はソフトウェアトランザクショナルメモリ（STM）のための専用言語（DSL）で、再実行してよい操作を限定する計画である。評価の焦点は、同じ取引をヒープ割り当てなしで複数の方式で実行し、ログの論理容量、試行上限、読み取りの整合性を共通の基準で比較できるかにある。
 
-以下は論文、仕様、公開 API、配布元の実装資料に基づく比較である。EffectSTM の[実装済みの7方式](../../crates/stm-backends/README.md)は、[標準5負荷の短縮試験](../../bench/README.md)で同じ取引と入力を使える。本測定と移植の進捗は[実装計画の完了欄](../../plan/archive/rust_stm_implementation_plan.md#92-実装順)に示す。既存実装の独立監査や追試は行っていない。個別の資料で確認できない機能の有無や、この組み合わせの新規性は断定しない。
+以下は論文、仕様、公開 API、配布元の実装資料に基づく比較である。EffectSTM の[実装済みの7方式](../../crates/stm-backends/guide.md)は、[標準5負荷の短縮試験](../../bench/README.md)で同じ取引と入力を使える。本測定と移植の進捗は[実装計画の完了欄](../../plan/archive/rust_stm_implementation_plan.md#92-実装順)に示す。既存実装の独立監査や追試は行っていない。個別の資料で確認できない機能の有無や、この組み合わせの新規性は断定しない。
 
 ## 近年の STM 研究（2023–2026年）
 
@@ -20,7 +20,7 @@ PPoPP、SPAA、ASPLOS などの会議録、学術誌、arXiv を対象に、STM 
 
 TL2 のように更新ごとに共通時計を進めると、別々のセルを更新するワーカーも同じメモリ位置に書き込む。[DCTL の原論文](https://doi.org/10.1145/3627535.3638472)（Algorithms 1–4）では、成功時は時計を読み、再試行時に加算する。別の書き手が残した版は開始時刻より厳密に小さいことを要求し、直前の書き手が自分なら同じ版でも読み取れる。派生方式の DCOTL は書込時の版の条件を緩める。[方式別の検査条件と具体例](papers/dctl.md)を参照。
 
-EffectSTM の `tl2-bounded` は時計予約の CAS を1回に限定する。このため `private-inc` で更新先が完全に分かれていても、時計予約に失敗して取引全体をやり直す場合がある。診断ビルドで **時計予約の失敗数、予約後に中止した件数、成功更新数** を分ければ、同期の競合と版数の消費を切り分けられる。[EffectSTM の DCTL](../../crates/stm-backends/README.md#dctl) は、遅延書き戻しに合わせて仮読取の前後にロックを検査し、成功更新の最後のロック取得を逐次化点とする。[DCOTL](../../crates/stm-backends/README.md#dcotl) は未読セルの上書きを許し、既読セルはロック取得前の版と書き手を読取時の記録と照合する。
+EffectSTM の `tl2-bounded` は時計予約の CAS を1回に限定する。このため `private-inc` で更新先が完全に分かれていても、時計予約に失敗して取引全体をやり直す場合がある。診断ビルドで **時計予約の失敗数、予約後に中止した件数、成功更新数** を分ければ、同期の競合と版数の消費を切り分けられる。[EffectSTM の DCTL](../../crates/stm-backends/guide.md#dctl) は、遅延書き戻しに合わせて仮読取の前後にロックを検査し、成功更新の最後のロック取得を逐次化点とする。[DCOTL](../../crates/stm-backends/guide.md#dcotl) は未読セルの上書きを許し、既読セルはロック取得前の版と書き手を読取時の記録と照合する。
 
 ### 長い読み取りと短い更新を両立できるか
 
@@ -28,7 +28,7 @@ EffectSTM の `tl2-bounded` は時計予約の CAS を1回に限定する。こ�
 
 Multiverse は通常の単一版の経路と、旧版を参照できる経路を並行して実行する。中止の履歴などを基に経路を選び、アドレス単位で旧版を保持するかを切り替える。図6では100万キーを入れた木で、1万キーの範囲照会が全操作の 0.01% だけ混じる条件も評価している。更新専用ワーカーを置くと、一部の比較方式は中止回数の上限に達し、照会を完了できないケースがあった。
 
-[EffectSTM の Multiverse](../../crates/stm-backends/README.md#multiverse) では、競合を経験した作業領域で次の試行を開始すると、読者の開始版を登録する。書き手は登録された読者が使う値をセルごとに最大2世代まで退避する。長い読取が複数の更新をまたげる一方、異なる世代を保護する読者が増えると更新側が履歴不足で中止し得る。
+[EffectSTM の Multiverse](../../crates/stm-backends/guide.md#multiverse) では、競合を経験した作業領域で次の試行を開始すると、読者の開始版を登録する。書き手は登録された読者が使う値をセルごとに最大2世代まで退避する。長い読取が複数の更新をまたげる一方、異なる世代を保護する読者が増えると更新側が履歴不足で中止し得る。
 
 計画の `mixed` は8セルの読取が90%を占める。ここで成功率が高くても、まれに来る長い読取が完了するとは限らない。初版の容量内で次の追加実験ができる。
 
@@ -55,7 +55,7 @@ EffectSTM は本体を制限し、`read` の失敗をその場で伝播できる
 | Pasqualin ら、[*Thread and Data Mapping in Software Transactional Memory: an Overview*](https://link.springer.com/article/10.1007/s10766-025-00796-1)（International Journal of Parallel Programming、2025） | STM が収集する共有・競合の情報から、スレッドとデータの配置を決める手法を整理したサーベイ | 同じ入力でも CPU やメモリの配置で結果が変わる。基準測定では配置を固定し、競合情報による動的な配置変更は別系列で測る |
 | Urbán・Fazekas、[*Performance Evaluation of Software Transactional Memory Implementations*](https://www.thinkmind.org/articles/icsea_2025_1_60_10048.pdf)（ICSEA 2025、§VI） | 配線経路を探索する Lee のアルゴリズムで Scala の10通りの STM API と Kotlin の1実装を比較。同じ実装でも API の表現で実行時間に差が出た | JVM での差を Rust の予測値に使うことはできない。生成器を固定して方式を比べる実験と、方式を固定して生成器を比べる実験を分ける理由になる |
 | Lopes・Castro・Romano、[*PIM-STM*](https://www.dpss.inesc-id.pt/~dcastro/assets/pdf/ASPLOS24.pdf)（ASPLOS 2024、図4） | UPMEM で STM の方式とメタデータの配置を比較。高競合の連結リストでは NOrec と Tiny 系で中止率が近くても、NOrec は競合を早く検出し中止までの損失時間が短かった | Awkernel への移植では、競合率に加えてどの操作まで実行してから中止したかを確認する。メモリ階層の異なる環境で順位が保たれるとは限らない |
-| Ramalhete・Correia・Felber、[*2PLSF: Two-Phase Locking with Starvation-Freedom*](https://doi.org/10.1145/3572848.3577433)（PPoPP 2023） | 読書きロックを用いて二相ロックでの飢餓を防ぐ。競合が続いても個々の取引を進めることを目標にする | [EffectSTM の 2PLSF](../../crates/stm-backends/README.md#2plsf) は待機と再試行を有限回に制限する。C10 で保持者停止中の打切りと再開後の再利用を確認する。飢餓回避の保証はなく、成功の偏りは別途調べる |
+| Ramalhete・Correia・Felber、[*2PLSF: Two-Phase Locking with Starvation-Freedom*](https://doi.org/10.1145/3572848.3577433)（PPoPP 2023） | 読書きロックを用いて二相ロックでの飢餓を防ぐ。競合が続いても個々の取引を進めることを目標にする | [EffectSTM の 2PLSF](../../crates/stm-backends/guide.md#2plsf) は待機と再試行を有限回に制限する。C10 で保持者停止中の打切りと再開後の再利用を確認する。飢餓回避の保証はなく、成功の偏りは別途調べる |
 
 ### プレプリントと検証範囲
 

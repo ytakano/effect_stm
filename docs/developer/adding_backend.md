@@ -1,6 +1,6 @@
 # バックエンドを追加する
 
-[開発ガイド](README.md) · [既存方式の実装と費用](../../crates/stm-backends/README.md)
+[開発ガイド](README.md) · [既存方式の実装と費用](../../crates/stm-backends/guide.md)
 
 ## 実装と登録
 

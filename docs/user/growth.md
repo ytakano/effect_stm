@@ -105,16 +105,16 @@ fn main() {
 - `run.user` は最後の利用者取引、`run.status` は管理処理の結果である。`Complete` のときも `user.result` を確認する。
   `user_counts` と `management_counts` で試行回数と競合回数を別々に集計する。
 - `AdditionLimit`、`ResubmissionLimit`、`Reserve` では上限や予算と不足情報を確認する。
-  `Prepare` や `Publish` の失敗が返した権利を保持し、[再公開・取消しの手順](../../crates/stm-host/README.md#手動の予約と再投入)に従う。
-- 末尾の空き区画は [明示的に回収](../../crates/stm-host/README.md#空の末尾区画の回収)できる。
+  `Prepare` や `Publish` の失敗が返した権利を保持し、[再公開・取消しの手順](../../crates/stm-host/guide.md#手動の予約と再投入)に従う。
+- 末尾の空き区画は [明示的に回収](../../crates/stm-host/guide.md#空の末尾区画の回収)できる。
   版の上限で止まった場合は全利用者を停止し、[排他保守と予約の再開](advanced/rebase.md)を行う。
 
 ### 動的ストアで要求を委譲する
 
-`features = ["delegation"]` で [委譲](../../crates/stm-delegation/README.md) を使える。`std` もこの機能を含む。
+`features = ["delegation"]` で [委譲](../../crates/stm-delegation/guide.md) を使える。`std` もこの機能を含む。
 複数のスレッドで一つの `Runtime` を共有し、ワーカーと管理用の作業領域はスレッドごとに作る。
 以下はホスト上で1ワーカーを使って空き不足からの再投入を確認する例である。
-`no_std` で委譲するときは `std::thread::yield_now` を[実行環境の待機関数](../../crates/stm-delegation/README.md#no_std-での利用)に置き換える。
+`no_std` で委譲するときは `std::thread::yield_now` を[実行環境の待機関数](../../crates/stm-delegation/guide.md#no_std-での利用)に置き換える。
 
 ```rust
 use effect_stm::prelude::*;

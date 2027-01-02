@@ -1,21 +1,30 @@
 # effect-stm-sync
 
-管理処理で使う、ヒープ割り当てのない `no_std` の排他制御。既定の feature はない。
-`TryMutex<T>` をスレッド間で共有するには `T: Send + Sync` が必要になる。
+This heap-free `no_std` crate provides mutual exclusion for EffectSTM
+management operations.
+It has no default features. Sharing a `TryMutex<T>` across threads requires
+`T: Send + Sync`.
 
-- `try_lock()` は1回だけ取得を試す。同じスレッドからの再取得を含め、使用中は
-  `TryLockError::WouldBlock` を返す。ガードは取得したスレッドで破棄すると解放される。
-- `try_with(f)` は取得に成功した場合だけ `f(&mut T)` を1回実行する。取得済みの
-  ガードでは `guard.with(f)` を使う。どちらも `f` の外まで panic が巻き戻ると、
-  解放前に poison を記録する。通常の戻り値が `Err` でも poison は記録しない。
-- `std` feature を有効にすると、ガード取得後に始まった panic でガードが破棄される場合も
-  poison を記録する。`no_std` ではガードを直接操作した場合に panic を検知できないため、
-  更新には `try_with` または `with` を使う。panic で中断された変更の巻き戻しは行わない。
-- poison 後は `try_lock`、`try_with`、`get_mut`、`into_inner` が、解放済みの値への
-  アクセスを `TryLockError::Poisoned` で拒否する。`into_inner` は失敗時にも値を破棄する。
-  `test-hooks` の `inspect` は試験用で、poison を解除せずに値を調べる。
+- `try_lock()` makes one acquisition attempt. If a guard is outstanding, even
+  on the calling thread, it returns `TryLockError::WouldBlock`. Dropping the
+  guard on the acquiring thread releases the lock.
+- `try_with(f)` calls `f(&mut T)` exactly once if it acquires the lock. If you
+  already hold the guard, use `guard.with(f)`. Both methods poison the mutex
+  before unlocking if a panic unwinds out of `f`. Returning `Err` normally
+  leaves the mutex unpoisoned.
+- With the `std` feature, dropping the guard during a panic that started after
+  acquisition also poisons the mutex. Without `std`, direct access through a
+  guard cannot detect a panic. Use `try_with` or `with` for updates. Poisoning
+  does not roll back interrupted changes.
+- Once the poisoned mutex is unlocked, `try_lock`, `try_with`, `get_mut` and
+  `into_inner` deny access with `TryLockError::Poisoned`. Even on failure,
+  `into_inner` drops the value. The `test-hooks` feature exposes `inspect` so
+  tests can examine the value without clearing the poison flag.
 
-排他制御には `atomic_refcell 0.1.14` の `try_borrow_mut` を使う。取得はポインタ幅の
-CAS 1回（成功時 Acquire）、解放は Release ストア1回で、poison フラグには
-`SeqCst` を使う。同期処理の時間と値以外の追加領域は O(1)。
-呼び出し側の処理時間や再試行回数はこの上限に含めない。
+The mutex uses `try_borrow_mut` from `atomic_refcell 0.1.14`. Acquisition takes
+one pointer-width compare-and-swap (`Acquire` on success), and release takes
+one `Release` store. The poison flag uses `SeqCst`. Synchronization takes O(1)
+time and O(1) space beyond the protected value, excluding the caller's work
+and retries.
+
+[EffectSTM repository](https://github.com/ytakano/effect_stm) · [MIT license](https://github.com/ytakano/effect_stm/blob/main/LICENSE)

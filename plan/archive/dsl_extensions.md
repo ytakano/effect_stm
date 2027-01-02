@@ -4,7 +4,7 @@
 
 設計案。M5 完了時点の [実装計画](rust_stm_implementation_plan.md) 第3〜7節、第9節を前提とする。
 DSL 拡張1〜4cの実装は [取引例](../../crates/stm-workloads/src/lib.rs) と
-[方式別の上限・検証手順](../../crates/stm-conformance/README.md) を参照。
+[方式別の上限・検証手順](../../crates/stm-conformance/guide.md) を参照。
 本書の大きな容量を使った例は記法を示す。実装済みの取引ごとの容量と探索境界は下記の通り。
 M6 の拡張負荷の測定と固定プールの性能比較は別途行う。
 
@@ -383,7 +383,7 @@ pub transaction pop(pool: Pool<256, ListNode>) -> u32 {
 スタック、FIFO、単方向リストには `Pool<4, ListNode>`、二分探索木には `Pool<3, TreeNode>` を使う。
 リストは先頭から3件まで探索し、木は根と左右の葉まで扱う。これを超えるリストの探索と
 孫を必要とする挿入は `Aborted(3)`。重複挿入と調べ終えた不在では0を返す。
-空き管理別の展開命令数とログ上限は [固定プールの4構造](../../crates/stm-conformance/README.md#固定プールの4構造) に記載した。
+空き管理別の展開命令数とログ上限は [固定プールの4構造](../../crates/stm-conformance/guide.md#固定プールの4構造) に記載した。
 
 ## 静的解析とコスト
 

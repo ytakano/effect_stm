@@ -52,7 +52,7 @@ do
 done
 ```
 
-このディレクトリの `Cargo.lock` を使います。STM の直接依存は [`effect-stm`](../../crates/effect-stm/README.md) だけです。
+このディレクトリの `Cargo.lock` を使います。STM の直接依存は [`effect-stm`](../../crates/effect-stm/guide.md) だけです。
 固定容量では実行時に `stm`、選択した方式の `stm-backends`、`stm-spi` を使い、
 アロケータは不要です。`explicit-layout` は使いません。
 [ボード別の QEMU 起動試験](boards/README.md)で、リンクと起動の手順、実行制御の検査範囲を確認できます。

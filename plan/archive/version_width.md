@@ -9,7 +9,7 @@
 [実装計画第9.2節](rust_stm_implementation_plan.md#92-実装順)の RB5 と区画版の拡張（#9〜#11）の後、[`SeqCst` を維持した最適化（OPT1〜OPT10）](seq_cst_optimization.md)の前に実装する。VW1〜VW4 が完了。
 
 [利用手順と保守費用](../../docs/user/advanced/rebase.md)、[測定手順と資源差](../../docs/validation/version_width.md)、
-[両幅の試験と履歴再生](../../crates/stm-conformance/README.md#版幅ごとの回帰試験)を参照。
+[両幅の試験と履歴再生](../../crates/stm-conformance/guide.md#版幅ごとの回帰試験)を参照。
 VW4 コミットを両幅の `SeqCst` 版の比較元とする。
 
 以下の第1〜4節は **VW4 当時の仕様**。当時は32ビットを既定とし、DCTL・DCOTL は両幅で32ビットの書き手 ID を共有していた。

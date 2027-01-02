@@ -20,7 +20,7 @@
 
 ## 並行実行を調べる
 
-- [履歴の判定と再生](../../crates/stm-conformance/README.md)では入力、観測と終了理由を照合する。
+- [履歴の判定と再生](../../crates/stm-conformance/guide.md)では入力、観測と終了理由を照合する。
 - [メモリ順序の検証](../../verification/weak-memory/README.md)では基準版、候補と除外範囲を区別する。
 - [SS-STM の読取経路](../../verification/ss-pair-ro/README.md)では縮小したモデルと実装の対応を確認する。
 

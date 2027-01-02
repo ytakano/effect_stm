@@ -45,7 +45,7 @@ fn main() -> Result<(), Failure> {
 }
 ```
 
-他の方式を使うときは[バックエンドを有効にし](../../crates/effect-stm/README.md#バックエンドを選ぶ)、
+他の方式を使うときは[バックエンドを有効にし](../../crates/effect-stm/guide.md#バックエンドを選ぶ)、
 `counter::Stm::<Tl2>::new()?` のように構築時に型を指定する。`db.worker()` は方式をストアから引き継ぐ。
 
 ## 反復とローカル変数

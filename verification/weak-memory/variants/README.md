@@ -54,7 +54,7 @@ DCTL・DCOTL の [writer](../../../crates/stm-backends/src/dctl/writer.rs) は�
 保守をまたぐ借用と異なる版幅の混用を拒否する既存のコンパイル試験は
 `visibility.log` に記録する。借用例は固定長 TL2 と区画版 NOrec、版幅の混用は全6方式を使う。
 
-[既存の履歴検査器](../../../crates/stm-conformance/README.md) で基準版は全方式、
+[既存の履歴検査器](../../../crates/stm-conformance/guide.md) で基準版は全方式、
 各候補は対象方式を検査する。2ワーカー各1試行、再試行なし、強制交代を除き途中交代は最大2回。
 
 - `stm-opacity/` は固定長2セル、C05〜C07 と逆方向・中止を含む6ケースの全選択列。

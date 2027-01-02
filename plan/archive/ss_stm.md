@@ -7,7 +7,7 @@
 現在は `SsStm` のストアに [`Runtime`](../../crates/stm-delegation/src/runtime.rs) を接続し、
 `AdaptiveParticipation` で委譲への参加・退出を、`MultiKeyDelegation` で委譲先の選択を行う。
 この構成でも各ワーカーは直接実行から始める。委譲を無効にした `SsStm` 単体は比較対象とする。
-[利用ガイド](../../crates/stm-delegation/README.md)、[実行可能な送金例](../../crates/stm-delegation/examples/bank.rs)、
+[利用ガイド](../../crates/stm-delegation/guide.md)、[実行可能な送金例](../../crates/stm-delegation/examples/bank.rs)、
 [比較結果と再現手順](../../bench/ss-stm/README.md)も参照。
 [実験版の API](https://github.com/ytakano/effect_stm/blob/289d90fc5050aaeb35df6af650fcd59e9e3ee6a2/crates/stm-k3/README.md)
 から、名称、設定の既定値、ワーカー登録方法、標準 DSL への対応を変更した。
@@ -40,7 +40,7 @@ assert_eq!(balance, 900);
 ```
 
 `std` では上記のフックを省略できる。`no_std` で委譲する場合は
-[実行環境の待機関数](../../crates/stm-delegation/README.md#no_std-での利用)を指定する。
+[実行環境の待機関数](../../crates/stm-delegation/guide.md#no_std-での利用)を指定する。
 スレッドの起動は呼出側が行う。各スレッドでループの外で一度だけ `worker()` を呼び、
 同じハンドルを使い回す。1件ずつ同期的に実行し、最初は直接実行する。
 `worker.run_report(call)?` では取引の結果、試行数、競合数を含むレポートと、
@@ -184,7 +184,7 @@ DSL の `check` や `retry` による[条件待機](../../docs/user/retry.md)は
 ### 固定長セル別版のログ探索
 
 [Issue #44](https://github.com/ytakano/effect_stm/issues/44) で、`effect-stm` の既定に
-[`ss-pair-ro`](../../crates/effect-stm/README.md#セル別-ss-stm-のログ探索) を加えた。
+[`ss-pair-ro`](../../crates/effect-stm/guide.md#セル別-ss-stm-のログ探索) を加えた。
 32・64ビットの固定長セル別版で使える。[区画版・待機・版共有での扱い](#区画版待機版共有のログ探索)は後述する。
 生成器は検証済みの取引を調べ、`stm-spi` の任意のヒントを発行する。
 各ヒントの既定実装は通常の処理に委ねる。
@@ -224,7 +224,7 @@ DSL の `check` や `retry` による[条件待機](../../docs/user/retry.md)は
 最大番号用の `usize` 1個と反復対ごとのカーソル・位置変数を使い、ログ配列の追加やヒープ確保はない。
 診断型の内訳用にだけワーカーごとに128バイトを追加した。スタックの最大使用量は未測定である。
 
-[競合履歴の検査](../../crates/stm-conformance/README.md#ss-stm-と要求委譲) と
+[競合履歴の検査](../../crates/stm-conformance/guide.md#ss-stm-と要求委譲) と
 [処理率、成功率、試行上限、遅延の測定](../../bench/ss-stm/pair_ro/README.md)を参照。
 
 ### 区画版・待機・版共有のログ探索

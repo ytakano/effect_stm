@@ -1,6 +1,6 @@
 # 検証手順とマージ判定
 
-[開発ガイド](README.md) · [試験一覧と再生](../../crates/stm-conformance/README.md)
+[開発ガイド](README.md) · [試験一覧と再生](../../crates/stm-conformance/guide.md)
 
 ## 通常の変更
 

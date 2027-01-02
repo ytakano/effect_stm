@@ -176,7 +176,7 @@ AArch64 は両幅とも272バイト。ループを一周してもスタックポ
 
 ## 再実行
 
-[ホスト試験のコマンド](../../crates/stm-conformance/README.md#長い取引)と
+[ホスト試験のコマンド](../../crates/stm-conformance/guide.md#長い取引)と
 [実装計画第9.3節](../../plan/archive/rust_stm_implementation_plan.md#93-ciと測定のコマンド仕様)を使う。
 `model` を使う通常の試験は `-- --skip exhaustive_` を指定する。
 以下は Stable の両ターゲット、Python 3、Clang、LLD、LLVM ツールと両 CPU の QEMU を使う。

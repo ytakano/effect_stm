@@ -3,7 +3,7 @@
 > [保存資料](../README.md) · 当時の計画と記録です。本文中の作業指示や未完了項目は現在の予定に含みません。
 
 [Issue #1](https://github.com/ytakano/effect_stm/issues/1) の仕様。V1〜V4 を実装済み。
-[実行例と再生方法](../../crates/stm-conformance/README.md#dsl-の値型)を参照。
+[実行例と再生方法](../../crates/stm-conformance/guide.md#dsl-の値型)を参照。
 [拡張1〜4c](dsl_extensions.md) の実行規則を引き継ぎ、引数・ローカル値・成功結果の型を広げる。
 [Issue #3 の型付きノード](typed_nodes.md) は V2 の構造体に各スカラー型を格納できる。共有セルへの配置はそちらで定める。
 両計画とも [実装計画](rust_stm_implementation_plan.md) 第10節の拡張であり、M6 の比較条件や行数は変えない。
@@ -137,7 +137,7 @@ V4 までの対象に `usize`、`isize`、小幅整数、浮動小数点は含�
 [整数の取引例](../../crates/stm-workloads/src/integers.rs)では、先に `u32` の印を更新する。
 例えば `signed64` の右シフトは `-3i64 >> 1` で結果の `value` が `-2i64` になり、印を確定する。
 `convert` で `Number::I32 { n: -1 }` を `Width::U64` に変換すると、
-`Arithmetic` で印も破棄する。[検証手順と上限](../../crates/stm-conformance/README.md#整数の演算と明示変換)を参照。
+`Arithmetic` で印も破棄する。[検証手順と上限](../../crates/stm-conformance/guide.md#整数の演算と明示変換)を参照。
 
 ## 4. 型検査、TIR と実行
 

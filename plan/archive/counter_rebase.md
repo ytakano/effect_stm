@@ -10,12 +10,12 @@
 [区画追加の D4](segmented_pool.md#5-実装順とマージ条件) 完了後、まず32ビットの `SeqCst` 版で
 RB1〜RB5 を実装・検証した。区画版の拡張後、[版幅切替の VW1〜VW4](version_width.md) で追加した64ビット版にも
 同じ保守契約を適用し、続く [`SeqCst` を維持した最適化（OPT1〜OPT10）](seq_cst_optimization.md)でもこの契約を守る。
-RB1 の[固定長 TL2 と保守 API](../../crates/stm-backends/README.md#固定長-tl2-の排他保守)、
-RB2 の[固定長 NOrec](../../crates/stm-backends/README.md#固定長-norec-の排他保守)と[両方式の区画版](../../crates/stm-host/README.md#区画版の排他保守と再開)、
-RB3 の[固定長 Multiverse](../../crates/stm-backends/README.md#multiverse-の排他保守)と[固定長 2PLSF](../../crates/stm-backends/README.md#2plsf-の排他保守)、
-RB4 の[固定長 DCTL・DCOTL](../../crates/stm-backends/README.md#固定長-dctldcotl-の排他保守)が完了した。
-RB5 では[固定長6方式の横断検査](../../crates/stm-backends/README.md#固定長の排他保守を横断して検査する)と
-[区画版の保守前後の履歴検査](../../crates/stm-conformance/README.md#区画版の保守を挟んだ検査)を完了した。
+RB1 の[固定長 TL2 と保守 API](../../crates/stm-backends/guide.md#固定長-tl2-の排他保守)、
+RB2 の[固定長 NOrec](../../crates/stm-backends/guide.md#固定長-norec-の排他保守)と[両方式の区画版](../../crates/stm-host/guide.md#区画版の排他保守と再開)、
+RB3 の[固定長 Multiverse](../../crates/stm-backends/guide.md#multiverse-の排他保守)と[固定長 2PLSF](../../crates/stm-backends/guide.md#2plsf-の排他保守)、
+RB4 の[固定長 DCTL・DCOTL](../../crates/stm-backends/guide.md#固定長-dctldcotl-の排他保守)が完了した。
+RB5 では[固定長6方式の横断検査](../../crates/stm-backends/guide.md#固定長の排他保守を横断して検査する)と
+[区画版の保守前後の履歴検査](../../crates/stm-conformance/guide.md#区画版の保守を挟んだ検査)を完了した。
 [Issue #9](https://github.com/ytakano/effect_stm/issues/9) で区画版の保守とその前後の履歴検査を6方式に広げた。
 [利用手順と費用の測定例](../../docs/validation/rebase.md)では停止・合流、保守、再開を分けて扱う。
 以下の例は32ビット版の数値を使う。64ビット版でも方式別の上限を読み替えて全受入条件を検査する。
@@ -74,7 +74,7 @@ ID の再発行は #7 の範囲に含めない。
 
 [SegmentedPool の予約・公開・取消し](segmented_pool.md#3-予約から公開取消しまで) に合わせ、
 区画版では RB2 の TL2・NOrec、I9 の DCTL・DCOTL・2PLSF・Multiverse が保守に対応する。
-I10A で [5種類の空き管理](../../crates/stm-host/README.md#区画の配置と管理領域の決め方)に広げた。
+I10A で [5種類の空き管理](../../crates/stm-host/guide.md#区画の配置と管理領域の決め方)に広げた。
 `WorkerFreeList<J>` の先頭は所属と範囲を照合する。`Indexed` の空き番号の並びと各段のビットも
 区画内の共有値として保持し、公開数、空き数、世代と同様に変更しない。
 Global Lock は区画の追加・回収に対応し、版を持たない。固定部だけを個別に保守できる API は公開しない。
@@ -113,7 +113,7 @@ Multiverse は読者登録と更新中の状態を検査してから現行値を
 
 固定部を `N₀` セル、1区画のノード数を `L`、管理語込みの1区画を `M` セルとする。
 最大区画数を `S`、公開区画数を `K`、過去の最大公開数を `H`、予約数を `Q ≤ 1` とする。
-[履歴の検査を含む保守時間](../../crates/stm-host/README.md#保守費用と確認方法)は TL2・DCTL・DCOTL・2PLSF・Multiverse で `O(1 + N₀ + S + H + (K+Q)M)`。
+[履歴の検査を含む保守時間](../../crates/stm-host/guide.md#保守費用と確認方法)は TL2・DCTL・DCOTL・2PLSF・Multiverse で `O(1 + N₀ + S + H + (K+Q)M)`。
 NOrec は `O(1 + S + H + QL)` で、ワーカー別のリストが J 本あればさらに `O(J)` を要する。
 最大区画数分の領域を新設しない。保守の追加作業領域・スタックは `O(1)`、ヒープ割当は0回。
 保留中の実体は既存の予約予算で数え、所有者の追加管理情報は `O(1)` とする。
