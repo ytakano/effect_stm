@@ -154,20 +154,27 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--board", choices=BOARDS)
     parser.add_argument("--width", type=int, choices=(32, 64))
+    parser.add_argument("--emulated-atomic64", action="store_true",
+                        help="explicit M55 privileged single-core opt-in, requires --board m55 --width 64")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--backend", choices=BACKENDS)
     group.add_argument("--single", action="store_true", help="boot every backend separately")
     group.add_argument("--probes", action="store_true", help="interrupt and scheduling tests")
     args = parser.parse_args()
+    if args.emulated_atomic64 and (args.board != "m55" or args.width != 64):
+        parser.error("emulation requires --board m55 --width 64")
+    if args.board in (None, "m55") and args.width == 64 and not args.emulated_atomic64:
+        parser.error("M55 has no native AtomicU64. Use --board m55 --width 64 --emulated-atomic64")
+    extra = ["emulated-atomic64"] if args.emulated_atomic64 else []
     for board in [args.board] if args.board else BOARDS:
         width = args.width or (32 if board == "m55" else 64)
         if args.probes:
-            image = build(board, width, ["probes"])
-            check(board, image, 0x7ff, True)
+            image = build(board, width, ["probes", "boundaries"] if extra else ["probes"])
+            check(board, image, 0x17ff if extra else 0x7ff, True)
             continue
         features = [args.backend] if args.backend else BACKENDS
         for selected in ([[b] for b in features] if args.single else [features]):
-            image = build(board, width, selected)
+            image = build(board, width, selected + extra)
             expected = sum(1 << BACKENDS.index(b) for b in selected)
             check(board, image, expected)
 

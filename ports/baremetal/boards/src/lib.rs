@@ -1,5 +1,12 @@
 //! QEMU board image. Architecture-specific startup and exception entry live in start.S.
 #![no_std]
+#[cfg(feature = "boundaries")]
+mod boundaries;
+#[cfg(all(
+    feature = "emulated-atomic64",
+    not(all(target_arch = "arm", target_os = "none", not(target_has_atomic = "64")))
+))]
+compile_error!("emulated-atomic64 requires the privileged single-core M55 board");
 #[cfg(feature = "probes")]
 mod probes;
 #[cfg(feature = "probes")]
@@ -146,6 +153,10 @@ pub extern "C" fn run_trials() -> u32 {
     #[cfg(feature = "probes")]
     {
         flags |= probes::run() << 8;
+        #[cfg(feature = "boundaries")]
+        {
+            flags |= u32::from(boundaries::run()) << 12;
+        }
     }
     flags
 }

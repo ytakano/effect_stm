@@ -26,6 +26,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "portable-atomic"
+version = "1.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.109"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -65,6 +71,7 @@ dependencies = [
 name = "stm-backends"
 version = "0.1.0"
 dependencies = [
+ "portable-atomic",
  "stm-spi",
 ]
 
@@ -80,6 +87,8 @@ name = "stm-board"
 version = "0.1.0"
 dependencies = [
  "effect-stm",
+ "portable-atomic",
+ "stm-backends",
  "stm-baremetal",
 ]
 
