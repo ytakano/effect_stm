@@ -5,6 +5,7 @@
 
 use super::version::{self, AtomicVersion, Version};
 use crate::atomic::{self, Native, Observer};
+use crate::controlled::{Controllable, Held, Region};
 use crate::diagnostics::ss::{Counts, Diagnostics, validation};
 use crate::layout::{Destinations, Layout, Segments, Slot};
 use core::{marker::PhantomData, sync::atomic::AtomicU32};
@@ -135,7 +136,9 @@ pub struct Tx<
     P,
     D: Diagnostics,
     L: Layout<Cell> = (),
+    G: Region = (),
 > {
+    control: G,
     layout: L,
     hook: PhantomData<H>,
     store: &'a Store<N>,
@@ -247,6 +250,20 @@ impl<H: Observer, P: Backoff, D: Diagnostics> Backend for Bounded<H, P, D> {
     }
 }
 
+impl<C: stm_spi::LocalControl, H: Observer, P: Backoff, D: Diagnostics> Controllable<C>
+    for Bounded<H, P, D>
+{
+    type ControlledTx<'a, const N: usize, const R: usize, const W: usize> =
+        Tx<'a, N, R, W, H, P, D, (), Held<C>>;
+
+    fn begin_controlled<'a, const N: usize, const R: usize, const W: usize>(
+        store: &'a Self::Store<N>,
+        scratch: &'a mut Self::Scratch<R, W>,
+    ) -> Result<Self::ControlledTx<'a, N, R, W>, Fault> {
+        Ok(Tx::begin(store, scratch, ()))
+    }
+}
+
 impl<H: Observer, P: Backoff, D: Diagnostics> SegmentedBackend for Bounded<H, P, D> {
     type Cell = Cell;
     fn init_cell(value: u32) -> Cell {
@@ -284,12 +301,14 @@ impl<
     P,
     D: Diagnostics,
     L: Layout<Cell>,
-> Tx<'a, N, R, W, H, P, D, L>
+    G: Region,
+> Tx<'a, N, R, W, H, P, D, L, G>
 {
     fn begin(store: &'a Store<N>, scratch: &'a mut Scratch<R, W, P, D>, layout: L) -> Self {
         scratch.counts.count(|d| &mut d.attempts);
         scratch.conflict = usize::MAX;
         Self {
+            control: G::default(),
             layout,
             hook: PhantomData,
             store,
@@ -416,7 +435,8 @@ impl<
     P,
     D: Diagnostics,
     L: Layout<Cell>,
-> Tx<'_, N, R, W, H, P, D, L>
+    G: Region,
+> Tx<'_, N, R, W, H, P, D, L, G>
 {
     fn prepare(&mut self) -> Result<(), Fault> {
         let limit = Version::MAX - 1;
@@ -424,6 +444,7 @@ impl<
         let limit = version::limit::<H>(limit);
         let writes = &mut self.scratch.writes[..self.write_len];
         writes.sort_unstable_by_key(|write| write.slot);
+        self.control.enter();
         for write in writes {
             let cell = self.layout.get(&self.store.cells, write.slot)?;
             let word = &cell.version;
@@ -761,7 +782,8 @@ impl<
     P,
     D: Diagnostics,
     L: Layout<Cell>,
-> Drop for Tx<'_, N, R, W, H, P, D, L>
+    G: Region,
+> Drop for Tx<'_, N, R, W, H, P, D, L, G>
 {
     fn drop(&mut self) {
         self.rollback();
@@ -776,7 +798,8 @@ impl<
     P,
     D: Diagnostics,
     L: Layout<Cell>,
-> Attempt for Tx<'_, N, R, W, H, P, D, L>
+    G: Region,
+> Attempt for Tx<'_, N, R, W, H, P, D, L, G>
 {
     fn prefetch_reads(&mut self, slots: &[usize]) {
         if self.read_len != 0 {
@@ -948,7 +971,8 @@ impl<
     P,
     D: Diagnostics,
     L: Layout<Cell>,
-> AttemptAccess for Tx<'_, N, R, W, H, P, D, L>
+    G: Region,
+> AttemptAccess for Tx<'_, N, R, W, H, P, D, L, G>
 {
     fn read_slot(&self, index: usize) -> Option<usize> {
         self.scratch.reads[..self.read_len]
@@ -970,7 +994,8 @@ impl<
     P,
     D: Diagnostics,
     L: Layout<Cell>,
-> AttemptLog for Tx<'_, N, R, W, H, P, D, L>
+    G: Region,
+> AttemptLog for Tx<'_, N, R, W, H, P, D, L, G>
 {
     fn read_count(&self) -> usize {
         self.read_len
@@ -991,7 +1016,8 @@ impl<
     P,
     D: Diagnostics,
     L: Layout<Cell>,
-> BranchWrites for Tx<'_, N, R, W, H, P, D, L>
+    G: Region,
+> BranchWrites for Tx<'_, N, R, W, H, P, D, L, G>
 {
     fn save_writes(&self, dst: &mut [u32]) -> Option<usize> {
         let dst = dst.get_mut(..self.write_len)?;

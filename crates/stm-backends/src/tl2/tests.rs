@@ -631,3 +631,23 @@ fn segmented_self_lock_distinguishes_high_bits_and_rolls_back_at_exhaustion() {
         assert_eq!(segments.map(|s| s.map(Tl2::into_value)), [[31, 40]]);
     }
 }
+
+#[test]
+fn controlled_validation_failure_preserves_reservation_and_restores_lock_before_exit() {
+    use crate::controlled::tests::{Boundary::*, Probe, check};
+    type B = crate::Controlled<Bounded<Probe, ()>, Probe>;
+    let store = B::init([10, 20]);
+    let mut scratch = B::scratch::<1, 1>();
+    let mut tx = B::begin(&store, &mut scratch).unwrap();
+    assert_eq!(tx.read(1), Ok(20));
+    update(&store, 1, 25).unwrap();
+    tx.write(0, 99).unwrap();
+    assert_eq!(tx.commit(), Err(Fault::Conflict(Validation)));
+    check(10, &[Enter(4), Exit(10)]);
+    state(&store, &scratch, 2, [10, 25], [0, 2]);
+    let mut tx = B::begin(&store, &mut scratch).unwrap();
+    tx.write(0, 15).unwrap();
+    tx.commit().unwrap();
+    check(7, &[Enter(1), Exit(7)]);
+    state(&store, &scratch, 3, [15, 25], [6, 2]);
+}

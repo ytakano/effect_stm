@@ -7,6 +7,7 @@
 
 use super::version::{self, AtomicVersion, Version};
 use super::{NorecCell as Cell, norec_value};
+use crate::controlled::{Controllable, Held, Region};
 use crate::layout::{Destinations, Layout, Segments};
 use crate::{
     atomic::{self, Native, Observer},
@@ -52,7 +53,8 @@ pub struct Scratch<const R: usize, const W: usize, D> {
     counts: D,
 }
 
-pub struct Tx<'a, const N: usize, const R: usize, const W: usize, H, D, L = ()> {
+pub struct Tx<'a, const N: usize, const R: usize, const W: usize, H, D, L = (), G: Region = ()> {
+    control: G,
     layout: L,
     store: &'a Store<N>,
     scratch: &'a mut Scratch<R, W, D>,
@@ -94,6 +96,18 @@ impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
         store: &'a Store<N>,
         scratch: &'a mut Scratch<R, W, D>,
     ) -> Result<Self::Tx<'a, N, R, W>, Fault> {
+        Tx::begin(store, scratch, ())
+    }
+}
+
+impl<C: stm_spi::LocalControl, H: Observer, D: Diagnostics> Controllable<C> for Bounded<H, D> {
+    type ControlledTx<'a, const N: usize, const R: usize, const W: usize> =
+        Tx<'a, N, R, W, H, D, (), Held<C>>;
+
+    fn begin_controlled<'a, const N: usize, const R: usize, const W: usize>(
+        store: &'a Self::Store<N>,
+        scratch: &'a mut Self::Scratch<R, W>,
+    ) -> Result<Self::ControlledTx<'a, N, R, W>, Fault> {
         Tx::begin(store, scratch, ())
     }
 }
@@ -178,8 +192,8 @@ impl<H: Observer, D: Diagnostics> SegmentedBackend for Bounded<H, D> {
     }
 }
 
-impl<'a, const N: usize, const R: usize, const W: usize, H: Observer, D, L: Layout<Cell>>
-    Tx<'a, N, R, W, H, D, L>
+impl<'a, const N: usize, const R: usize, const W: usize, H: Observer, D, L: Layout<Cell>, G: Region>
+    Tx<'a, N, R, W, H, D, L, G>
 {
     fn begin(
         store: &'a Store<N>,
@@ -193,6 +207,7 @@ impl<'a, const N: usize, const R: usize, const W: usize, H: Observer, D, L: Layo
             return Err(Fault::Conflict(ConflictReason::Begin));
         }
         Ok(Tx {
+            control: G::default(),
             layout,
             store,
             scratch,
@@ -232,6 +247,7 @@ impl<const N: usize> Store<N> {
         &self,
         snapshot: Version,
         limit: Version,
+        control: &mut impl Region,
         counts: &mut impl Diagnostics,
     ) -> Result<Option<Version>, Fault> {
         let next = snapshot
@@ -239,16 +255,27 @@ impl<const N: usize> Store<N> {
             .filter(|&v| v <= limit)
             .ok_or(Fault::VersionExhausted)?;
         counts.cas();
-        Ok(version::cas::<H>(&self.seq, snapshot, snapshot + 1)
-            .ok()
-            .map(|_| next))
+        control.enter();
+        if version::cas::<H>(&self.seq, snapshot, snapshot + 1).is_ok() {
+            Ok(Some(next))
+        } else {
+            control.leave();
+            Ok(None)
+        }
     }
 }
 
-impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics, L: Layout<Cell>>
-    Tx<'_, N, R, W, H, D, L>
+impl<
+    const N: usize,
+    const R: usize,
+    const W: usize,
+    H: Observer,
+    D: Diagnostics,
+    L: Layout<Cell>,
+    G: Region,
+> Tx<'_, N, R, W, H, D, L, G>
 {
-    fn commit_with_limit(self, limit: Version) -> Result<(), Fault> {
+    fn commit_with_limit(mut self, limit: Version) -> Result<(), Fault> {
         let Scratch { log, counts } = &mut *self.scratch;
         let writes = log.writes();
         if writes.is_empty() {
@@ -258,17 +285,21 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
             .layout
             .destinations::<W, _>(&self.store.cells, writes)?;
         let cell = pins.lookup();
-        let next = match self.store.try_acquire::<H>(self.snapshot, limit, counts)? {
-            Some(next) => next,
-            None => {
-                let snapshot = self
-                    .store
-                    .revalidate::<H>(&self.layout, log.reads(), counts)?;
-                self.store
-                    .try_acquire::<H>(snapshot, limit, counts)?
-                    .ok_or(Fault::Conflict(ConflictReason::WriteLock))?
-            }
-        };
+        let next =
+            match self
+                .store
+                .try_acquire::<H>(self.snapshot, limit, &mut self.control, counts)?
+            {
+                Some(next) => next,
+                None => {
+                    let snapshot = self
+                        .store
+                        .revalidate::<H>(&self.layout, log.reads(), counts)?;
+                    self.store
+                        .try_acquire::<H>(snapshot, limit, &mut self.control, counts)?
+                        .ok_or(Fault::Conflict(ConflictReason::WriteLock))?
+                }
+            };
         // Only write() populated this log, checking every slot against
         // this store. No fallible work remains while the sequence is odd.
         for (i, write) in writes.iter().enumerate() {
@@ -279,19 +310,28 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
     }
 }
 
-impl<const N: usize, const R: usize, const W: usize, H, D, L> Drop for Tx<'_, N, R, W, H, D, L> {
+impl<const N: usize, const R: usize, const W: usize, H, D, L, G: Region> Drop
+    for Tx<'_, N, R, W, H, D, L, G>
+{
     fn drop(&mut self) {
         self.scratch.log.reset();
     }
 }
 
 impl_log_access!(
-    Tx<'_, N, R, W, H, D, L>,
-    H: Observer, D: Diagnostics, L: Layout<Cell>
+    Tx<'_, N, R, W, H, D, L, G>,
+    G: Region, H: Observer, D: Diagnostics, L: Layout<Cell>
 );
 
-impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics, L: Layout<Cell>>
-    Attempt for Tx<'_, N, R, W, H, D, L>
+impl<
+    const N: usize,
+    const R: usize,
+    const W: usize,
+    H: Observer,
+    D: Diagnostics,
+    L: Layout<Cell>,
+    G: Region,
+> Attempt for Tx<'_, N, R, W, H, D, L, G>
 {
     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
         let cell = self.layout.get(&self.store.cells, slot)?;
