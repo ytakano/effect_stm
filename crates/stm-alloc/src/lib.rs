@@ -12,6 +12,7 @@ compile_error!("stm-alloc requires 64-bit atomic operations for the segment tabl
 use alloc::vec::Vec;
 mod containers;
 mod hosted;
+pub mod logs;
 mod pool;
 #[cfg(feature = "pool-diagnostic")]
 mod pool_diagnostic;
@@ -60,7 +61,7 @@ pub mod spi {
         pub(super) id: usize,
         pub(super) width: usize,
         pub(super) fixed: B::Store<N>,
-        pub(super) table: Table<B::Cell>,
+        pub(super) table: Table<B::Cell, S>,
     }
 }
 
@@ -84,7 +85,7 @@ struct Descriptor<C> {
     users: AtomicUsize,
 }
 
-struct Table<C> {
+struct Table<C, const S: usize> {
     owner: usize,
     width: usize,
     segments: Vec<Descriptor<C>>,
@@ -112,12 +113,12 @@ impl Snapshot {
     }
 }
 
-struct View<'a, C> {
+struct View<'a, C, const S: usize = 0> {
     segments: &'a [Descriptor<C>],
     width: usize,
 }
 
-impl<C> SegmentGuard<C> for View<'_, C> {
+impl<C, const S: usize> SegmentGuard<C> for View<'_, C, S> {
     type Cell<'a>
         = AtomicRef<'a, C>
     where
@@ -128,17 +129,45 @@ impl<C> SegmentGuard<C> for View<'_, C> {
         let cells = self.segments.get(offset / self.width)?.cells.borrow();
         AtomicRef::filter_map(cells, |v| v.as_ref()?.get(offset % self.width))
     }
+
+    // Resolve all external dereferences before the first value is stored.
+    // Keep the frame small for partially populated stores.
+    #[inline(never)]
+    fn with_segments<T>(&self, publish: impl FnOnce(&[&[C]], usize) -> T) -> Option<T> {
+        match self.segments.len() {
+            0 => Some(publish(&[], self.width)),
+            1..=4 => self.pin::<4, T>(publish),
+            5..=32 => self.pin::<32, T>(publish),
+            _ => self.pin::<S, T>(publish),
+        }
+    }
+}
+
+impl<C, const S: usize> View<'_, C, S> {
+    #[inline(never)]
+    fn pin<const MAX: usize, T>(&self, publish: impl FnOnce(&[&[C]], usize) -> T) -> Option<T> {
+        let n = self.segments.len();
+        let mut pins = [const { None }; MAX];
+        for (pin, segment) in pins.get_mut(..n)?.iter_mut().zip(self.segments) {
+            *pin = Some(segment.cells.borrow());
+        }
+        let mut refs: [&[C]; MAX] = [&[]; MAX];
+        for (slot, pin) in refs.iter_mut().zip(&pins[..n]) {
+            *slot = pin.as_deref()?.as_deref()?;
+        }
+        Some(publish(&refs[..n], self.width))
+    }
 }
 
 /// Pins a snapshot through all backend cleanup, including implicit abort.
-pub struct Guard<'a, C> {
-    view: View<'a, C>,
+pub struct Guard<'a, C, const S: usize = 0> {
+    view: View<'a, C, S>,
     users: &'a AtomicUsize,
     snapshot: Snapshot,
     exclusive: bool,
 }
 
-impl<C> SegmentGuard<C> for Guard<'_, C> {
+impl<C, const S: usize> SegmentGuard<C> for Guard<'_, C, S> {
     type Cell<'a>
         = AtomicRef<'a, C>
     where
@@ -148,9 +177,13 @@ impl<C> SegmentGuard<C> for Guard<'_, C> {
     fn cell(&self, offset: usize) -> Option<Self::Cell<'_>> {
         self.view.cell(offset)
     }
+
+    fn with_segments<T>(&self, publish: impl FnOnce(&[&[C]], usize) -> T) -> Option<T> {
+        self.view.with_segments(publish)
+    }
 }
 
-impl<C> Drop for Guard<'_, C> {
+impl<C, const S: usize> Drop for Guard<'_, C, S> {
     fn drop(&mut self) {
         if self.exclusive {
             self.users.store(0, SeqCst);
@@ -162,26 +195,26 @@ impl<C> Drop for Guard<'_, C> {
 
 const BUSY: BeginError = BeginError::Fault(Fault::Conflict(ConflictReason::Begin));
 
-impl<C> Table<C> {
+impl<C, const S: usize> Table<C, S> {
     fn current(&self) -> Snapshot {
         Snapshot(self.current.load(SeqCst))
     }
 
-    fn view(&self, published: usize) -> View<'_, C> {
+    fn view(&self, published: usize) -> View<'_, C, S> {
         View {
             segments: &self.segments[..published],
             width: self.width,
         }
     }
 
-    fn acquire(&self, exclusive: bool) -> Result<Guard<'_, C>, BeginError> {
+    fn acquire(&self, exclusive: bool) -> Result<Guard<'_, C, S>, BeginError> {
         if self.issued.is_poisoned() {
             return Err(BeginError::Poisoned);
         }
         self.register(self.current(), exclusive)
     }
 
-    fn register(&self, snapshot: Snapshot, exclusive: bool) -> Result<Guard<'_, C>, BeginError> {
+    fn register(&self, snapshot: Snapshot, exclusive: bool) -> Result<Guard<'_, C, S>, BeginError> {
         let published = snapshot.published();
         let view = self.view(published);
         let users = view.segments.last().map_or(&self.empty_users, |d| &d.users);
@@ -321,7 +354,7 @@ impl<B: SegmentedBackend, const N: usize, const S: usize> Store<B, N, S> {
 
 impl<B: SegmentedBackend, const N: usize, const S: usize> SegmentedStore for Store<B, N, S> {
     type Backend = B;
-    type Tx<'a, const R: usize, const W: usize> = B::SegmentTx<'a, N, R, W, Guard<'a, B::Cell>>;
+    type Tx<'a, const R: usize, const W: usize> = B::SegmentTx<'a, N, R, W, Guard<'a, B::Cell, S>>;
 
     fn begin<'a, const R: usize, const W: usize>(
         &'a self,
@@ -337,6 +370,29 @@ mod tests {
     use super::*;
     use stm_backends::GlobalLock;
     use stm_spi::Backend;
+
+    #[test]
+    fn pinned_slices_cover_only_published_segments() {
+        for n in [0, 1, 4, 5, 32, 33] {
+            let data = [&[1, 2][..]; 33];
+            let db = Store::<GlobalLock, 1, 33>::try_new([0], 2, &data[..n]).unwrap();
+            let guard = db.table.acquire(false).unwrap();
+            assert_eq!(
+                guard.with_segments(|pages, width| {
+                    assert_eq!((pages.len(), width), (n, 2));
+                    for (i, page) in pages.iter().enumerate() {
+                        for (j, cell) in page.iter().enumerate() {
+                            assert!(core::ptr::eq(cell, &*guard.cell(i * width + j).unwrap()));
+                        }
+                    }
+                    n
+                }),
+                Some(n)
+            );
+            drop(guard);
+            assert!(db.table.acquire(true).is_ok());
+        }
+    }
 
     #[test]
     fn a_poisoned_table_stops_both_entry_paths() {

@@ -20,6 +20,15 @@ pub trait SegmentGuard<C> {
         C: 'a;
 
     fn cell(&self, offset: usize) -> Option<Self::Cell<'_>>;
+
+    /// Supply a dense table of pinned segments and their common width.
+    /// Growing logs use this optional operation to avoid a stack array per
+    /// write. Every slice must agree with `cell` for the whole callback.
+    /// Either return None without invoking it, or call it exactly once and
+    /// return its result, with infallible cleanup even after publication.
+    fn with_segments<T>(&self, _publish: impl FnOnce(&[&[C]], usize) -> T) -> Option<T> {
+        None
+    }
 }
 
 /// Extends a fixed store with cells governed by its *same* concurrency

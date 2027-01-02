@@ -102,7 +102,7 @@ impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, T, M: Se
     fn begin_pinned<'a, const R: usize, const W: usize>(
         &'a self,
         cx: &'a mut B::Scratch<R, W>,
-        guard: crate::Guard<'a, B::Cell>,
+        guard: crate::Guard<'a, B::Cell, S>,
     ) -> Result<<Self as SegmentedStore>::Tx<'a, R, W>, BeginError> {
         let generation = guard.snapshot.generation();
         let mut tx =
