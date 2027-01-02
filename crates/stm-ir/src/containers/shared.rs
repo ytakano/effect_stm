@@ -1,5 +1,5 @@
-//! Automatic placement. Both pools refer to the same prefix of user fields,
-//! but have disjoint headers, node identifiers and payload widths.
+//! Automatic placement. The fixed and growable container pools share a prefix
+//! of user fields, which also holds any dedicated reference pools.
 use super::*;
 
 // Length, two endpoint IDs, index head and number of occupied index slots.
@@ -52,7 +52,7 @@ impl Field {
     ) -> Option<Self> {
         use Kind::*;
         let width = |t: Ty| match t {
-            Ty::Array(..) => None,
+            Ty::Array(..) | Ty::Ref(_) | Ty::Node(..) => None,
             _ => t.words(definitions).filter(|n| (1..=64).contains(n)),
         };
         let ring_width = |t: Ty| match t {
@@ -61,6 +61,11 @@ impl Field {
         };
         let (header, node) = match kind {
             Var => (1, 0),
+            Root(_) if shared.is_some() => (1, 0),
+            Pool(id, capacity) if shared.is_some() => {
+                let stride = nodes::payload_words(definitions, id)?.checked_add(2)?;
+                (capacity.checked_mul(stride)?.checked_add(1)?, 0)
+            }
             Value(t, n) => (n.unwrap_or(1).checked_mul(width(t)?)?, 0),
             RingQueue(t, c) | RingDeque(t, c) if c > 0 => {
                 (2u32.checked_add(c.checked_mul(ring_width(t)?)?)?, 0)
@@ -92,6 +97,8 @@ impl Shared {
             return None;
         }
         match self.kind {
+            Kind::Root(_) if self.initial.is_none() && n == 1 => Some(self.kind),
+            Kind::Pool(_, c) if self.initial.is_none() && c == n && c < 1 << 31 => Some(self.kind),
             Kind::Value(Ty::Value(_), count)
                 if self.initial.is_none() && count.unwrap_or(1) == n =>
             {
@@ -131,7 +138,7 @@ impl Kind {
 }
 
 #[derive(Default)]
-struct Pool {
+struct ContainerPool {
     count: u32,
     width: u32,
 }
@@ -159,11 +166,16 @@ impl Store {
             needs_index[i] = true;
         }
         let mut fields = Vec::with_capacity(declarations.len());
-        let (mut fixed, mut grow) = (Pool::default(), Pool::default());
+        let (mut fixed, mut grow) = (ContainerPool::default(), ContainerPool::default());
         let (mut prefix, mut initial) = (0u32, 0u32);
         let mut growable_arrays = false;
         for (i, &decl) in declarations.iter().enumerate() {
             let kind = decl.physical_kind(&definitions)?;
+            if let Kind::Root(pool) = kind
+                && !matches!(declarations.get(pool)?.kind, Kind::Pool(..))
+            {
+                return None;
+            }
             let mut field = Field::new(&definitions, kind, prefix, Some(decl))?;
             let nodes = kind.nodes(decl.capacity);
             if needs_index[i] {
@@ -210,12 +222,18 @@ impl Store {
             shared.segments = segments;
             shared.initial_segments = initial.div_ceil(size);
         }
-        Some(Self {
+        let store = Self {
             definitions,
             fields,
             layout: shared.growable.unwrap_or(fixed),
             shared_layout: Some(shared),
-        })
+        };
+        for (i, field) in store.fields.iter().enumerate() {
+            if matches!(field.kind, Kind::Pool(..)) {
+                store.incoming_bound(i)?;
+            }
+        }
+        Some(store)
     }
 
     pub fn shared_layout(&self) -> Option<SharedLayout> {

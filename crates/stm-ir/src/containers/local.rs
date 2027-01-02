@@ -114,6 +114,9 @@ impl Local {
     /// Widen before multiplication and adding headers so diagnostics can
     /// report the full requested footprint even for an oversized layout.
     pub fn words(self, defs: &Definitions) -> Option<u64> {
+        if self.element().is_internal() {
+            return None;
+        }
         let width = u64::from(self.element().local_target(None, defs)?.words(defs)?);
         let (n, header) = match self.shape() {
             Self::Queue(n) => (n, 2),

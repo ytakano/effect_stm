@@ -25,15 +25,17 @@ impl ConstantValue {
         let get = |i: usize| registers.get(i)?.integer();
         let number = match step {
             Step::Construct {
-                ty: Ty::Value(Type::Struct(_)),
+                ty: Ty::Value(Type::Struct(_)) | Ty::Node(..),
                 fields,
                 ..
             } => {
                 return Self::Record(fields.iter().copied().map(get).collect());
             }
             Step::Project(i, name) => {
-                let (Some(Ty::Value(Type::Struct(id))), Some(Self::Record(fields))) =
-                    (types.get(*i), registers.get(*i))
+                let (
+                    Some(Ty::Value(Type::Struct(id)) | Ty::Node(_, id)),
+                    Some(Self::Record(fields)),
+                ) = (types.get(*i), registers.get(*i))
                 else {
                     return Self::Unknown;
                 };
@@ -160,6 +162,9 @@ struct Verifier<'a> {
     value_locals: Vec<Ty>,
     values: Values,
     types: Vec<Ty>,
+    // Inlined parameters alias caller registers. Linked records are never
+    // parameters, even when their fields would be legal parameters.
+    function_base: usize,
     constants: Vec<ConstantValue>,
     instructions: usize,
     components: usize,
@@ -226,6 +231,22 @@ enum Flow {
 }
 
 impl Store {
+    /// A helper can carry references to declared pools. Whole linked records
+    /// stay in expressions, and neither type crosses a transaction boundary.
+    fn signature_type(&self, ty: Ty, helper: bool) -> bool {
+        match ty {
+            Ty::Ref(p) => {
+                helper
+                    && self
+                        .fields
+                        .get(p)
+                        .is_some_and(|f| matches!(f.kind, Kind::Pool(..)))
+            }
+            Ty::Node(..) | Ty::Unit => false,
+            _ => ty.words(&self.definitions).is_some(),
+        }
+    }
+
     /// Check the whole shared transaction and compute the upper bounds used
     /// for code generation. Parameters must form the initial ordered prefix.
     pub fn verify_shared(&self, args: &[Ty], output: Ty, code: &[Step]) -> Option<Bounds> {
@@ -316,6 +337,7 @@ impl Store {
                 ..Values::default()
             },
             types: Vec::new(),
+            function_base: 0,
             constants: Vec::new(),
             instructions: args.len(),
             components: 0,
@@ -331,7 +353,9 @@ impl Store {
         };
         let mut param_ticks = 0u32;
         for (i, &ty) in args.iter().enumerate() {
-            if ty == Ty::Unit || !matches!(code.get(i),Some(Step::Param(p)) if *p==i) {
+            if !self.signature_type(ty, matches!(placement, Placement::Logical))
+                || !matches!(code.get(i),Some(Step::Param(p)) if *p==i)
+            {
                 return None;
             }
             v.push(&code[i], ty, None)?;
@@ -421,7 +445,13 @@ impl Verifier<'_> {
         if self.store.shared_layout().is_none() || !matches!(step, Step::Literal(_)) {
             self.components += match storage {
                 Ty::Value(t) => self.values.width(t)?,
-                Ty::Array(..) | Ty::FixedStr(_) | Ty::SymbolId => 1,
+                Ty::Node(pool, id) => {
+                    if self.store.node_target(pool, None)?.0 != storage {
+                        return None;
+                    }
+                    self.store.definitions.structure(id)?.fields.len()
+                }
+                Ty::Ref(_) | Ty::Array(..) | Ty::FixedStr(_) | Ty::SymbolId => 1,
                 Ty::Unit => 0,
             };
             if self.components > MAX_REGISTERS {
@@ -443,7 +473,11 @@ impl Verifier<'_> {
     }
 
     fn reg(&self, i: usize) -> Option<Ty> {
-        self.types.get(i).copied().filter(|t| *t != Ty::Unit)
+        match *self.types.get(i)? {
+            Ty::Unit => None,
+            Ty::Node(..) if i < self.function_base => None,
+            ty => Some(ty),
+        }
     }
 
     fn expect(&self, i: usize, ty: Ty) -> Option<()> {
@@ -465,7 +499,10 @@ impl Verifier<'_> {
             self.store.shared_layout()?;
             self.uses_arrays = true;
         }
-        if output.words(&self.store.definitions)? == 0 {
+        if !self.store.signature_type(
+            output,
+            depth > 0 || matches!(self.placement, Placement::Logical),
+        ) {
             return None;
         }
         let mut frame = Frame {
@@ -637,6 +674,13 @@ impl Verifier<'_> {
             prefix &= matches!(
                 step,
                 Step::Literal(_)
+                    | Step::Call(
+                        Operation {
+                            method: Method::Null | Method::IsNull | Method::SameRef,
+                            ..
+                        },
+                        _
+                    )
                     | Step::Construct { .. }
                     | Step::Project(..)
                     | Step::Binary(..)
@@ -861,7 +905,9 @@ impl Verifier<'_> {
                 Step::Inline { ref body, output } => {
                     let outer = std::mem::take(&mut self.locals);
                     let values = std::mem::take(&mut self.value_locals);
+                    let base = std::mem::replace(&mut self.function_base, self.types.len());
                     let helper = self.function(body, output, path, depth + 1)?;
+                    self.function_base = base;
                     self.value_locals = values;
                     self.locals = outer;
                     path = helper.returns;
@@ -999,7 +1045,9 @@ impl Verifier<'_> {
                 ref fields,
             } => {
                 let d = match ty {
-                    Ty::Value(Type::Struct(id)) if tag == 0 => defs.structure(id)?,
+                    Ty::Value(Type::Struct(id)) | Ty::Node(_, id) if tag == 0 => {
+                        defs.structure(id)?
+                    }
                     Ty::Value(Type::Enum(id)) => defs.enumeration(id)?.variants.get(tag)?,
                     _ => return None,
                 };
@@ -1007,16 +1055,17 @@ impl Verifier<'_> {
                     return None;
                 }
                 for ((_, t), &i) in d.fields.iter().zip(fields) {
-                    self.expect(i, Ty::Value(*t))?;
+                    self.expect(i, ty.member(*t)?)?;
                 }
                 Some(ty)
             }
             Step::Project(i, ref name) => {
-                let Ty::Value(Type::Struct(id)) = self.reg(i)? else {
+                let ty = self.reg(i)?;
+                let (Ty::Value(Type::Struct(id)) | Ty::Node(_, id)) = ty else {
                     return None;
                 };
                 let field = defs.structure(id)?.fields.iter().find(|f| f.0 == *name)?;
-                Some(Ty::Value(field.1))
+                ty.member(field.1)
             }
             Step::Binary(op, a, b) => {
                 use Binary::*;

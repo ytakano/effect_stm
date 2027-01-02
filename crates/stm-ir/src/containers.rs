@@ -3,6 +3,7 @@
 //! raw offset or a runtime field handle.
 use crate::{CompareOp, Comparison, Definitions, MAX_CELLS, Type, Value};
 mod local;
+mod nodes;
 mod shared;
 pub use local::{Local, LocalLayout, LocalMethod, MAX_LOCAL_WORDS};
 mod verify;
@@ -39,6 +40,10 @@ pub fn written_locals(code: &[Step]) -> std::collections::BTreeSet<usize> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ty {
     Value(Type),
+    /// A generation-tagged reference to a shared pool declaration.
+    Ref(usize),
+    /// A record with self references, specialized to (pool, structure).
+    Node(usize, usize),
     /// A single immutable register containing all encoded elements.
     Array(Type, u32),
     SymbolId,
@@ -58,10 +63,15 @@ pub fn scalar_words(t: Type) -> u32 {
 }
 
 impl Ty {
+    /// Internal words must never pass through a public codec or container.
+    pub fn is_internal(self) -> bool {
+        matches!(self, Self::Ref(_) | Self::Node(..))
+    }
+
     /// Type of a whole mutable value or one of its structure fields.
-    /// Excludes container-specific types and all internal reference types.
+    /// A reference may only be replaced as a whole.
     pub fn local_target(self, field: Option<usize>, defs: &Definitions) -> Option<Ty> {
-        if !defs.is_valid() || !matches!(self, Self::Value(_)) {
+        if !defs.is_valid() || !matches!(self, Self::Value(_) | Self::Ref(_)) {
             return None;
         }
         self.words(defs)?;
@@ -78,7 +88,9 @@ impl Ty {
         match self {
             Self::Value(t) => defs.comparison(t),
             Self::SymbolId | Self::FixedStr(1..=124) => Comparison::Total,
-            Self::Unit | Self::FixedStr(_) | Self::Array(..) => Comparison::None,
+            Self::Ref(_) | Self::Node(..) | Self::Unit | Self::FixedStr(_) | Self::Array(..) => {
+                Comparison::None
+            }
         }
     }
 
@@ -103,9 +115,12 @@ impl Ty {
         }
     }
 
+    /// Encoded width only. The store checks pool identity and public visibility.
     pub fn words(self, defs: &Definitions) -> Option<u32> {
         let width = |s: &crate::StructDef| s.fields.iter().map(|f| scalar_words(f.1)).sum::<u32>();
         match self {
+            Self::Ref(_) => Some(1),
+            Self::Node(_, id) if defs.has_refs(id) => nodes::payload_words(defs, id),
             Self::Array(..) => self.array_words(defs),
             Self::Value(t) if t.is_scalar() => Some(scalar_words(t)),
             Self::Value(Type::Struct(i)) if !defs.is_node(i) => Some(width(defs.structure(i)?)),
@@ -123,6 +138,10 @@ impl Ty {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Var,
+    /// A dedicated fixed pool (structure, capacity) in the shared prefix.
+    Pool(usize, u32),
+    /// A single reference to the specified pool declaration.
+    Root(usize),
     /// Scalar or fixed array. Even length-one arrays require an index.
     Value(Ty, Option<u32>),
     RingQueue(Ty, u32),
@@ -176,6 +195,14 @@ enum Placement {
 pub enum Method {
     Read,
     Write,
+    Alloc,
+    Free,
+    Null,
+    IsNull,
+    SameRef,
+    /// The optional ordinal selects one payload field.
+    NodeRead(Option<usize>),
+    NodeWrite(Option<usize>),
     ReadField(usize),
     WriteField(usize),
     /// The first argument is a logical position relative to the current front.
@@ -344,6 +371,9 @@ impl Store {
         use Method::*;
         use Ty::Unit;
         let field = *self.fields.get(op.field)?;
+        if matches!(field.kind, Pool(..) | Root(_)) {
+            return self.node_operation(op, args);
+        }
         if let DequeRead { inner, .. } | DequeWrite { inner, .. } = op.method {
             if op.limit.is_some() {
                 return None;
@@ -533,7 +563,7 @@ impl Store {
         // Count even repeated word accesses. A read or write consumes one
         // tick. Additional ticks cover control flow and bounded scans.
         let (reads, writes, steps, temp) = match (field.kind, op.method) {
-            (Value(..), _) => return None,
+            (Value(..) | Pool(..) | Root(_), _) => return None,
             (Var, Read) => (1, 0, 0, 1),
             (Var, _) => (0, 1, 0, 1),
             (_, Len) => (3, 0, 0, 3),
