@@ -1,4 +1,7 @@
 // QEMU pc, qemu64. Multiboot v1 address fields describe the raw -kernel image.
+.set STACK_BYTES, 256 * 1024
+.set STACK_PAINT, 0xa55a5aa5
+
 .section .boot,"ax"
 .code32
 .balign 4
@@ -32,6 +35,11 @@ _start:
     // The PC's xAPIC MMIO page lies in PDPT[3], PDE[503]. Map it uncached.
     movl $(io_pd + 3), pdpt + 3*8
     movl $0xfee0009b, io_pd + 503*8
+    // Paint all three adjacent stacks before using any of them.
+    mov $low_base, %edi
+    mov $(3 * STACK_BYTES / 4), %ecx
+    mov $STACK_PAINT, %eax
+    rep stosl
     xor %esi, %esi              // BSP
 #endif
 
@@ -90,15 +98,17 @@ halt:
 pml4:   .skip 4096
 pdpt:   .skip 4096
 ram_pd: .skip 4096
-    .skip 256 * 1024
-low_top:
-
 #ifdef PROBES
 io_pd:  .skip 4096
 idt:    .skip 4096
-    .skip 256 * 1024
+#endif
+low_base:
+    .skip STACK_BYTES
+low_top:
+#ifdef PROBES
+    .skip STACK_BYTES
 high_top:
-    .skip 256 * 1024
+    .skip STACK_BYTES
 secondary_top:
 
 .section .rodata
@@ -111,6 +121,22 @@ idtr:
 .set TICK,  0x20
 .set WAKE,  0x30
 .set AP_BASE, 0x8000
+
+// BSP low-stack watermark, in bytes, including interrupt frames. This is a
+// lower bound on peak stack demand. Skipped slots, writes matching the paint
+// and interrupts during the scan can hide stack use.
+.global stack_used
+stack_used:
+    mov $low_base, %edi
+    mov $(STACK_BYTES / 4), %ecx
+    mov $STACK_PAINT, %eax
+    repe scasl
+    jne 1f
+    xor %eax, %eax
+    ret
+1:
+    lea 4(,%rcx,4), %eax
+    ret
 
 // The probe machine has exactly two CPUs with xAPIC IDs 0 and 1. QEMU
 // accepts INIT followed by one SIPI without a physical reset delay.
