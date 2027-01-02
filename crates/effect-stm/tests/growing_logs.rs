@@ -294,3 +294,151 @@ fn graph_worker_crosses_segments_then_reuses_logs_after_trim_and_republication()
     assert_eq!(warm.result.unwrap(), boundary + 3 * 256);
     assert_eq!(warm.stats.resubmissions, 0);
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn delegated_recheck_expands_then_releases_wait_registration() {
+    use effect_stm::LogDelegation::*;
+    use std::task::{Context, Poll, Waker};
+    for mode in [CommonCapacity, ActualCapacity] {
+        let db = graph::builder()
+            .delegation(2)
+            .log_growth::<1, 0>(limits())
+            .log_delegation(mode)
+            .waiters(1)
+            .build()
+            .unwrap();
+        let mut other = db.worker().unwrap();
+        other.push(42).result.unwrap();
+        let mut w = db.worker().unwrap();
+        let mut context = Context::from_waker(Waker::noop());
+        {
+            let mut future = std::pin::pin!(w.wait_async().take_if(0, 43));
+            for _ in 0..4 {
+                assert!(future.as_mut().poll(&mut context).is_pending());
+            }
+            assert_eq!(other.take_if(0, 42).result.unwrap(), 42);
+            let mut done = false;
+            for _ in 0..8 {
+                if let Poll::Ready(r) = future.as_mut().poll(&mut context) {
+                    assert_eq!(r.result.unwrap(), 43);
+                    assert_eq!((r.stats.read_growths, r.stats.write_growths), (1, 1));
+                    assert!(r.stats.condition_resubmissions >= 2);
+                    done = true;
+                    break;
+                }
+            }
+            assert!(done);
+        }
+        assert_eq!(w.wait().take_if(0, 44).result.unwrap(), 44);
+        assert_eq!(other.fetch(0).result.unwrap(), 45);
+    }
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn cancel_or_close_after_allocating_never_replays_the_pending_write() {
+    use effect_stm::{LogDelegation, WaitError};
+    use std::task::{Context, Poll, Waker};
+    for mode in [LogDelegation::CommonCapacity, LogDelegation::ActualCapacity] {
+        let db = graph::builder()
+            .waiters(1)
+            .log_growth::<0, 0>(limits())
+            .delegation(2)
+            .log_delegation(mode)
+            .build()
+            .unwrap();
+        let mut w = db.worker().unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        {
+            let mut cancelled = std::pin::pin!(w.wait_async().push(99));
+            assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(w.log_capacity(), (256, 0));
+        assert_eq!(db.store().management().storage_info().unwrap().published, 0);
+        let inserted = w.push(42);
+        assert_eq!(inserted.result.unwrap(), 1);
+        assert_eq!(inserted.stats.read_growths, 0);
+        w.release_log_blocks();
+        {
+            let mut pending = std::pin::pin!(w.wait_async().take_if(0, 42));
+            assert!(pending.as_mut().poll(&mut cx).is_pending());
+            db.store().close_waiters();
+            let Poll::Ready(r) = pending.as_mut().poll(&mut cx) else {
+                panic!()
+            };
+            assert!(matches!(
+                r.result,
+                Err(ExecutionError::Wait(WaitError::Maintenance))
+            ));
+            assert_eq!(
+                (
+                    r.stats.read_growths,
+                    r.stats.resubmissions,
+                    r.stats.attempts
+                ),
+                (1, 0, 1)
+            );
+        }
+        drop(w);
+        assert!(db.into_store().into_values().unwrap().items().eq([42]));
+    }
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn failure_after_a_wake_retires_the_registration_and_preserves_shared_data() {
+    use std::task::{Context, Poll, Waker};
+    let db = graph::builder()
+        .log_growth::<32, 0>(LogLimits {
+            max_blocks: 0,
+            ..limits()
+        })
+        .waiters(1)
+        .build()
+        .unwrap();
+    let mut w = db.worker().unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut other = effect_stm::logs::Worker::<_, 32, 32>::direct(db.store(), limits()).unwrap();
+    let push = graph::push::bind(db.store(), 7);
+    assert_eq!(
+        effect_stm::logs::block_on(other.run(push, graph::push::K, None))
+            .result
+            .unwrap(),
+        1
+    );
+    {
+        let mut pending = std::pin::pin!(w.wait_async().take_if(0, 8));
+        assert!(pending.as_mut().poll(&mut cx).is_pending());
+        let take = graph::take_if::bind(db.store(), 0, 7);
+        assert_eq!(
+            effect_stm::logs::block_on(other.run(take, graph::take_if::K, None))
+                .result
+                .unwrap(),
+            7
+        );
+        let Poll::Ready(report) = pending.as_mut().poll(&mut cx) else {
+            panic!()
+        };
+        assert!(matches!(
+            report.result,
+            Err(ExecutionError::Logs(
+                LogSide::Write,
+                LogGrowthError::BlockLimit
+            ))
+        ));
+        assert_eq!(
+            (
+                report.stats.condition_resubmissions,
+                report.stats.resubmissions
+            ),
+            (2, 0)
+        );
+    }
+    assert_eq!(w.fetch(0).result.unwrap(), 8);
+    {
+        let mut again = std::pin::pin!(w.wait_async().take_if(0, 10));
+        assert!(again.as_mut().poll(&mut cx).is_pending());
+    }
+    assert_eq!(w.fetch(0).result.unwrap(), 8);
+}
