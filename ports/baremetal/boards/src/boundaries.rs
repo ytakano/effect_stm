@@ -8,9 +8,11 @@ use effect_stm::{Attempt, Backend, Controlled, Fault, LocalControl};
 use portable_atomic::AtomicU64;
 use stm_backends::model::{FixedFixture, SegmentFixture};
 
+#[inline(never)]
 fn carry() -> bool {
     let before = masked();
-    let word = AtomicU64::new(0xffff_fffe);
+    static WORD: AtomicU64 = AtomicU64::new(0);
+    let word = core::hint::black_box(&WORD);
     word.store(0xffff_ffff, SeqCst);
     masked() == before
         && word.compare_exchange(0x1_ffff_ffff, 1, SeqCst, SeqCst) == Err(0xffff_ffff)
