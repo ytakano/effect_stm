@@ -116,7 +116,7 @@ cargo +stable test --locked --manifest-path "$candidate/Cargo.toml" \
 2ワーカー、各1試行、実行可能なワーカー間の割込み最大2回で、C05〜C07、順序反転、中止、
 読取専用と破棄、sum8 と fill8 を Global Lock と TL2・NOrec の両幅で探索する。
 `target/stm-opacity/opt-*.txt` から先頭の `opt-` を除くと
-[全探索](../../crates/stm-conformance/README.md#版幅ごとの回帰試験)で対応するファイル名になる。
+[全探索](../../crates/stm-conformance/guide.md#版幅ごとの回帰試験)で対応するファイル名になる。
 区画版や保守前後を含む全探索の対象は採用構成とする。
 
 ## OPT5 の再集計と採否
@@ -161,7 +161,7 @@ python3 -B -m unittest bench.opt.test_run bench.opt.segmented.test_run bench.opt
 
 ### VW4 と同じ構成の回帰検査
 
-[版幅ごとの回帰試験](../../crates/stm-conformance/README.md#版幅ごとの回帰試験)で
+[版幅ごとの回帰試験](../../crates/stm-conformance/guide.md#版幅ごとの回帰試験)で
 保守・区画の公開と回収・失敗後の再利用を検査した。差分試験は debug と release で各93件合格。
 有限探索は測定に使うソースのコピーで次のように行った。
 

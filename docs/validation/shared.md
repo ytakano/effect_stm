@@ -17,7 +17,7 @@
 | SH3 | [固定容量と混在構成](../../crates/stm-conformance/tests/shared_model.rs)を[独立した論理モデル](../../crates/stm-reference/tests/shared.rs)と照合した。Queue、Deque、List、Map、Set の容量1と N、同時充足、超過、満杯時の置換・重複、木の分割・併合、複合取引の後段失敗を含む。 |
 | SH4 | [区画の拡張と回収](../../crates/stm-conformance/tests/shared_storage.rs)で、初期0・上限・超過、両端に空きのあるブロック、固定部と拡張部の空き管理、公開済み区画の境界、予約・公開・取消しの権利、末尾回収・保守・再追加を検査した。通常の `run` で追加せず、空き回復、バイト予算と再投入上限を確認した。 |
 | SH5 | [独立した利用クレート](../../crates/stm-conformance/tests/visibility.rs)で標準と明示指定を分離した。方式選択だけでは旧構文・ハンドル・明示配置を利用できず、`explicit-layout` 有効時は別モジュールで両 API を使える。標準5負荷と拡張4負荷の結果は[測定条件の移行](#測定条件の移行)に示す。 |
-| SH6 | [利用ガイド](../user/shared.md)の4例、[保守](../user/advanced/rebase.md)、[ジョブ登録例](../../crates/stm-conformance/examples/dispatch.rs)、[型付き Layout](../user/advanced/typed_layout.md)の5例、[実装計画](../../plan/archive/rust_stm_implementation_plan.md)第2節の例、[適合性試験の説明](../../crates/stm-conformance/README.md)の6例を独立したクレートで実行した。必要な例に限りホストと低レベル機能を追加した。 |
+| SH6 | [利用ガイド](../user/shared.md)の4例、[保守](../user/advanced/rebase.md)、[ジョブ登録例](../../crates/stm-conformance/examples/dispatch.rs)、[型付き Layout](../user/advanced/typed_layout.md)の5例、[実装計画](../../plan/archive/rust_stm_implementation_plan.md)第2節の例、[適合性試験の説明](../../crates/stm-conformance/guide.md)の6例を独立したクレートで実行した。必要な例に限りホストと低レベル機能を追加した。 |
 | SH7 | 下記の構成別の検査、正しさ・安全性と性能・計算量の独立レビュー、G05 と短縮試験を完了した。 |
 
 ### 回帰試験とビルド
@@ -182,7 +182,7 @@ cargo +stable run --locked --release -p stm-conformance --features version64 \
 - Global Lock は開始 CAS が最大1回で本体を含めて保持する。TL2 は最大 W+1 回で、整列・検証に
   O((W+R) log(W+2)) を見込む。NOrec の更新 CAS は最大2回で、共有読取 r 回に対する再検証は
   O((r+1)R)。DCTL・DCOTL は最大 W+2 回、2PLSF は最大 6+5W 回、Multiverse は最大9回。
-  区画表の登録 CAS は別に最大1回。[方式ごとのロック保持範囲と上限](../../crates/stm-host/README.md#計算量とメモリの上限)を参照。
+  区画表の登録 CAS は別に最大1回。[方式ごとのロック保持範囲と上限](../../crates/stm-host/guide.md#計算量とメモリの上限)を参照。
   追加の添字検査や変換がロック保持中に行われる場合があり、保持時間の差は今回の検査から定量化できない。
 - 公開中の合計 C セルに対し値は 4C バイト、ワーカー P 人のログは O(P × (R+W))。
   方式別の管理語、区画表、退役待ちの区画と世代履歴は別に必要になる。区画版では書戻し前の参照保持に

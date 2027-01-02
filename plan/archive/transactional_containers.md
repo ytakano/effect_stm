@@ -121,12 +121,12 @@ UTF-8 を途中で切らず、正規化せずバイト列順に比較する。
 辞書付きは `segmented_with_symbols` を使う。最大区画数と区画当たりのノード数の積を
 宣言の `Pool<32, ContainerNode>` に合わせる。`ContainerNode` は複数種類のコンテナが共有する
 内部ノードを表す予約名で、利用者は個々のコンテナの要素型を指定する。
-[自動拡張](../../crates/stm-host/README.md#自動拡張)では
+[自動拡張](../../crates/stm-host/guide.md#自動拡張)では
 `stm_host::run_with_growth(call, &mut cx, policy, &mut manager, growth)` が
 実際の確保で空きが足りない場合だけ、上限内で追加と再投入を行う。
 手動で追加する場合は `run` の終了報告の `shortage` を `db.management().reserve` に渡す。
 予約できたら取引外で prepare・publish し、必要なら複数回に分けて要求全体を再投入する。
-予約不要、予算不足、管理操作の競合や取消しは[既存の管理契約](../../crates/stm-host/README.md)に従う。
+予約不要、予算不足、管理操作の競合や取消しは[既存の管理契約](../../crates/stm-host/guide.md)に従う。
 末尾区画は try_trim・try_reclaim で回収する。版の排他保守をまたいだ予約は resume_growth で再開する。
 
 ## 資源上限

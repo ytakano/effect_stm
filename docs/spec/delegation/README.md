@@ -1,6 +1,6 @@
 # 競合した要求の委譲
 
-[仕様一覧](../README.md) · [同期 API](../../../crates/stm-delegation/README.md) · [非同期 API](../../user/async_delegation.md)
+[仕様一覧](../README.md) · [同期 API](../../../crates/stm-delegation/guide.md) · [非同期 API](../../user/async_delegation.md)
 
 ## 対象と構成
 

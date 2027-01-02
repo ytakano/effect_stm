@@ -23,7 +23,7 @@
 - [TL2](backends.md) だけなら `default-features = false, features = ["tl2", "version64"]` とし、
   `Stm::<Tl2>::new()?` で構築する。`all-backends` は8方式を有効にする。
 - セルごとに版を持つ場合は `default-features = false, features = ["ss-pair-ro", "version64"]` とする。
-  `ss-pair-ro` は `ss-ordered` と `ss-stm` を含む。[ログ探索の違い](../../crates/effect-stm/README.md#セル別-ss-stm-のログ探索)も参照。
+  `ss-pair-ro` は `ss-ordered` と `ss-stm` を含む。[ログ探索の違い](../../crates/effect-stm/guide.md#セル別-ss-stm-のログ探索)も参照。
 - [版幅](advanced/version_width.md)の指定を省くと通常は64ビットになる。
   他の依存元が `version32` を要求する環境で64ビットの標準型を使うには `version64` を明示する。
   両幅を有効にすると、ストアごとに型で幅を選べる。

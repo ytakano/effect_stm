@@ -5,10 +5,10 @@
 [Issue #3](https://github.com/ytakano/effect_stm/issues/3) の仕様。N1 の[型付き Arena](../../crates/stm-workloads/src/readings.rs)と
 N2 の[型付き Pool](../../crates/stm-workloads/src/chains.rs)、N3 のリストと二分探索木、
 N4 の[複数ワードの共有フィールド](../../crates/stm-workloads/src/samples.rs)を実装済み。
-検査と再生の手順は [Arena](../../crates/stm-conformance/README.md#型付き-arena)、
-[Pool](../../crates/stm-conformance/README.md#型付き-pool)、
-[リストと二分探索木](../../crates/stm-conformance/README.md#型付きリストと二分探索木)、
-[複数ワード](../../crates/stm-conformance/README.md#複数ワードの共有フィールド)を参照。
+検査と再生の手順は [Arena](../../crates/stm-conformance/guide.md#型付き-arena)、
+[Pool](../../crates/stm-conformance/guide.md#型付き-pool)、
+[リストと二分探索木](../../crates/stm-conformance/guide.md#型付きリストと二分探索木)、
+[複数ワード](../../crates/stm-conformance/guide.md#複数ワードの共有フィールド)を参照。
 [DSL 拡張1〜4c](dsl_extensions.md) の演算、場所の解決、上限付き探索、参照と空き管理を引き継ぐ。
 [DSL の値型](dsl_value_types.md) の V1・V2 を前提とする。N4 は V4 の整数も使用する。
 
@@ -188,7 +188,7 @@ Arena で参照と右辺が既知の場合、全体の読取は解決1・読取3
   スカラー領域の重複規則と結果を検査する。ノードの型・配置を含むプログラムのハッシュは移行後の定義で照合する。
 - **N2　型付き Pool**　STM 3方式と空き管理4方式の全12組で、容量1での再確保と値・リンクのゼロ化、
   古い参照、右辺による解放、世代上限、最後の空きの競合を検査する。管理情報も含め全セルを独立に照合する。
-- **N3　単方向リストと二分探索木**　[4c の探索境界](../../crates/stm-conformance/README.md#固定プールの4構造)を使う。
+- **N3　単方向リストと二分探索木**　[4c の探索境界](../../crates/stm-conformance/guide.md#固定プールの4構造)を使う。
   リストは `Pool<4, ListNode>` への先頭追加と先頭3件で最初に一致した id の削除を行う。
   重複 id を許し、残る値と順序を独立した配列モデルと照合する。先頭・途中・末尾の削除は1、
   最後まで調べた不在は0、未探索の4件目があれば `Aborted(3)`。

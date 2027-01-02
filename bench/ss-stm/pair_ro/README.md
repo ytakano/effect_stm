@@ -1,7 +1,7 @@
 # 固定長セル別 SS-STM の条件付き更新
 
 [Issue #44](https://github.com/ytakano/effect_stm/issues/44) ｜ [実装仕様](../../../plan/archive/ss_stm.md#固定長セル別版のログ探索) ｜
-[設定と従来の探索への戻し方](../../../crates/effect-stm/README.md#セル別-ss-stm-のログ探索) ｜
+[設定と従来の探索への戻し方](../../../crates/effect-stm/guide.md#セル別-ss-stm-のログ探索) ｜
 [測定条件・指標](protocol.md) ｜ [検証・再現手順](reproduction.md)
 
 ## 既定設定の判断

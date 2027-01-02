@@ -21,7 +21,7 @@
 - [条件待ち](retry.md#ベアメタルと-awkernel)には実行環境の待機ポートを接続する。
   イベントループで処理を戻す例は[1枠の待機](retry.md#1枠のイベントループ)を参照。
 - `delegation` は `alloc` を含む。同期版で試行上限と委譲枠がともに2以上なら
-  [返信を待つ関数](../../crates/stm-delegation/README.md#no_std-での利用)を指定する。
+  [返信を待つ関数](../../crates/stm-delegation/guide.md#no_std-での利用)を指定する。
   非同期版は[Awkernel の返信ポート](../../ports/awkernel/README.md#非同期の要求委譲)を参照。
 
 [ベアメタル](../../ports/baremetal/README.md)と[Awkernel](../../ports/awkernel/README.md)の例は、

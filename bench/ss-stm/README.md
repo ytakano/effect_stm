@@ -1,8 +1,8 @@
 # SS-STM と要求委譲の比較
 
 [Issue #36 の実装仕様](../../plan/archive/ss_stm.md)に沿って、固定長ストアの3方式をホスト上で比較した。
-[呼出側の使い方](../../crates/stm-delegation/README.md)と
-[版幅の選び方](../../crates/stm-backends/README.md#固定長の-ss-stm)も参照。
+[呼出側の使い方](../../crates/stm-delegation/guide.md)と
+[版幅の選び方](../../crates/stm-backends/guide.md#固定長の-ss-stm)も参照。
 現在は[固定9負荷と本測定](../README.md)と同じく、64ビット版管理語を使う。
 集計器は `ss-stm-base-64`、`ss-stm-64`、`norec-bounded-64` を検査する。
 以下の保存済み32ビット測定は当時のリビジョンの集計器で再生する。

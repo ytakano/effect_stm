@@ -1,6 +1,6 @@
 # バックエンドの並行制御
 
-[仕様一覧](../README.md) · [SPI](../spi.md) · [方式別の資源量と試験](../../../crates/stm-backends/README.md)
+[仕様一覧](../README.md) · [SPI](../spi.md) · [方式別の資源量と試験](../../../crates/stm-backends/guide.md)
 
 [effect-stm の feature](../../../crates/effect-stm/Cargo.toml) で選択する。各方式の標準型は固定長と区画版を持つ。`all-backends` は全8方式を有効にする。版共有やログ探索の短縮は別の feature である。各方式は[中止を含む整合性](../memory_model.md)と[試行上限](../transactions.md)を共通に守る。
 

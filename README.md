@@ -62,6 +62,7 @@ derived from the transaction intermediate representation (TIR).
 
 ## Documentation
 
+- [effect-stm](crates/effect-stm/README.md) covers the application API, features and backend selection in English.
 - [User guide](docs/user/README.md) (Japanese) covers transactions, errors, containers and feature selection.
 - [API reference](docs/README.md#api-リファレンス) (Japanese build instructions) generates English rustdoc locally.
 - [Developer guide](docs/developer/README.md) and [current specifications](docs/spec/README.md) (Japanese) cover the compiler, runtime and backends.

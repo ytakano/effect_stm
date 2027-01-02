@@ -2,7 +2,7 @@
 
 [Issue #29 の受入条件](../../plan/archive/dsl_floating_point.md#5-実装順と受入条件)に沿って、
 [共有状態](../user/shared.md#浮動小数点)と[明示レイアウト](../user/advanced/typed_layout.md#浮動小数点を格納する)を検査した。
-基準は比較をマージした `0f54c20`。再生コマンドは[検証クレート](../../crates/stm-conformance/README.md#浮動小数点と2語の観測)にまとめた。
+基準は比較をマージした `0f54c20`。再生コマンドは[検証クレート](../../crates/stm-conformance/guide.md#浮動小数点と2語の観測)にまとめた。
 
 ## 型、演算、比較（F1〜F3）
 
@@ -168,7 +168,7 @@ x86_64 Linux の標準版（release）で `correct(1, -1.0, ±0.5)` を交互に
   最大経路長 K、読書きの呼出回数 r・w、ログ容量 R・W に対し、1試行の本体とログ探索は
   O(K + r(R+W) + wW)。同じ幅の整数と物理語数は等しく、`f32` から `f64` に広げると
   単独の共有値の読書きでは各1語増える。複合値の等値判定は有効成分数に比例する。
-- [方式別の処理](../../crates/stm-backends/README.md)は変えていない。
+- [方式別の処理](../../crates/stm-backends/guide.md)は変えていない。
   整列と自己ロック照合を行う場合は O((R+W) log(W+2))、NOrec の再検証は O((r+1)R)。
   固定長の1試行の CAS 上限は Global Lock が1、TL2 が W+1、DCTL 系が W+2、NOrec が2、
   2PLSF が 6+5W、Multiverse が9。区画表の登録には別に最大1回かかる。

@@ -180,7 +180,7 @@ cargo +stable run --locked -p effect-stm --example version_groups
 
 版共有だけを依存宣言で一括して外す場合は `default-features = false` と
 `features = ["ss-pair-ro", "version64"]` を指定する。
-[従来のセル別探索に戻す方法](../../crates/effect-stm/README.md#セル別-ss-stm-のログ探索)も参照。
+[従来のセル別探索に戻す方法](../../crates/effect-stm/guide.md#セル別-ss-stm-のログ探索)も参照。
 拡張や委譲を使う場合は以前と同じ `alloc` や `std` も指定する。
 依存グラフの別経路から同じパッケージで `version-groups` が有効になる場合はストアごとの指定を使う。
 

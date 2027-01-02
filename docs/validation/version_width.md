@@ -74,7 +74,7 @@ cargo +stable run --locked --release -p stm-conformance --features version32 --e
 | Multiverse | 32804 / 65608 | 4 / 8 | 32 / 64 | 4 / 8 | 536 / 600 | 552 / 616 | 32 / 40 |
 
 Scratch と Tx の整列はすべて8。1区画 M セルの配列にはパディング込みのセルサイズを M 倍して使う。
-例えば DCTL の64ビット型では M=64 で1536バイト。表・世代履歴・予約分は[所有者の予算](../../crates/stm-host/README.md#型付きリストのメモリ費用)に別途含める。
+例えば DCTL の64ビット型では M=64 で1536バイト。表・世代履歴・予約分は[所有者の予算](../../crates/stm-host/guide.md#型付きリストのメモリ費用)に別途含める。
 `geometry.scratch` は1個分。通常版はワーカーごとに1個、診断版はカウンタ付きのものを
 bank で3個、ring と list8 で2個、bit-flip と array-sum8 で1個ずつ保持する。
 
@@ -119,6 +119,6 @@ bank で3個、ring と list8 で2個、bit-flip と array-sum8 で1個ずつ保
 
 両幅の理論上限は同じ。1試行の共通探索は読取り r 回、書込み w 回で O(r(R+W)+wW)。
 固定長の CAS 回数は TL2 が W+1、NOrec が2、DCTL 系が W+2、2PLSF が6+5W、Multiverse が9以下。
-[方式別の検証・ロック範囲](../../crates/stm-backends/README.md)と区画表の借用・解放の回数も維持する。
+[方式別の検証・ロック範囲](../../crates/stm-backends/guide.md)と区画表の借用・解放の回数も維持する。
 1試行の上限を T とすると最大 A 試行の1要求は O(AT)、固定長の共有領域は O(N)、
 P ワーカーの作業領域は O(P(R+W+1))。保守時の走査と停止待ちは[別に数える](../user/advanced/rebase.md#対応と費用)。

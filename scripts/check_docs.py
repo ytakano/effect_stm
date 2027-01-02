@@ -10,6 +10,7 @@ from urllib.parse import unquote, urlsplit
 
 
 ROOT = Path(__file__).resolve().parents[1]
+GITHUB_PATH = re.compile(r"/ytakano/effect_stm/(?:blob|tree)/main/(.+)")
 LINK = re.compile(r'\]\(<?([^\s)>]+)>?(?:\s+"[^"]*")?\)|(?:href|src)="([^"]+)"')
 HEADING = re.compile(r"^#{1,6}\s+(.+)")
 FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
@@ -57,9 +58,14 @@ def check(files, root=ROOT):
     for source, (_, links) in sorted(documents.items()):
         for number, href in links:
             url = urlsplit(href)
-            if url.scheme or url.netloc:
+            # Package READMEs also render outside GitHub, e.g. on crates.io.
+            repo = GITHUB_PATH.fullmatch(url.path) if url.netloc == "github.com" else None
+            if repo:
+                target = (root / unquote(repo[1])).resolve()
+            elif url.scheme or url.netloc:
                 continue
-            target = (source.parent / unquote(url.path)).resolve() if url.path else source
+            else:
+                target = (source.parent / unquote(url.path)).resolve() if url.path else source
             location = f"{source.relative_to(root)}:{number}"
             if target in directories:
                 if target / "README.md" not in documents:

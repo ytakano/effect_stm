@@ -18,6 +18,9 @@ unexecuted proposals. Their checklists and prompts do not assign work.
 
 ## Language and crate boundaries
 
+- Write each crate's `README.md` in English for readers outside the repository.
+  Use absolute GitHub links there and label Japanese guides. Keep detailed
+  Japanese implementation and replay instructions in the crate's `guide.md`.
 - Use stable Rust, edition 2024, and rustfmt. Write all Rust comments in English,
   including rustdoc and comments in generated Rust. Keep the root lockfile in
   sync with dependency changes.

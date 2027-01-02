@@ -1,6 +1,6 @@
 # SS-STM の版共有を既定にしたときの性能と費用
 
-[全条件の図表](../../docs/default_version_groups.html) · [無効化の方法](../../crates/effect-stm/README.md#版共有の既定値と無効化) · [実装と計算量](../../plan/archive/ss_version_groups.md#費用の上限)
+[全条件の図表](../../docs/default_version_groups.html) · [無効化の方法](../../crates/effect-stm/guide.md#版共有の既定値と無効化) · [実装と計算量](../../plan/archive/ss_version_groups.md#費用の上限)
 
 同じレコードの複数語をまとめて更新する場合は、既定の自動推論から始めてよい。
 一方、区画内で1語だけを読む負荷、競合の多い Deque、少人数で非同期待機と要求委譲を併用する負荷では、

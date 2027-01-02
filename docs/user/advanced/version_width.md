@@ -1,6 +1,6 @@
 # 版幅の選択と比較
 
-[バックエンドの型](../../../crates/stm-backends/README.md#版幅を型で選ぶ)でストアごとに管理語の幅を固定する。
+[バックエンドの型](../../../crates/stm-backends/guide.md#版幅を型で選ぶ)でストアごとに管理語の幅を固定する。
 既定は64ビット。固定長・区画版とも、共有値は1セル32ビット、メモリ順序は `SeqCst`。
 [保守](rebase.md)でも同じ幅のまま全利用者を停止する。測定中は保守しない。
 
@@ -10,7 +10,7 @@
   旧32ビット型のレイアウトや上限が必要なら、`version32` を有効にして
   `effect_stm::backends::{SsStm32, Tl232}` などを使う。TL2 は別途 `tl2` を選択する。
 - `effect-stm` で32ビット版だけを使う場合は `default-features = false, features = ["ss-pair-ro", "version32"]`。
-  [従来の探索](../../../crates/effect-stm/README.md#セル別-ss-stm-のログ探索)には `ss-stm` を選べる。
+  [従来の探索](../../../crates/effect-stm/guide.md#セル別-ss-stm-のログ探索)には `ss-stm` を選べる。
   版幅を指定せず方式だけを選ぶ場合は64ビットになる。別の依存が32ビットを要求する構成では、
   通常名を使う側も `version64` を明示すると両幅が有効になる。型名ごとの幅は変わらない。
 - 64ビット版は64ビット atomic を必要とする。32ビット版の固定容量ストアでは32ビット atomic で動作する。
