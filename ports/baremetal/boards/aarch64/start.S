@@ -129,6 +129,19 @@ ticks_stop:
     isb
     ret
 
+// Deferred delivery from the low task. High always runs to completion.
+.global dispatch_high
+dispatch_high:
+    stp x19, x30, [sp, #-16]!
+    mov x19, sp
+    ldr x0, =__high_stack
+    mov sp, x0
+    bl high_task
+    mov sp, x19
+    ldp x19, x30, [sp], #16
+    ret
+    .ltorg
+
 .balign 2048
 .Lvectors:
     .rept 5
@@ -189,6 +202,7 @@ ticks_stop:
     stp x1, x2, [sp, #256]
     str x3, [sp, #272]
     mov x20, #GICC
+    mov w21, wzr
     ldr w19, [x20, #0x0c]          // IAR
     and w1, w19, #1023
     cmp w1, #1023                  // Spurious, no EOI.
@@ -205,9 +219,26 @@ ticks_stop:
     b .Leoi
 .Lrequest:
     bl on_request
+    mov w21, w0
 .Leoi:
     dsb sy
     str w19, [x20, #0x10]          // EOIR, including the SGI source CPU.
+    cbz w21, .Lresume
+
+    // Return from the IRQ to a fresh high task. Its callee-saved x19
+    // points at the suspended low frame, which includes the original PC.
+    dsb sy
+    mov x19, sp
+    ldr x0, =__high_stack
+    mov sp, x0
+    adr x0, .Lhigh
+    msr elr_el1, x0
+    eret
+.Lhigh:
+    bl high_task
+    msr daifset, #2
+    isb
+    mov sp, x19
 .Lresume:
     ldp x30, x0, [sp, #240]
     ldp x1, x2, [sp, #256]
