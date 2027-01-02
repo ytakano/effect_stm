@@ -85,7 +85,7 @@ fn main() -> Result<(), Failure> {
 
 各値は1セルを使う。たとえば `-1i8` は `0x000000ff` として格納し、読取時に上位24ビットを検査する。
 同じ個数の `u32` と共有セル数は同じで、隣の値を読まずに個別に更新できる。
-[検証結果と資源の内訳](../small_integers_validation.md)も参照。
+[検証結果と資源の内訳](../validation/small_integers.md)も参照。
 
 ## 浮動小数点
 
@@ -125,7 +125,7 @@ fn main() -> Result<(), Failure> {
 [`calibration`](../../crates/stm-workloads/src/calibration.rs) は `f32` の瞬時値と `f64` の積算値をまとめて更新する。
 `record` は更新前の積算値を `previous` に残す。積算値の上位語でログが尽きると、先に書いた瞬時値も元に戻る。
 `f32` は1セル、`f64` は下位語から2セルを使う。引数や戻り値のビット列は取引の外で `to_bits()` で調べられる。
-ベアメタルでは[演算環境の条件](../floating_point_validation.md#実行環境)も確認する。
+ベアメタルでは[演算環境の条件](../validation/floating_point.md#実行環境)も確認する。
 
 ## 比較と木のキー
 
@@ -160,7 +160,7 @@ fn main() -> Result<(), Failure> {
 等値を使う関数と List の `contains` には `T: Codec + PartialEq`、
 木のキーには `K: Codec + Ord` を明記する。Map の値は `V: Codec` のままでよい。
 浮動小数点数は列の要素、Map の値に使える。`List.contains` で NaN は自身にも一致しない。
-比較関数を取引に渡す API は設けていない。[検証と資源の記録](../comparison_validation.md)も参照。
+比較関数を取引に渡す API は設けていない。[検証と資源の記録](../validation/comparison.md)も参照。
 
 ## 一緒に書き込むセルで版を共有する
 

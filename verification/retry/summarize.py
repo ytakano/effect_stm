@@ -1,4 +1,4 @@
-"""Summarize the three host runs in docs/retry_validation.md as CSV."""
+"""Summarize the three host runs in docs/validation/retry.md as CSV."""
 
 import argparse
 import csv

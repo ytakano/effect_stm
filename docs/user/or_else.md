@@ -105,4 +105,4 @@ fn main() {
 既定の `Context<B>` はモジュール内の全取引を実行できる容量を取る。
 固定長・区画版の全7方式で利用できる。外部方式では選択式を使う取引の試行型に
 [`BranchWrites`](../../crates/stm-spi/src/attempt_log.rs) が必要になる。
-[仕様と上限の計算](../spec/waiting/README.md)、[検証と測定結果](../or_else_validation.md)も参照。
+[仕様と上限の計算](../spec/waiting/README.md)、[検証と測定結果](../validation/or_else.md)も参照。

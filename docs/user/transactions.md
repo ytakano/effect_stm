@@ -193,5 +193,5 @@ fn main() -> Result<(), Failure> {
 [辺を削除した後の到達判定](../../crates/stm-conformance/tests/shared_search.rs)、
 [最短距離の計算・連結成分の付け替え](../../crates/stm-workloads/src/search.rs)、
 [構造体のキューと64ビット配列を使った距離の集計](../../crates/stm-workloads/src/search.rs)、
-[初期化時間とピークメモリの実測](../shared_search_validation.md)、
-[型付き変数と容器の検証記録](../shared_local_variables_validation.md)も参照。
+[初期化時間とピークメモリの実測](../validation/shared_search.md)、
+[型付き変数と容器の検証記録](../validation/shared_local_variables.md)も参照。

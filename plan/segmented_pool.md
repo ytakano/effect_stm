@@ -2,7 +2,7 @@
 
 [Issue #5](https://github.com/ytakano/effect_stm/issues/5) の目的は、既存のノードを移動せず、
 必要になった区画の実メモリだけを追加し、区画をまたぐリストや木を一つの取引で更新できるようにすること。
-**実装には以下の改訂設計を使う。原案と異なる箇所はこの文書を優先する。** D1〜D4、[7方式への拡張](https://github.com/ytakano/effect_stm/issues/9)、[5種類の空き管理と末尾区画の回収](https://github.com/ytakano/effect_stm/issues/10) が完了し、[D5a](../docs/d5a_wm3a_validation.md) は完了し、D5b は未完了。
+**実装には以下の改訂設計を使う。原案と異なる箇所はこの文書を優先する。** D1〜D4、[7方式への拡張](https://github.com/ytakano/effect_stm/issues/9)、[5種類の空き管理と末尾区画の回収](https://github.com/ytakano/effect_stm/issues/10) が完了し、[D5a](../docs/validation/d5a_wm3a.md) は完了し、D5b は未完了。
 [型付きノード N4](typed_nodes.md) の完了を前提とし、[実装計画](rust_stm_implementation_plan.md) 第4節・第6節・第9節を適用する。
 
 [型付き Layout](../docs/user/advanced/typed_layout.md) で構築する。手動追加と自動拡張の使い分けは

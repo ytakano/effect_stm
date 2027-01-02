@@ -17,22 +17,22 @@
 [`SeqCst` を維持した最適化](seq_cst_optimization.md)（OPT1〜OPT10）を完了し、[WM1 の基準版](../bench/opt/precision.md#wm1-に渡す構成)を VW4 に固定した。
 今回の OPT6〜OPT10 に限り通常起動で採否を決めた。続いて[メモリ順序の最適化候補を検証](#メモリ順序の検証と最適化)（WM1〜WM2）した。
 WM2 に続き、[コンテナ（I18）](transactional_containers.md)、[名前付きノード参照（I24）](node_references.md)、[列挙型のノード（I21）](enum_nodes.md)を完了した。
-[型付き Layout への移行（I27）](typed_layout.md)の[実装・検証結果](../docs/typed_layout_validation.md)を記録した。
+[型付き Layout への移行（I27）](typed_layout.md)の[実装・検証結果](../docs/validation/typed_layout.md)を記録した。
 [共有状態 DSL（`pub shared`）の実装と利用ドキュメント整備](shared.md)（SH1〜SH7）を完了し、
-[検証結果と資源差](../docs/shared_validation.md)を記録した。
+[検証結果と資源差](../docs/validation/shared.md)を記録した。
 [8・16ビット整数 S1〜S4](dsl_small_integers.md)、[比較規則 C1〜C5](dsl_comparison.md)、
 [浮動小数点 F1〜F6](dsl_floating_point.md)を[専用ブランチで順に実装した](#dsl-の値型拡張とマージ手順)。
 
 [長い取引のための反復とレジスタ再利用](long_transactions.md)（L1〜L5）を実装し、
-[差分試験、履歴、資源の検証結果](../docs/long_transactions_validation.md)を記録した。
-[I19 の一括更新と比較対象](controlled_evaluation.md)を実装し、[通常起動の短縮試験](../docs/controlled_validation.md)を終えた。
-[I20 の区画版 Pool 評価](pool_evaluation.md)は[計測基盤と短縮試験](../docs/pool_evaluation_validation.md)を整備した。
+[差分試験、履歴、資源の検証結果](../docs/validation/long_transactions.md)を記録した。
+[I19 の一括更新と比較対象](controlled_evaluation.md)を実装し、[通常起動の短縮試験](../docs/validation/controlled.md)を終えた。
+[I20 の区画版 Pool 評価](pool_evaluation.md)は[計測基盤と短縮試験](../docs/validation/pool_evaluation.md)を整備した。
 両実験とも v1 の専用起動での[予備測定](overnight_evaluation.md)まで実施した。
 SS-STM の直接実行と I20 系列 A に[時計検査と比較の CLI](../bench/evaluation/clock.md)を追加した。
 [Issue #38 の受入条件](benchmark_clock.md)のうち委譲、系列 B、診断と本測定での検証は残る。本測定は未実施。
-両実験の保存形式3について、[通常起動での容量・復旧の検証と見積もり](../docs/evaluation_storage.md)を記録した。
-[M6-3b の生成コード比較](../bench/evaluation/codegen.md)は[通常起動の短縮試験と復旧](../docs/codegen_validation.md)を終えた。
-[M6-3c の資源計測](../bench/evaluation/resources/README.md)も[通常起動で検証](../docs/resources_validation.md)した。M6-3e の本測定は未実施。
+両実験の保存形式3について、[通常起動での容量・復旧の検証と見積もり](../docs/validation/evaluation_storage.md)を記録した。
+[M6-3b の生成コード比較](../bench/evaluation/codegen.md)は[通常起動の短縮試験と復旧](../docs/validation/codegen.md)を終えた。
+[M6-3c の資源計測](../bench/evaluation/resources/README.md)も[通常起動で検証](../docs/validation/resources.md)した。M6-3e の本測定は未実施。
 比較組は同じリビジョンから構成し、異なる実験の測定行を対にしない。第7節の本測定条件は計画値である。
 
 **標準5負荷の短縮試験**　[既存3方式の120行](../bench/smoke.toml)と[追加4方式を含む全7方式の280行](../bench/smoke-seven.toml)で、同じ取引と入力を使う。
@@ -377,10 +377,10 @@ RB1〜RB5 で32ビット版に保守 API を追加した。[Issue #9](segmented_
 各方式を単独の feature または `all-backends` で選べる。`no_std`、unsafeコード禁止、ヒープ割り当てゼロ、`SeqCst` を維持する。
 第4節の遅延書き戻しと試行上限に合わせ、原論文から変えた手順、逐次化点、内部処理の上限、必要な記憶領域を[方式別の説明](../crates/stm-backends/README.md)に記録した。
 
-- **[DCTL](../docs/papers/dctl.md)**　別の書き手の版は開始時刻未満とし、直前の書き手が自分なら例外とする。作業領域の ID は再発行しない。最終試行を含め競合時だけ共通時計を進め、最大値は読取用に残す。
-- **[DCOTL](../docs/papers/dctl.md)**　DCTLの書込ロック取得条件を緩める。未読のセルは上書きできる。既読セルでは取得前の版と書き手を照合し、自己ロック下でも古い読取を検出する。
-- **[2PLSF](../docs/papers/2plsf.md)**　読書きロックを使う二相ロック。参加は32試行まで、追加の待機はロックごとに最大4回。最初の競合で得た優先順位を次の試行に持ち越さない。打切り時は登録とロックを解放し、原方式の飢餓回避保証を引き継がない。
-- **[Multiverse](../docs/papers/multiverse.md)**　単一版で始め、競合後の次の試行で開始版を登録する。読者登録は8枠、旧版は1セルにつき2枠。登録が必要とする版を保護し、不要になった枠を再利用する。登録できなければ開始競合、退避先がなければ更新前に書込競合を返す。
+- **[DCTL](../docs/research/papers/dctl.md)**　別の書き手の版は開始時刻未満とし、直前の書き手が自分なら例外とする。作業領域の ID は再発行しない。最終試行を含め競合時だけ共通時計を進め、最大値は読取用に残す。
+- **[DCOTL](../docs/research/papers/dctl.md)**　DCTLの書込ロック取得条件を緩める。未読のセルは上書きできる。既読セルでは取得前の版と書き手を照合し、自己ロック下でも古い読取を検出する。
+- **[2PLSF](../docs/research/papers/2plsf.md)**　読書きロックを使う二相ロック。参加は32試行まで、追加の待機はロックごとに最大4回。最初の競合で得た優先順位を次の試行に持ち越さない。打切り時は登録とロックを解放し、原方式の飢餓回避保証を引き継がない。
+- **[Multiverse](../docs/research/papers/multiverse.md)**　単一版で始め、競合後の次の試行で開始版を登録する。読者登録は8枠、旧版は1セルにつき2枠。登録が必要とする版を保護し、不要になった枠を再利用する。登録できなければ開始競合、退避先がなければ更新前に書込競合を返す。
 
 **共通の完了条件**　各方式で第2.4節の登録、第6節の共通試験・履歴検査・G05、第9.3節の両ターゲットのビルド検査を通す。
 中止した試行の途中観測、失敗理由、共有値の保持、資源解放と作業領域の再利用を確認する。
@@ -858,7 +858,7 @@ RQ3に答えるため、第8節の移植試験後に、Awkernelで実際に利�
 
 ### 7.9 既存のRust製STMライブラリとの性能比較
 
-旧評価案では、[関連ライブラリ](../docs/related_work.md#3-rust-の関連ライブラリ)のうち外部の `stm`、`fast-stm`、`optx-stm` を第一候補とし、候補ごとに EffectSTM の既存7方式と検証済みの固定長 SS-STM を同じ Linux 環境で測る。
+旧評価案では、[関連ライブラリ](../docs/research/related_work.md#3-rust-の関連ライブラリ)のうち外部の `stm`、`fast-stm`、`optx-stm` を第一候補とし、候補ごとに EffectSTM の既存7方式と検証済みの固定長 SS-STM を同じ Linux 環境で測る。
 比較用のホスト実行ファイルに依存を限定し、各ライブラリの版、feature、動作モード、ビルド条件を固定する。
 
 1. 各候補の公開APIでまず `transfer` の成功・中止・競合を検査し、第7.1節の標準5負荷に広げる。同じ初期値、セル粒度、取引境界、要求列、CPU配置で測る。論理入力のハッシュで対応付け、逐次結果と並行実行後の不変条件を共通の基準で検査する。
@@ -872,7 +872,7 @@ M7の本測定では、第7.7節の機能をAwkernel実機の周期タスクか�
 - **実行条件**　周期、相対締切、優先度、CPU配置、割り込み条件、要求数を測定前に固定する。競合なし、同一優先度での競合、低優先度のロック保持者が中断される場合を分ける。試行上限1・8を比較し、呼出し元での再要求の有無と上限を記録する。
 - **応答時間**　各ジョブの起動予定時刻、実行開始、最終応答、終了理由を記録する。起動予定から最終応答までを応答時間とし、起動遅延、待機、再試行を含める。優先度別にp50・p95・p99・最大観測値を示し、ロック保持時間と中断時間を診断用の別実行で測る。
 - **締切の判定**　起動予定時刻に相対締切を加えた時刻を期限とし、全予定ジョブの期限が過ぎるまで観測する。全予定ジョブを分母に、期限内の成功率と締切超過率を示す。期限時点で応答のないジョブは超過に含め、期限内の失敗、期限後の成功・失敗、測定終了時の未完了を別々に数える。
-- **解釈**　[応答時間解析の前提](../docs/papers/realtime.md)に照らし、ソフトウェアの処理量上限と実機で観測した応答時間を区別する。最大観測値から最悪応答時間の上界や締切保証を導かない。
+- **解釈**　[応答時間解析の前提](../docs/research/papers/realtime.md)に照らし、ソフトウェアの処理量上限と実機で観測した応答時間を区別する。最大観測値から最悪応答時間の上界や締切保証を導かない。
 
 ### 7.11 メモリ順序の最適化の評価
 
@@ -953,11 +953,11 @@ Awkernel の動的拡張例では既定の SS-STM に `alloc` を選び、アロ
 
 ### 9.2 実装順
 
-[I27](typed_layout.md) に続いて[共有状態 DSL](shared.md) を実装し、[利用ガイド](../docs/user/shared.md)と[検証記録](../docs/shared_validation.md)を整備した。
+[I27](typed_layout.md) に続いて[共有状態 DSL](shared.md) を実装し、[利用ガイド](../docs/user/shared.md)と[検証記録](../docs/validation/shared.md)を整備した。
 [DSL の値型拡張](#dsl-の値型拡張とマージ手順)と[長い取引のための反復とレジスタ再利用](#長い取引のための反復とレジスタ再利用)を完了した。設計、実装、短縮試験、実機測定、再集計の完了を区別する。
 
 1. **実装と検証**　M6-3a → D1〜D4 → RB1〜RB5 → #9 → #10 → #11 → VW1〜VW4 → OPT1〜OPT5 → OPT6〜OPT10 → WM1〜WM2 → #18 → #24 → #21 → #27 → SH1〜SH7 → S1〜S4 → C1〜C5（#30）→ F1〜F6（#29）→ L1〜L5。両幅で区画をまたぐ取引と全利用者停止後の保守を検証する。VW4 の実装を保存し、`SeqCst` のまま各変更の効果を測る。OPT5 の結果を基に区画版 TL2 と DSL の特殊化を優先して再評価する。OPT10 で確定した実装を使って弱メモリ下の検証範囲を決める。
-2. **検証記録**　[制御実験と Pool の予備測定](overnight_evaluation.md)、[生成コード比較](../docs/codegen_validation.md)、[資源計測](../docs/resources_validation.md)、[D5a・WM3a の短縮試験](../docs/d5a_wm3a_validation.md)を記録した。
+2. **検証記録**　[制御実験と Pool の予備測定](overnight_evaluation.md)、[生成コード比較](../docs/validation/codegen.md)、[資源計測](../docs/validation/resources.md)、[D5a・WM3a の短縮試験](../docs/validation/d5a_wm3a.md)を記録した。
 3. **次の作業**　[STAMP の本実験](experiment_schedule.md)を実施し、アプリごとに成績と検証範囲を報告する。移植と短縮試験は本実験の完了に数えない。
 
 #### 完了した実装
@@ -1031,7 +1031,7 @@ D1〜D5bの詳細は[区画追加の実装順とマージ条件](segmented_pool.
 | [x] | [I24　名前付きノード参照](node_references.md) ／ I18 | 参照をローカル値、補助関数の引数・戻り値、ノードの名前付きフィールドとして扱う。固定リンク数を廃止 | 領域と世代の検査、既存構造の移行、差分試験、区画の再利用と上限の確認 |
 | [x] | [I21　列挙型のノード](enum_nodes.md) ／ I24 | Arena、固定長・区画版 Pool に列挙値を格納し、コンテナの値も match で分解 | 格納表現、世代、上限、競合・中止履歴を検査し、生成コードと参照実行を照合 |
 | [x] | [I27　型付き Layout への移行](typed_layout.md) ／ I21 | 要素型を必須にし、固定長領域、Arena、固定長・区画版 Pool、コンテナを移行。ホストで明示的な自動拡張を提供 | I27-1〜8 を検証し、旧公開 API を廃止。PR のマージ、Issue のクローズ、ローカルの main への反映を確認 |
-| [x] | [SH1〜SH7　共有状態 DSL の実装と利用ドキュメント整備](shared.md) ／ I27 | `pub shared` による初期値の指定と直接アクセス、ログ容量の自動算出、統一したコンテナ API と明示的な `growable` を実装 | 既存の利用箇所を原則として新 API に移行。[利用例と移行手順を検証](../docs/shared_validation.md)し、SH7 までの受入条件を満たす |
+| [x] | [SH1〜SH7　共有状態 DSL の実装と利用ドキュメント整備](shared.md) ／ I27 | `pub shared` による初期値の指定と直接アクセス、ログ容量の自動算出、統一したコンテナ API と明示的な `growable` を実装 | 既存の利用箇所を原則として新 API に移行。[利用例と移行手順を検証](../docs/validation/shared.md)し、SH7 までの受入条件を満たす |
 
 [WM2 の判定](../verification/weak-memory/README.md#判定と-wm3-への引継ぎ)では、7 方式の 8 候補を個別に検査した。
 同期付きの引渡しなど方式別の前提を満たす固定長 13 構成と FreeList 区画版 15 構成を安全性の面から比較可能とした。
@@ -1054,14 +1054,14 @@ HX90 専用起動での本測定は後続工程で扱う。
 
 #### I27　Issue #27 の実装からマージ後の確認まで
 
-[Issue #27](https://github.com/ytakano/effect_stm/issues/27) の[段階別の受入条件](typed_layout.md#4-実装順と受入条件)に沿って専用ブランチで実装し、[移行例](../docs/user/advanced/typed_layout.md)と[検証結果](../docs/typed_layout_validation.md)をまとめた。
+[Issue #27](https://github.com/ytakano/effect_stm/issues/27) の[段階別の受入条件](typed_layout.md#4-実装順と受入条件)に沿って専用ブランチで実装し、[移行例](../docs/user/advanced/typed_layout.md)と[検証結果](../docs/validation/typed_layout.md)をまとめた。
 [PR #31](https://github.com/ytakano/effect_stm/pull/31) をマージし、[マージ後の手順](typed_layout.md#5-ブランチからマージ後の確認まで)に沿ってローカルの `main` への反映を確認した。
 
 #### DSL の値型拡張とマージ手順
 
-[S1〜S4 の検証記録](../docs/small_integers_validation.md)、
-[C1〜C5 の検証記録](../docs/comparison_validation.md)、
-[F1〜F6 の検証記録](../docs/floating_point_validation.md)を参照。
+[S1〜S4 の検証記録](../docs/validation/small_integers.md)、
+[C1〜C5 の検証記録](../docs/validation/comparison.md)、
+[F1〜F6 の検証記録](../docs/validation/floating_point.md)を参照。
 下表の各行を専用の別ブランチと1本の PR で進める。
 最初は最新のローカル `main` から分岐し、以後は前の行のマージをローカル `main` に反映してから、そこから次のブランチを作成する。
 
@@ -1090,7 +1090,7 @@ F6 のローカル反映後も固定9負荷の回帰を維持する。
 #### 長い取引のための反復とレジスタ再利用
 
 [L1〜L5 の仕様](long_transactions.md)のうち、I19 の局所計算には L1・L2 を使う。
-L3 以降の共有アクセスと制御を含む[検証記録](../docs/long_transactions_validation.md)を参照。
+L3 以降の共有アクセスと制御を含む[検証記録](../docs/validation/long_transactions.md)を参照。
 
 | 完了 | 作業単位と依存 | 実装内容 | マージ条件 |
 |---|---|---|---|
@@ -1103,7 +1103,7 @@ L3 以降の共有アクセスと制御を含む[検証記録](../docs/long_tran
 #### shared DSL の型付きローカル変数（#52・#53）
 
 [PR #51](https://github.com/ytakano/effect_stm/pull/51) で導入した動的反復と探索領域を基に、
-[`local` への統一と移行計画](shared_local_variables.md)を完了した。[検証記録](../docs/shared_local_variables_validation.md)を参照。
+[`local` への統一と移行計画](shared_local_variables.md)を完了した。[検証記録](../docs/validation/shared_local_variables.md)を参照。
 対象は `pub shared`。上記 L1〜L5 の明示レイアウト向け反復と STAMP の測定順は維持する。
 
 | 完了 | 作業単位と依存 | マージ条件 |
@@ -1116,7 +1116,7 @@ L3 以降の共有アクセスと制御を含む[検証記録](../docs/long_tran
 #### 共有 Deque・Queue の固定長配列要素（#46）
 
 [仕様と受入条件](shared_container_arrays.md)に従い、[利用例](../docs/user/containers.md#配列をまとめてキューに渡す)と
-[検証記録](../docs/shared_container_arrays_validation.md)を追加した。
+[検証記録](../docs/validation/shared_container_arrays.md)を追加した。
 
 | 完了 | タスク ／ 依存 | 完了条件 |
 |---|---|---|
@@ -1127,7 +1127,7 @@ L3 以降の共有アクセスと制御を含む[検証記録](../docs/long_tran
 #### 共有 Deque の添字アクセスと部分更新（#47）
 
 [#47 の仕様と受入条件](shared_deque_index.md)に従い、[利用例](../docs/user/containers.md#deque-の一部だけを読み書きする)と
-[検証記録](../docs/shared_deque_index_validation.md)を追加した。
+[検証記録](../docs/validation/shared_deque_index.md)を追加した。
 
 | 完了 | タスク ／ 依存 | 完了条件 |
 |---|---|---|
@@ -1138,7 +1138,7 @@ L3 以降の共有アクセスと制御を含む[検証記録](../docs/long_tran
 
 [#54 の実装仕様](shared_node_references.md)に沿い、固定容量の型付き Pool と共有ルートを
 `pub shared` に追加した。[利用ガイド](../docs/user/containers.md#共有ノードの確保と解放)と
-[検証記録](../docs/shared_node_references_validation.md)を参照。
+[検証記録](../docs/validation/shared_node_references.md)を参照。
 
 | 完了 | 作業単位 | 実装と検証 |
 |---|---|---|
@@ -1151,7 +1151,7 @@ L3 以降の共有アクセスと制御を含む[検証記録](../docs/long_tran
 #### 条件待ちと非同期実行（#35）
 
 [実装仕様](retry.md)の RT1〜RT8 を[利用ガイド](../docs/user/retry.md)と
-[検証記録](../docs/retry_validation.md)にまとめた。実機の割込みとスケジューラの検証範囲は移植先ごとに区別する。
+[検証記録](../docs/validation/retry.md)にまとめた。実機の割込みとスケジューラの検証範囲は移植先ごとに区別する。
 
 | 完了 | 作業単位と依存 | 実装内容 | 完了条件 |
 |---|---|---|---|
@@ -1162,7 +1162,7 @@ L3 以降の共有アクセスと制御を含む[検証記録](../docs/long_tran
 
 #### 同じ試行で代替分岐を選ぶ `or_else`
 
-[仕様](or_else.md)、[利用ガイド](../docs/user/or_else.md)、[検証記録](../docs/or_else_validation.md)を参照。
+[仕様](or_else.md)、[利用ガイド](../docs/user/or_else.md)、[検証記録](../docs/validation/or_else.md)を参照。
 
 | 完了 | 作業単位と依存 | 実装内容 | 完了条件 |
 |---|---|---|---|
@@ -1174,7 +1174,7 @@ L3 以降の共有アクセスと制御を含む[検証記録](../docs/long_tran
 
 #### 待機容量と選択的起床
 
-[実装仕様](selective_wakeup.md)と[検証・比較結果](../docs/selective_wakeup_validation.md)を参照。
+[実装仕様](selective_wakeup.md)と[検証・比較結果](../docs/validation/selective_wakeup.md)を参照。
 HX90 での本測定の順序は変更しない。
 
 | 完了 | 作業単位と依存 | 実装内容 | 完了条件 |
@@ -1214,8 +1214,8 @@ HX90 での本測定の順序は変更しない。
 GL5〜GL8 で区画と版共有、GL9〜GL11 で共通容量・実容量による要求委譲と条件待機、
 GL12〜GL14 で履歴検査、比較と利用手順を扱う。既定の固定容量方式を維持する。
 段階9までと比較を実装した。[利用手順](../docs/user/advanced/ss_growing_logs.md)、
-[受入条件と検査の対応](../docs/ss_growing_logs_validation.md)、
-[共通容量方式と実容量方式の比較](../docs/ss_growing_logs_bench.md)を参照する。
+[受入条件と検査の対応](../docs/validation/ss_growing_logs.md)、
+[共通容量方式と実容量方式の比較](../docs/validation/ss_growing_logs_bench.md)を参照する。
 
 #### 非同期要求委譲
 
@@ -1235,9 +1235,9 @@ GL12〜GL14 で履歴検査、比較と利用手順を扱う。既定の固定�
 |---|---|---|---|
 | [x] | I19　取引と比較対象 ／ F6、長い計算は L2 | [一括更新](controlled_evaluation.md)を全7方式と単一・分割 Mutex に実装し、入力と重複を検査 | 全9実装で逐次結果と失敗後の無変更が一致。小規模履歴、最終状態、処理量上限、偽共有、計算の残存を検査 |
 | [x] | I19 v1　計測と予備測定 ／ 取引と比較対象 | モード別の計時、ワーカー専用領域への記録、16行単位の予定・検査・復旧、Mutex 別の対比較を実装 | [記録経路の検査](controlled_evaluation.md#計測中のデータ記録)に合格し、欠落・取り違え、分母ゼロ、再開、既知の交差条件を再現。既存120・280・96行を維持。予備測定で取引長の範囲と所要時間を確認し、本番条件を凍結 |
-| [x] | I20　測定準備 ／ I10・I11 | [全35構成](pool_evaluation.md)の入力生成、空き率・局所不足の診断、区画増減の計時、5方式単位の検査・復旧 | 成功・中止・不足後の到達性、空き集合、世代、解放と予算が一致。全構成で[短縮試験と再集計に合格](../docs/pool_evaluation_validation.md) |
-| [x] | [M6-3b　手書き比較の実装](../docs/codegen_validation.md) ／ F6 | 第7.2節の送金で1対を通し、拡張4負荷へ展開。比較用設定、G05、対の検査・集計を追加 | 5負荷で操作列と結果が一致。短縮試験で片側欠落や取り違えを検出し、時間比を再計算できる。通常APIを維持 |
-| [x] | [M6-3c　資源計測の実装](../docs/resources_validation.md) ／ F6 | 第7.3節の型サイズ、単一方式ビルドのコード・静的領域、スタック高水位、逆アセンブリを[独立して収集・検査・再集計](../bench/evaluation/resources/README.md) | 対象バイナリと測定範囲を特定でき、初期化と実行、静的サイズと実測値を区別。計測用の処理が基準の時間測定に混入しない |
+| [x] | I20　測定準備 ／ I10・I11 | [全35構成](pool_evaluation.md)の入力生成、空き率・局所不足の診断、区画増減の計時、5方式単位の検査・復旧 | 成功・中止・不足後の到達性、空き集合、世代、解放と予算が一致。全構成で[短縮試験と再集計に合格](../docs/validation/pool_evaluation.md) |
+| [x] | [M6-3b　手書き比較の実装](../docs/validation/codegen.md) ／ F6 | 第7.2節の送金で1対を通し、拡張4負荷へ展開。比較用設定、G05、対の検査・集計を追加 | 5負荷で操作列と結果が一致。短縮試験で片側欠落や取り違えを検出し、時間比を再計算できる。通常APIを維持 |
+| [x] | [M6-3c　資源計測の実装](../docs/validation/resources.md) ／ F6 | 第7.3節の型サイズ、単一方式ビルドのコード・静的領域、スタック高水位、逆アセンブリを[独立して収集・検査・再集計](../bench/evaluation/resources/README.md) | 対象バイナリと測定範囲を特定でき、初期化と実行、静的サイズと実測値を区別。計測用の処理が基準の時間測定に混入しない |
 | [x] | D5a　上限・回帰と測定準備 ／ M6-3b・3c | 予約込みの資源上限、回復、固定長版の回帰と第7.12節の短縮試験 | 3方式の回収・再利用、固定長版12構成の回帰、通常操作と拡張の分離を確認 |
 | [x] | WM3a　比較の準備 ／ M6-3b・3c | 第7.11〜7.12節の候補、基準版、順序、採否基準を固定 | WM2の記録とビルドを照合。除外理由を残し、有効な比較の検査・再集計を短縮試験で確認 |
 
@@ -1443,7 +1443,7 @@ N3は第7.8節の型付きノードの本測定に使う。第7.1節の基準測
 
 [Issue #5](https://github.com/ytakano/effect_stm/issues/5) の実装は、[改訂設計と実装計画 D1〜D5b](segmented_pool.md) に従う。
 原案から予約条件を見直し、必要な空きノード数に基づく予約と、区画の所有権および取消し時の回復手順を定める。
-D1〜D4 は [PR #8](https://github.com/ytakano/effect_stm/pull/8) で統合し、Issue #5 を閉じた。[D5a の回復・回帰試験](../docs/d5a_recovery.md)と[短縮試験](../docs/d5a_wm3a_validation.md)を完了した。D5b は未完了。
+D1〜D4 は [PR #8](https://github.com/ytakano/effect_stm/pull/8) で統合し、Issue #5 を閉じた。[D5a の回復・回帰試験](../docs/validation/d5a_recovery.md)と[短縮試験](../docs/validation/d5a_wm3a.md)を完了した。D5b は未完了。
 
 | 追加機能 | 着手時に満たす条件 |
 |---|---|
@@ -1487,7 +1487,7 @@ seed を変えても入力が変わらない場合は未使用の負荷や規模
 - **参加判定**　`AdaptiveParticipation`（旧 uniform）は[発行元の履歴](ss_stm.md#発行元の参加履歴)を直接実行時は32要求、参加中は128要求ごとに調べ、次の要求から参加・退出を切り替える。内部待機に使う実行者の履歴とは別に管理する。
 - **複数キー委譲**　`MultiKeyDelegation`（旧 Multi-key K3）は参加中の初回競合後、競合セルを優先し、最大3個の追加候補を調べる。[加入を試みる受付欄は1か所](ss_stm.md#1要求の実行権)に限る。実行者が変わっても同一入力と残りの試行上限を維持し、各要求を独立に検証・コミットする。
 
-[TORTIS](../docs/papers/tortis.md) や[既存の適応的 STM の評価](https://nebelwelt.net/publications/files/11ISPASS.pdf)などと、静的情報の用途、競合への対応、同期手順、必要なメモリを比較し、既存手法との共通点と差分を記録する。
+[TORTIS](../docs/research/papers/tortis.md) や[既存の適応的 STM の評価](https://nebelwelt.net/publications/files/11ISPASS.pdf)などと、静的情報の用途、競合への対応、同期手順、必要なメモリを比較し、既存手法との共通点と差分を記録する。
 
 ### 11.3 M10　正しさと資源上限の検証
 

@@ -1,7 +1,7 @@
 # effect_stm
 EffectSTM: Software transactional memory for Rust with restricted transaction effects and pluggable backends.
 
-[ドキュメント](docs/README.md) · [実装計画](plan/rust_stm_implementation_plan.md) · [DSL拡張](plan/dsl_extensions.md) · [取引例](crates/stm-workloads/src/lib.rs) · [検証と再生](crates/stm-conformance/README.md) · [関連研究](docs/related_work.md) · [作業別の論文索引と解説](docs/papers/README.md) · [文書の移行](plan/documentation.md)
+[ドキュメント](docs/README.md) · [実装計画](plan/rust_stm_implementation_plan.md) · [DSL拡張](plan/dsl_extensions.md) · [取引例](crates/stm-workloads/src/lib.rs) · [検証と再生](crates/stm-conformance/README.md) · [関連研究](docs/research/related_work.md) · [作業別の論文索引と解説](docs/research/papers/README.md) · [文書の移行](plan/documentation.md)
 
 ## Quick Start
 
@@ -69,11 +69,11 @@ fn main() -> Result<(), Failure> {
   `break` で走査を終えます。[試行専用の作業領域](docs/user/transactions.md#試行だけに使う作業領域)には
   キュー、スタック、ビット集合、可変長の列、固定長配列を置けます。どれも固定容量です。
 - [`or_else` で複数のキューから選ぶ](docs/user/or_else.md)例では、緊急用が空なら同じ試行で通常用から取り出します。
-  [検証記録](docs/or_else_validation.md)では、取り消した枝の読取や、両方が空のときの待機を検査しています。
+  [検証記録](docs/validation/or_else.md)では、取り消した枝の読取や、両方が空のときの待機を検査しています。
 - [条件待ちと非同期実行](docs/user/retry.md)では、空のキューに仕事が届くまで `retry()` で待ちます。
   イベントループ、同期の `run_wait`、非同期の `run_async` で同じ取引を使えます。
   待機枠数はポートが決め、固定長ストアは読取先に応じて起床するタスクを絞ります。
-  [検証と計測結果](docs/selective_wakeup_validation.md)には全員通知との比較と待機に必要な資源をまとめています。
+  [検証と計測結果](docs/validation/selective_wakeup.md)には全員通知との比較と待機に必要な資源をまとめています。
 - [コンテナの合成](docs/user/containers.md#コンテナを組み合わせる)では、Queue・Deque・List・Map・Set と値を同時に更新します。
   [仕事の登録と辞書の例](crates/stm-conformance/examples/dispatch.rs)を
   `cargo +stable run --locked -p stm-conformance --example dispatch` で実行できます。
@@ -91,7 +91,7 @@ Global Lock・TL2・NOrec・DCTL・DCOTL・2PLSF・Multiverse と SS-STM を同�
 
 [明示レイアウトの上限付きループ](docs/user/advanced/typed_layout.md#長い取引と命令予算)では、1試行内で
 最大32,768回の計算、共有値の読み書き、早期終了、2段の入れ子を使えます。
-[L1〜L5 の検証結果](docs/long_transactions_validation.md)を利用した
+[L1〜L5 の検証結果](docs/validation/long_transactions.md)を利用した
 [I19 の一括更新と Mutex との比較](bench/evaluation/README.md)を Linux で短縮実行できます。
 [I20 の区画版 Pool 評価](bench/evaluation/pool.md)では、`--backends all` で8方式と空き管理5方式の全40構成について、確保・解放と区画の追加・回収を測定できます。
 
@@ -139,7 +139,7 @@ p99 が延びました。[無効化を検討する条件と再現手順](bench/s
 
 Linux の短縮試験では、[既存3方式の120行](bench/smoke.toml)、[全7方式の280行](bench/smoke-seven.toml)、[拡張4負荷の96行](bench/smoke-extended.toml)を
 同じバイナリで検査できます。[G05 の判定と実行手順](bench/README.md)に沿って、入力、生成された取引、
-終了理由、最終状態を確認できます。[共有状態 DSL の検証記録](docs/shared_validation.md)には、新旧 API の
+終了理由、最終状態を確認できます。[共有状態 DSL の検証記録](docs/validation/shared.md)には、新旧 API の
 資源差と短縮試験の結果を掲載しています。固定9負荷は回帰検査に使います。
 
 **[EffectSTM：効果を制御する取引 DSL と STM アルゴリズムの協調設計（日本語 PDF）](paper/ja/main.pdf)** では、
@@ -168,11 +168,11 @@ Linuxの本測定用PCの準備は[HX90の設定と復帰](bench/hx90.md)を参�
 
 [DSL の値型と入出力](plan/dsl_value_types.md)では、真偽値・8/16/32/64ビットの符号付き・符号なし整数・浮動小数点数・構造体・列挙型を取引の引数や戻り値に使えます。
 [センサーの更新例](crates/stm-workloads/src/telemetry.rs)は、温度の加算が失敗すると電池残量の更新も取り消します。
-[小幅整数の検証記録](docs/small_integers_validation.md)には演算と格納の検査範囲、資源測定をまとめています。
+[小幅整数の検証記録](docs/validation/small_integers.md)には演算と格納の検査範囲、資源測定をまとめています。
 [比較と木のキー](docs/user/shared.md#比較と木のキー)では、[優先順位を変更する取引](crates/stm-workloads/src/priority.rs)を例に
 構造体の順序と `Map` の検索規則を説明しています。
 [`f32` と `f64`](docs/user/shared.md#浮動小数点)は[計測値の更新例](crates/stm-workloads/src/calibration.rs)で使っています。
-[浮動小数点の検証記録](docs/floating_point_validation.md)には丸め、NaN、2語の競合と両ターゲットでの再生手順をまとめています。
+[浮動小数点の検証記録](docs/validation/floating_point.md)には丸め、NaN、2語の競合と両ターゲットでの再生手順をまとめています。
 
 以下の低レベル例は `stm-workloads/explicit-layout` で有効になります。
 [予約判定の例](crates/stm-workloads/src/quota.rs)で列挙型の値に応じて処理を分ける `match` を使っています。

@@ -4,7 +4,7 @@
 [実装計画 第7.5節](rust_stm_implementation_plan.md#75-poolの空き管理と区画管理) の詳細設計。
 以下は旧実験の v2 仕様案。代表測定と選定閾値を維持し、詳細測定の倍率を変更した。
 [次の実験](stamp_evaluation.md)では STAMP 固有の入力と検査を使う。
-[現行設定](../bench/evaluation/pool.toml)、[CLI](../bench/evaluation/pool.md)、[短縮試験](../docs/pool_evaluation_validation.md)は v1 用。
+[現行設定](../bench/evaluation/pool.toml)、[CLI](../bench/evaluation/pool.md)、[短縮試験](../docs/validation/pool_evaluation.md)は v1 用。
 固定長 `Pool` の12構成は回帰検査に残し、固定長と区画版の差は第7.12節で扱う。
 
 ## 比較単位と規模

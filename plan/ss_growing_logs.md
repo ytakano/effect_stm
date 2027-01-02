@@ -4,8 +4,8 @@
 [`07bcc63`](https://github.com/ytakano/effect_stm/tree/07bcc63a341a75c45c684a238e3d5c940042b5fb)。
 段階9までの実装と第9節の比較を完了した。以下は設計時の検討と受入条件を残した記録である。
 現在の API と制限は[利用手順](../docs/user/advanced/ss_growing_logs.md)、実装上の選択と試験範囲は
-[検証記録](../docs/ss_growing_logs_validation.md)、処理率・遅延・メモリは
-[短縮比較](../docs/ss_growing_logs_bench.md)を参照。
+[検証記録](../docs/validation/ss_growing_logs.md)、処理率・遅延・メモリは
+[短縮比較](../docs/validation/ss_growing_logs_bench.md)を参照。
 
 **固定ストアのセル別 SS-STM から実装できる。** 小さいログをワーカーに埋め込み、
 容量不足で試行が終了したら、不足した側だけにブロックを追加して同じ入力を再投入する。
@@ -18,7 +18,7 @@
 読取・書込それぞれの最大値を選ぶ。[セル別 SS-STM](../crates/stm-backends/src/ss_stm.rs)の
 `Scratch` はそれぞれを配列で持つ。短い取引しか実行しないワーカーにもこの領域が要る。
 
-- [#47 の既存測定](../docs/shared_deque_index_validation.md#4096ブロックの宣言にかかる費用)では
+- [#47 の既存測定](../docs/validation/shared_deque_index.md#4096ブロックの宣言にかかる費用)では
   x86_64 のセル別版で共通 Context が 47,192 B、`connect` 専用の `Context<SsStm, 13, 2>` が 392 B。
   実行時の追加スタック深さは順に 76,608 B と 816 B。これは固定容量同士の比較である。
   取引ごとに担当を分けられる場合は、現行の `bind` と小さい専用 Context も比較対象になる。

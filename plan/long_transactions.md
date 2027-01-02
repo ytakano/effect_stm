@@ -1,7 +1,7 @@
 # 長い取引のための反復とレジスタ再利用
 
 **L1〜L5 実装済み。** [使い方](../docs/user/advanced/typed_layout.md#長い取引と命令予算)と
-[検証結果](../docs/long_transactions_validation.md)を参照。
+[検証結果](../docs/validation/long_transactions.md)を参照。
 [I19 の一括更新](controlled_evaluation.md)に向け、16セルの読取から1セルの更新までの間に、
 同じ整数計算を最大32,768回行える。検証済みの補助関数を直接呼び、同じスロットを毎回使う。
 読取・書込ログとコミット境界は1試行を通じて共通である。

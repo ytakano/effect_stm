@@ -1,6 +1,6 @@
 # 共有 Deque の添字アクセスと部分更新（#47）
 
-[Issue #47](https://github.com/ytakano/effect_stm/issues/47) の実装仕様。DI1〜DI4 の[検証記録](../docs/shared_deque_index_validation.md)と
+[Issue #47](https://github.com/ytakano/effect_stm/issues/47) の実装仕様。DI1〜DI4 の[検証記録](../docs/validation/shared_deque_index.md)と
 [実行可能な利用例](../docs/user/containers.md#deque-の一部だけを読み書きする)を参照。
 [配列値の仕様（#46）](shared_container_arrays.md)と[共有状態の自動配置](shared.md)を前提とする。
 
@@ -174,7 +174,7 @@ B = 1 は len、h、ID、解決3語。B > 1 は len、h、m、ID 2個、解決2�
 
 - 索引は初期化 O(Q)、共有領域は追加で Q + 2 セル。例では4,098セル、値だけで16,392 B。
   [SS-STM](../crates/stm-backends/src/ss_stm.rs) の Cell が16 B の構成なら約64 KiB 増える。
-  [#46 の例](../docs/shared_container_arrays_validation.md)と同じく1区画7ノード、最大586区画。
+  [#46 の例](../docs/validation/shared_container_arrays.md)と同じく1区画7ノード、最大586区画。
   8 MiB のデータを一括確保せずに済む一方、空でも索引は連続領域を要する。
   [固定部](../crates/stm-alloc/src/containers.rs)の構築・回収で固定長配列を値渡しするため、
   `initial_bytes()`、`maximum_bytes()`、ストア本体とスタック高水位を別々に確認する。

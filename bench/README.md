@@ -21,7 +21,7 @@ I19・I20 の[計時の比較と検査](evaluation/clock.md)には `stm-bench co
 [Pool 専用の CLI と短縮手順](evaluation/pool.md)を使う。
 [生成コードと手書き Rust の比較](evaluation/codegen.md)は `stm-bench codegen` で実行する。
 [M6-3c の資源計測](evaluation/resources/README.md)は別ビルドで型サイズ、コード・静的領域、
-スタック高水位を取得する。[通常起動での検証結果](../docs/resources_validation.md)も参照。
+スタック高水位を取得する。[通常起動での検証結果](../docs/validation/resources.md)も参照。
 [固定長と区画版の比較・メモリ順序の比較](evaluation/comparison.md)は
 [専用の候補ビルド](evaluation/variants.md)を使い、`stm-bench segment` と `stm-bench ordering` で実行する。
 以下で「本測定」と呼ぶ `full = true` の手順は
@@ -653,7 +653,7 @@ diff -r "results/list8-latency-$stamp/inputs" "results/list8-diagnostic-$stamp/i
   [入出力の変換](../crates/stm-bench/src/measure/padded.rs)では、未使用ノードを含む全リンクを検査し、
   0を空、1〜32をノード番号として扱う。取引は空を確認してから0始まりの添字に変換する。
   初期値の変換と終了後の全語の回収は計測区間に含めない。
-  [移行前後の照合](../docs/shared_validation.md)では全9取引のプログラムと生成器が変わっている。異なるビルドの測定行は混用しない。
+  [移行前後の照合](../docs/validation/shared.md)では全9取引のプログラムと生成器が変わっている。異なるビルドの測定行は混用しない。
 - 全モードで別ストアによるウォームアップ後に初期配列から再生成する。スレッド生成、固定、作業領域と要求数分の結果領域の確保を終えた全員が揃ってから開始ゲートを解放する。各ワーカーは入力の添字と基点を検査し、要求順に論理添字と引数を用意してから準備完了を通知する。全ワーカーの終了後にこの配列を解放する。
   準備に失敗した場合は開始を取り消し、生成済みスレッドをすべて回収する。失敗したワーカーの番号と原因は `failure.txt` で確認できる。
   `elapsed_ns` はゲート解放の直前から最後のワーカーが結果を書き終えた直後までの単調時計 `Instant` の差。処理率とその比に使うのは `throughput` の値だけ。

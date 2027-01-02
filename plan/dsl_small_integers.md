@@ -1,6 +1,6 @@
 # DSL の8・16ビット整数（S1〜S4）
 
-**S1〜S4 を実装した。** [利用例](../crates/stm-workloads/src/telemetry.rs)と[検証記録](../docs/small_integers_validation.md)を参照。専用ブランチ `feat/dsl-small-integers` で
+**S1〜S4 を実装した。** [利用例](../crates/stm-workloads/src/telemetry.rs)と[検証記録](../docs/validation/small_integers.md)を参照。専用ブランチ `feat/dsl-small-integers` で
 S1〜S4 を[PR #32](https://github.com/ytakano/effect_stm/pull/32) にまとめた。
 [第9.2節の共通手順](rust_stm_implementation_plan.md#dsl-の値型拡張とマージ手順)で
 マージをローカルの `main` に反映した後、別ブランチで[比較規則 C1〜C5](dsl_comparison.md) に進んだ。
@@ -66,7 +66,7 @@ S1〜S4 を[PR #32](https://github.com/ytakano/effect_stm/pull/32) にまとめ�
 
 1試行で小幅整数の演算・変換・符号化・復号を最大 Q 回行うと、これらの処理は O(Q)、試行上限 A の1要求で O(AQ)。
 同じアクセス列ではログ探索、再検証、CAS の回数は増えない。ワーカー別の一時値、スタックとロック区間の測定は
-[検証記録](../docs/small_integers_validation.md)を参照。ターゲットにヒープ確保や新たなバックエンド操作を追加しない。
+[検証記録](../docs/validation/small_integers.md)を参照。ターゲットにヒープ確保や新たなバックエンド操作を追加しない。
 
 ## 4. 実装順と受入条件
 

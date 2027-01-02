@@ -113,7 +113,7 @@ fn main() -> Result<(), Error> {
   ループや別の呼出しを含まない直線的な計算に限る。
 
 [入れ子と早期終了の実例](../../../crates/stm-workloads/src/long.rs)、
-[反復と命令予算](../../spec/dsl/README.md)、[検証結果](../../long_transactions_validation.md)を参照。
+[反復と命令予算](../../spec/dsl/README.md)、[検証結果](../../validation/long_transactions.md)を参照。
 
 ## 小幅整数の領域
 
@@ -163,7 +163,7 @@ fn main() -> Result<(), effect_stm::Error> {
 
 `pub store` では `Var<f32>` と `Var<f64>` も使える。列の要素と TreeMap の値には浮動小数点を含む値を置ける。
 TreeMap と TreeSet のキーには全順序が必要である。
-[配置ごとの検証と実行環境](../../floating_point_validation.md)も参照。
+[配置ごとの検証と実行環境](../../validation/floating_point.md)も参照。
 
 ## 値の比較
 
@@ -347,4 +347,4 @@ fn main() {
 区画版で固定部があるときは `Result<…Values, GrowthError>` で回収する。Pool 内部の管理語は含まない。
 Pool だけの配置では DSL の取引で内容を読む。
 
-[配置と参照の仕様](../../spec/containers/README.md) ・ [検証結果](../../typed_layout_validation.md)
+[配置と参照の仕様](../../spec/containers/README.md) ・ [検証結果](../../validation/typed_layout.md)

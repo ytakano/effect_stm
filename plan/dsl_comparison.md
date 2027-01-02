@@ -1,7 +1,7 @@
 # DSL の等値比較と順序比較（C1〜C5）
 
 [Issue #30](https://github.com/ytakano/effect_stm/issues/30) の実装計画。
-**C1〜C5 を実装した。** [利用例](../crates/stm-workloads/src/priority.rs)と[検証記録](../docs/comparison_validation.md)を参照。
+**C1〜C5 を実装した。** [利用例](../crates/stm-workloads/src/priority.rs)と[検証記録](../docs/validation/comparison.md)を参照。
 [小幅整数 S1〜S4](dsl_small_integers.md) のマージをローカルの
 `main` に反映後、そこから専用ブランチ `feat/30-dsl-comparison` を作成した。
 [実装計画 第9.2節の共通手順](rust_stm_implementation_plan.md#dsl-の値型拡張とマージ手順)に従い、

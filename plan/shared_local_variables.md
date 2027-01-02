@@ -1,6 +1,6 @@
 # shared DSL の型付きローカル変数とループ引継ぎからの移行
 
-**LV1〜LV9 実装済み。** [検証記録](../docs/shared_local_variables_validation.md)と[移行ガイド](../docs/user/transactions.md#反復間で値を引き継ぐ)を参照。
+**LV1〜LV9 実装済み。** [検証記録](../docs/validation/shared_local_variables.md)と[移行ガイド](../docs/user/transactions.md#反復間で値を引き継ぐ)を参照。
  [実装計画第9節](rust_stm_implementation_plan.md#9-作業分割と完了条件)の LV1〜LV9。
 `pub shared` の取引で試行専用の可変状態を `local { ... }` で宣言し、ループの前後、各反復、条件分岐で同じ変数を読み書きできるようにする。
 初版で値型の変数を導入し、移行期間を経てループ専用の宣言と命令を廃止する。最終段階で探索用の容器も同じ値型に広げる。
@@ -9,7 +9,7 @@
 
 | 対象 | 経緯とこの計画での扱い |
 |---|---|
-| [#49](https://github.com/ytakano/effect_stm/issues/49)・[#50](https://github.com/ytakano/effect_stm/issues/50)（完了） | 主鎖をたどる有界反復と、辺の切断後に到達可能性を調べる試行専用の探索領域。両方を [PR #51](https://github.com/ytakano/effect_stm/pull/51) で導入した。現行の[利用ガイド](../docs/user/transactions.md#反復間で値を引き継ぐ)と[検証記録](../docs/shared_search_validation.md)を比較基準にする |
+| [#49](https://github.com/ytakano/effect_stm/issues/49)・[#50](https://github.com/ytakano/effect_stm/issues/50)（完了） | 主鎖をたどる有界反復と、辺の切断後に到達可能性を調べる試行専用の探索領域。両方を [PR #51](https://github.com/ytakano/effect_stm/pull/51) で導入した。現行の[利用ガイド](../docs/user/transactions.md#反復間で値を引き継ぐ)と[検証記録](../docs/validation/shared_search.md)を比較基準にする |
 | [#52](https://github.com/ytakano/effect_stm/issues/52)（方針変更を反映） | `u64` 集計、`Cursor` による主鎖探索、全値型の更新を実現する。原案の「ループごとに1変数、継続時の末尾代入が1回」は旧構文の検査に限定する。新構文では更新しない経路、複数変数、複数回の代入を許す |
 | [#53](https://github.com/ytakano/effect_stm/issues/53)（方針変更を反映） | 非共有の可変状態の宣言を統一する。原案は `let mut q = Queue::<u32, N>::new();` などを追加して `local` も残す。今回の案は **`local` に統一**し、容器用の `new()` 構文は追加しない。既存の `local` はそのまま利用できる |
 | [#46](https://github.com/ytakano/effect_stm/issues/46)・[#47](https://github.com/ytakano/effect_stm/issues/47) | #46 では、LV9 の試行専用配列と共有 Deque・Queue の要素を[配列値を介して相互にコピーする](shared_container_arrays.md#11-local-配列と配列値の相互変換)。共有要素の添字と部分更新は #47 で扱う |

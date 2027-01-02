@@ -1,4 +1,4 @@
-//! Reproducible host comparison. See docs/ss_growing_logs_bench.md.
+//! Reproducible host comparison. See docs/validation/ss_growing_logs_bench.md.
 #![forbid(unsafe_code)]
 
 use effect_stm::{

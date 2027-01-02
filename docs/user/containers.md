@@ -70,7 +70,7 @@ fn main() -> Result<(), Failure> {
 **最後の参照を失う前に、同じ取引で解放する。**
 
 [二つの始点から同じ終点を指す例](../../crates/stm-workloads/src/shared_graph.rs)と
-[資源・競合の検証記録](../shared_node_references_validation.md)も参照。
+[資源・競合の検証記録](../validation/shared_node_references.md)も参照。
 
 ## コンテナを組み合わせる
 
@@ -180,7 +180,7 @@ fn main() -> Result<(), Failure> {
   配列値は1件あたり1〜4,096語。例えば `[u8; 4096]` と `[u16; 4096]` はどちらも4,096セルを使う。
   より長い作業配列も `LOCAL_WORDS` の範囲で要素ごとに操作できる。
 - `alloc` で `#[growable(initial = 4)]` を付ける場合の区画追加と必要なメモリは
-  [検証記録](../shared_container_arrays_validation.md)を参照。
+  [検証記録](../validation/shared_container_arrays.md)を参照。
 
 ### Deque の一部だけを読み書きする
 
@@ -237,4 +237,4 @@ fn main() {
   添字を安定した ID として使う場合、例のように末尾への追加だけを許し、削除による再利用を避ける。
 - 固定容量なら既存のリングを使う。拡張時は添字を使う Deque に限り固定部にノード索引を置く。
   上の例では4,098セル増え、`connect` のログ上限は読取り13語、書込み2語。
-  [検証記録](../shared_deque_index_validation.md)にストアとワーカーの容量、スタック使用量を示す。
+  [検証記録](../validation/shared_deque_index.md)にストアとワーカーの容量、スタック使用量を示す。

@@ -7,7 +7,7 @@
 以下は旧実験の v2 仕様案。直接実行と要求委譲の検査は独立している。
 [次の実験](stamp_evaluation.md)では事前確保・常駐などの記録規則を引き継ぐ。
 [現行設定](../bench/evaluation/main.toml)と [CLI](../bench/evaluation/README.md) は v1 用。
-[通常起動の短縮試験](../docs/controlled_validation.md)と専用起動の予備測定を v1 で実施した。
+[通常起動の短縮試験](../docs/validation/controlled.md)と専用起動の予備測定を v1 で実施した。
 共通の機材、検証、保存は[実装計画第7節](rust_stm_implementation_plan.md#7-比較評価プロトコル)に従う。
 
 ## 1. 共通の取引
@@ -30,7 +30,7 @@
 **実現性の確認**　`explicit-layout` 用の `Var<u32>` をセルごとに渡し、各読取値を一度束縛する。
 左からの加算と各反復を展開し、拒否は `abort(1)` とする。設計時に
 [コンパイラ](../crates/stm-compiler/src/lib.rs)で試作した TIR の値は次の通り。
-採用した取引の再生成結果は[検証記録](../docs/controlled_validation.md)に示す。
+採用した取引の再生成結果は[検証記録](../docs/validation/controlled.md)に示す。
 
 | U | w | I | 最長経路 K | レジスタ数 |
 |---:|---:|---:|---:|---:|
@@ -89,7 +89,7 @@
 
 [検証用の取引](../crates/stm-workloads/src/batch.rs)は外側が40命令、各回の演算が3命令で、
 全5点で `K = 40 + 3I` に一致した。反復を保持する4点は静的46命令、43スロットで共通である。
-[L1〜L5 の検証結果](../docs/long_transactions_validation.md)を参照。
+[L1〜L5 の検証結果](../docs/validation/long_transactions.md)を参照。
 右列は同じ機材で測った参考値で、STM の処理や競合を含まない。
 
 1. L2 の検証を受け、設定案の `long_compute` を有効にし、第3段階の I=0・3・8 を上表の5点に置き換えた。

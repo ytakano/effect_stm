@@ -1,7 +1,7 @@
 # 条件待ちを伴う `retry()` と Rust の非同期実行
 
 **[Issue #35](https://github.com/ytakano/effect_stm/issues/35) の実装仕様。**
-RT1〜RT8 の[利用例](../docs/user/retry.md)と[検証結果・測定条件](../docs/retry_validation.md)を参照。
+RT1〜RT8 の[利用例](../docs/user/retry.md)と[検証結果・測定条件](../docs/validation/retry.md)を参照。
 [実装計画](rust_stm_implementation_plan.md)の第4節の試行・公開規則と第9節の条件待ちを具体化する。
 全7方式で、条件が成立しなければ試行を中止して資源を解放し、更新通知を受けたら同じ入力で先頭から実行する。
 [待機容量と選択的起床](selective_wakeup.md)で初版の31枠制限を撤廃した。
@@ -216,7 +216,7 @@ Tokio、Embassy、Awkernel との互換性は個別に実行確認した範囲�
 
 [選択的起床の処理量と資源](selective_wakeup.md#6-処理量と資源の見積もり)に、ログ要約、
 待機枠の取得、再確認と通知の計算量を示す。初版の1ワードでの全員通知は
-[RT1〜RT8 の検証記録](../docs/retry_validation.md#処理量の上限)を参照する。
+[RT1〜RT8 の検証記録](../docs/validation/retry.md#処理量の上限)を参照する。
 待機無効、待機有効で登録ゼロ、1人、複数人で同一条件・異なる条件を比較する。
 通常取引の処理率、登録・解除費用、成功あたりの再投入数、コミットから再実行開始までの遅延と分位点、
 通知後の再確認でも条件未成立だった回数、通知なしの偽の起床回数を記録する。

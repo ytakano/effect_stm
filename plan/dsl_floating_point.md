@@ -2,7 +2,7 @@
 
 [Issue #29](https://github.com/ytakano/effect_stm/issues/29) の実装計画。
 **F1〜F6 を実装した。** [計測値の更新例](../crates/stm-workloads/src/calibration.rs)と
-[検証記録](../docs/floating_point_validation.md)を参照。
+[検証記録](../docs/validation/floating_point.md)を参照。
 [小幅整数 S1〜S4](dsl_small_integers.md)、[比較 C1〜C5](dsl_comparison.md) の順にマージし、
 [PR #33](https://github.com/ytakano/effect_stm/pull/33) を反映したローカルの `main` から
 専用ブランチ `feat/29-dsl-floating-point` を作成した。

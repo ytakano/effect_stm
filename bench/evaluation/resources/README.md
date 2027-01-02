@@ -2,7 +2,7 @@
 
 [実装計画第7.3節](../../../plan/rust_stm_implementation_plan.md#73-指標と集計規則)の
 型サイズ、単一方式のリンク結果、実行中のスタック高水位を測る。
-[短縮検証の結果](../../../docs/resources_validation.md)と
+[短縮検証の結果](../../../docs/validation/resources.md)と
 [RQ1 の時間測定](../codegen.md)はそれぞれ対象の ELF が異なる。
 
 ## 再生

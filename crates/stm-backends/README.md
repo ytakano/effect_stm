@@ -386,7 +386,7 @@ cargo +stable test --release --locked -p stm-conformance --test rebase
 
 ## DCTL
 
-[実装](src/dctl.rs) · [解説](../../docs/papers/dctl.md) · [原論文の復元](../../docs/papers/README.md#別環境での-pdf-の復元) Algorithms 1〜4、§4
+[実装](src/dctl.rs) · [解説](../../docs/research/papers/dctl.md) · [原論文の復元](../../docs/research/papers/README.md#別環境での-pdf-の復元) Algorithms 1〜4、§4
 
 時計は1、セルの版と書き手は0から始める。未ロックのセルは、版が開始時刻より**小さい**か、
 直前の書き手が自分の場合だけ読める。上の例では A の2回の成功はどちらも版1を残す。
@@ -437,7 +437,7 @@ B は最初の試行で時計を2に進め、次の試行で読める。上限1�
 
 ## DCOTL
 
-[実装](src/dctl.rs) · [解説](../../docs/papers/dctl.md) · [原論文の復元](../../docs/papers/README.md#別環境での-pdf-の復元) Algorithm 4
+[実装](src/dctl.rs) · [解説](../../docs/research/papers/dctl.md) · [原論文の復元](../../docs/research/papers/README.md#別環境での-pdf-の復元) Algorithm 4
 
 DCTL と異なるのは書込ロックの取得条件である。DCOTL は他者の版が開始時刻以上でも
 ロックを取得できる。書き手の確認とロックを1回の強い CAS で行い、取得直後に安定した版を読む。
@@ -534,7 +534,7 @@ done
 
 ## 2PLSF
 
-[実装](src/two_plsf.rs) · [解説](../../docs/papers/2plsf.md) · [原論文の復元](../../docs/papers/README.md#別環境での-pdf-の復元) Algorithms 1〜3、§2.1〜2.6
+[実装](src/two_plsf.rs) · [解説](../../docs/research/papers/2plsf.md) · [原論文の復元](../../docs/research/papers/README.md#別環境での-pdf-の復元) Algorithms 1〜3、§2.1〜2.6
 
 読者が同じセルを同時に読める二相ロックを使う。共有値を読む前に読取ロックを取り、
 成功・中止の決定まで保つ。原論文の実装は書くたびに旧値を保存して共有値を変更する。
@@ -650,7 +650,7 @@ cargo +stable test --locked -p stm-backends --no-default-features --features 2pl
 
 ## Multiverse
 
-[実装](src/multiverse.rs) · [解説](../../docs/papers/multiverse.md) · [原論文の復元](../../docs/papers/README.md#別環境での-pdf-の復元) §3.1〜3.5、§4.1〜4.4
+[実装](src/multiverse.rs) · [解説](../../docs/research/papers/multiverse.md) · [原論文の復元](../../docs/research/papers/README.md#別環境での-pdf-の復元) §3.1〜3.5、§4.1〜4.4
 
 同じストア上で、現在値だけを読む試行と、途中に更新が入っても開始時の版を探せる試行を
 並行して実行できる。経路は作業領域ごとに選ぶ。次の例では `multiverse-bounded` を

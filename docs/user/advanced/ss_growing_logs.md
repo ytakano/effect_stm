@@ -2,7 +2,7 @@
 
 大部分の取引が小さく、一部のワーカーだけが大きな取引を実行する場合に使う。
 短い取引のための領域をワーカー内に確保し、不足した側の読取・書込ログを取引の外で拡張する。
-[短縮比較](../../ss_growing_logs_bench.md)では、長い取引を全ワーカーに分散させると
+[短縮比較](../../validation/ss_growing_logs_bench.md)では、長い取引を全ワーカーに分散させると
 拡張後のワーカー別メモリが固定ログより大きくなった。全員が長い取引を繰り返す場合は、
 固定ログも同じ入力で比較するとよい。
 
@@ -104,7 +104,7 @@ fn main() {
 | `ActualCapacity` | 加入後に担当者の現在容量で判定。不足なら開始せず発行元に返し、初回競合を除く残りの試行だけを実行 | 未開始返却数が `not_started` |
 
 `delegated` は他のワーカーが実際に試行を開始した投入数。
-長い取引の委譲機会と返信待ちのトレードオフは[測定結果](../../ss_growing_logs_bench.md#委譲)を参照。
+長い取引の委譲機会と返信待ちのトレードオフは[測定結果](../../validation/ss_growing_logs_bench.md#委譲)を参照。
 
 `no_std` の `delegation` では、[明示ポートの例](../../../crates/effect-stm/tests/growing_ports.rs)のように
 `logs::delegation::Adapter` と `run_sync` または `run_async` を使う。

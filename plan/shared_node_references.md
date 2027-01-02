@@ -1,7 +1,7 @@
 # shared DSL の世代付き参照と明示的な解放（#54）
 
 [Issue #54](https://github.com/ytakano/effect_stm/issues/54) の実装仕様。
-[利用ガイド](../docs/user/containers.md#共有ノードの確保と解放)と[検証記録](../docs/shared_node_references_validation.md)を参照。
+[利用ガイド](../docs/user/containers.md#共有ノードの確保と解放)と[検証記録](../docs/validation/shared_node_references.md)を参照。
 [共有状態 DSL](shared.md) に固定容量の型付き Pool を追加する。
 **各ノードに入辺数を持たせ、辺を張り替える取引がその数も更新する。**
 `free` はその時点で入辺が0本の場合に限って成功する。入辺を探すために他のノードを走査する必要がない。

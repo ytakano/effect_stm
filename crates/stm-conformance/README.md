@@ -1,19 +1,19 @@
 # 並行実行の検査と再生
 
-[選択的起床の検証記録](../../docs/selective_wakeup_validation.md)に、複数ブロックの登録表、
+[選択的起床の検証記録](../../docs/validation/selective_wakeup.md)に、複数ブロックの登録表、
 依存先の切替、区画版の全員通知と再投入の比較を示す。
 
-[`retry()` の検証記録](../../docs/retry_validation.md)では、条件未成立による中止、起床と取消し、
+[`retry()` の検証記録](../../docs/validation/retry.md)では、条件未成立による中止、起床と取消し、
 保守との競合、実装の履歴探索、待機コストの測定を個別に再現できる。
 
-[`or_else` の検証記録](../../docs/or_else_validation.md)には、固定長の参照実行との照合、
+[`or_else` の検証記録](../../docs/validation/or_else.md)には、固定長の参照実行との照合、
 区画と待機の統合試験、左の読取を保持した履歴の検査、退避領域と処理量の測定手順を示す。
 
 [共有状態 DSL](../../docs/user/shared.md) の `common`、`transfer`、`sequential` は同じ入力でハンドル版とも照合する。
 `shared` は値・別名と失敗時の再利用、`shared_model` は独立モデル、`shared_storage` は回収と拡張を検査する。
 `opacity` の `shared::` は各語の直後に相手を実行し、`model` 有効時には固定部と区画が混在する例も検査する。
 以下の物理配置・ハンドル・世代・空き管理の例は `stm/explicit-layout` と
-`stm-workloads/explicit-layout` を有効にする。従来の命令数と計測版の差は[検証記録](../../docs/shared_validation.md)にまとめた。
+`stm-workloads/explicit-layout` を有効にする。従来の命令数と計測版の差は[検証記録](../../docs/validation/shared.md)にまとめた。
 
 標準の取引は Global Lock、TL2、NOrec、DCTL、DCOTL、2PLSF、Multiverse で検査する。
 固定長の共通試験、送金、逐次照合と途中観測には [SS-STM の2型](#ss-stm-と要求委譲)も加える。
@@ -140,7 +140,7 @@ cargo +stable test --locked --release -p stm-conformance --features version32 --
 cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity -- long:: --skip exhaustive_
 ```
 
-[検証記録](../../docs/long_transactions_validation.md)にスタックとコードサイズ、QEMU の再実行手順を示す。
+[検証記録](../../docs/validation/long_transactions.md)にスタックとコードサイズ、QEMU の再実行手順を示す。
 
 ## 版幅ごとの回帰試験
 
@@ -891,7 +891,7 @@ STM_REPLAY="$(grep '^quota-audited ' target/stm-opacity/quota-norec-bounded.txt 
 `i128` で計算した期待値と照合する。符号別の8ビット全入力、16ビットの境界と固定 seed、
 8整数型間の64組の変換、7方式での巻き戻しと再利用を検査する。
 [明示レイアウトの差分試験](tests/differential/small.rs)は全語の操作履歴と予算も照合する。
-[再現手順と資源の測定結果](../../docs/small_integers_validation.md)を参照。
+[再現手順と資源の測定結果](../../docs/validation/small_integers.md)を参照。
 
 [integers](../stm-workloads/src/integers.rs) の4取引は先に `u32` の印を読み、
 下位1ビットを反転した値を書込ログに記録する。演算結果の `value` と、入力を比較した
@@ -938,7 +938,7 @@ STM_REPLAY="$(grep '^integers-i64-rem ' target/stm-opacity/integers-tl2-bounded.
 
 [比較の試験](tests/comparisons.rs)は、全順序の性質と等値の一致、Map と Set の分割・重複・範囲検索、
 辞書の所属と文字列の順序を検査する。[入れ子の試験](tests/differential/comparison.rs)は
-各予算と競合注入で両辺の評価順と更新の破棄を照合する。[資源の記録](../../docs/comparison_validation.md)も参照。
+各予算と競合注入で両辺の評価順と更新の破棄を照合する。[資源の記録](../../docs/validation/comparison.md)も参照。
 
 ```sh
 cargo +stable test --locked -p stm-conformance --test comparisons
@@ -965,7 +965,7 @@ python3 -B verification/floating-point/verify.py
 ```
 
 最後のコマンドは2ターゲットのリンク、命令列検査、QEMU での実行を行う。
-必要なツール、計測範囲と結果は[浮動小数点の検証記録](../../docs/floating_point_validation.md)を参照。
+必要なツール、計測範囲と結果は[浮動小数点の検証記録](../../docs/validation/floating_point.md)を参照。
 
 ## 列挙型のノード
 
