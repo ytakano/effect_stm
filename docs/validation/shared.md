@@ -23,7 +23,7 @@
 ### 回帰試験とビルド
 
 環境は Linux x86_64、AMD Ryzen 9 5900HX、Stable Rust 1.99.1、LLVM 23.1.1。
-[検査コマンド](../../AGENTS.md#検証)と[実装計画 第9.3節](../../plan/archive/rust_stm_implementation_plan.md#93-ciと測定のコマンド仕様)に従った。
+[検査コマンド](../../AGENTS.md#verification-and-maintenance)と[実装計画 第9.3節](../../plan/archive/rust_stm_implementation_plan.md#93-ciと測定のコマンド仕様)に従った。
 件数は各コマンドの成功数で、複数の構成で同じ試験を実行している。
 
 | 構成 | 結果 |

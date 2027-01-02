@@ -4,6 +4,7 @@
 |---|---|
 | アプリケーションを書く | [利用ガイド](user/README.md)で[最小例](user/getting-started.md)を動かし、[取引の仕組み](user/concepts.md)と[失敗時の扱い](user/errors.md)を確認する |
 | ライブラリを開発する | [開発ガイド](developer/README.md)で対象クレート、守るべき性質、変更別の検査を選ぶ |
+| 変更を提案する | [貢献方法](../CONTRIBUTING.md)と[エージェントの作業規則](../AGENTS.md)（いずれも英語） |
 | 実装が守る契約を確認する | [現行仕様](spec/README.md)で DSL、並行制御、SPI、待機と委譲の各規則を調べる |
 | 検証済みの範囲を調べる | [検証記録](validation/README.md)で機能ごとの検査と測定条件を確認する |
 | 評価を再現する | [研究資料](research/README.md)から論文、実験データ、関連研究をたどる |

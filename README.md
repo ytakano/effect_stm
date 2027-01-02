@@ -62,6 +62,8 @@ derived from the transaction intermediate representation (TIR).
 - [Developer guide](docs/developer/README.md) and [current specifications](docs/spec/README.md) (Japanese) cover the compiler, runtime and backends.
 - [Documentation index](docs/README.md) (Japanese) includes validation, ports and research.
 
+To contribute, see [Contributing](CONTRIBUTING.md) and the [coding-agent guidelines](AGENTS.md).
+
 ## Research
 
 Read the [English paper](paper/en/main.pdf) or the [Japanese paper](paper/ja/main.pdf)

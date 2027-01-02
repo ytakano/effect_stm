@@ -1,123 +1,109 @@
-# EffectSTM の開発ガイド
+# EffectSTM development guidelines
 
-リポジトリ全体に適用する。作業前に[開発ガイド](docs/developer/README.md)と対象の[現行仕様](docs/spec/README.md)を確認する。過去の計画は保存資料として扱う。
+These instructions apply throughout the repository. Core design and implementation
+are complete. There is no active implementation roadmap. Work from the current
+request or issue. Archived plans preserve past decisions, measurements and
+unexecuted proposals. Their checklists and prompts do not assign work.
 
-## 言語とスタイル
+## Before making changes
 
-- Rust ファイル内のコメントはすべて英語で書く。`//`、`/* ... */`、`///`、`//!`、生成する Rust コードのコメントも含む。
-- Stable Rust、Edition 2024 を使う。書式は rustfmt に合わせる。
-- 依存関係を変更したら、必要に応じてルートの `Cargo.lock` も更新する。
+1. Use the [developer task index](docs/developer/README.md) to locate the affected
+   components, callers and checks. The detailed guides are in Japanese.
+2. Read the relevant [current specifications](docs/spec/README.md) and
+   [invariants](docs/developer/invariants.md). Identify the behavior to preserve,
+   failure cases and acceptance criteria. For an explicitly assigned milestone,
+   use its merge criteria to assess completion.
+3. Choose the smallest checks covering the change and its consumers using the
+   [testing guide](docs/developer/testing.md).
 
-## クレートの境界
+## Language and crate boundaries
 
-- `crates/` 以下の `stm`、`stm-spi`、`stm-backends`、`stm-workloads` はターゲット用。
-  `#![no_std]` と `#![forbid(unsafe_code)]` を維持し、ヒープ割り当てを使わない。
-- ユーザー向け API は `effect-stm` に集約する。既定の SS-STM は固定容量、ヒープ不要。
-  `alloc` は `stm-alloc` の区画管理、`std` はさらにホスト待機と要求委譲を有効にする。
-  `effect-stm-sync` は割り込みを禁止せずスピンしない。管理処理の変更には
-  unwind 時に poison を記録する `try_with` またはガードの `with` を使う。
-  新設3クレートでも `#![forbid(unsafe_code)]` を維持する。
-- `stm` は具体的なバックエンドに依存させない。方式固有の処理は `stm-backends` に置き、
-  `stm-spi` の契約を通じて利用する。各方式は単独で選択できるようにする。
-- DSL の処理はビルドホストで `stm-macros` → `stm-compiler` → `stm-ir` の順に行う。
-  `stm-workloads` では `stm` の `macros` 機能を明示する。
-- 参照実装 `stm-reference` は `stm-conformance` の開発用依存に限定する。
-  `stm-bench` と `ports/` の実行時依存に参照実装やコンパイラを含めない。
-  `ports/baremetal` と `ports/awkernel` はワークスペースとは別にビルドする。
+- Use stable Rust, edition 2024, and rustfmt. Write all Rust comments in English,
+  including rustdoc and comments in generated Rust. Keep the root lockfile in
+  sync with dependency changes.
+- Keep `stm`, `stm-spi`, `stm-backends` and `stm-workloads` heap-free, `no_std`
+  and `#![forbid(unsafe_code)]`. Preserve that unsafe-code prohibition in
+  `effect-stm`, `effect-stm-sync` and `stm-alloc`.
+- Expose application APIs through `effect-stm`. Default SS-STM uses fixed
+  capacity without a heap. Keep allocation, delegation and host waiting behind
+  their [feature gates](docs/user/features.md). In `effect-stm-sync`, never
+  spin or mask interrupts. Mutate management state via `try_with` or a guard's
+  `with` so unwinding records poison.
+- Keep `stm` independent of concrete backends. Implement each independently
+  selectable algorithm in `stm-backends` behind `stm-spi`.
+- Run `stm-macros` → `stm-compiler` → `stm-ir` on the build host.
+  Enable `stm/macros` explicitly in `stm-workloads`.
+- Limit `stm-reference` to a development dependency of `stm-conformance`.
+  Keep the interpreter and compiler out of benchmark and port runtime graphs.
+  Build the bare-metal and Awkernel ports outside the workspace.
 
-## トランザクションの実装
+## Transaction contracts
 
-- 再実行する本体には検証済みの DSL 操作だけを許す。I/O や任意の Rust コールバックを持ち込まない。
-- 初回の `begin` を含めて試行を数える。競合時のみ、上限内で同じ入力を使って再試行する。
-- 初版の共有値は `AtomicU32` とし、値とメタデータの操作に `SeqCst` を使う。
-  算術、容量、添字、版数などの検査を最初の共有値への書き込み前に完了する。
-- 失敗時は未確定の書き込みを破棄し、取得した資源を解放する。変更した経路について、
-  失敗理由、共有値、作業領域の再利用をテストする。共通試験と方式別試験は[検証手順](docs/developer/testing.md)を参照する。
+Only checked DSL operations belong in a replayable body. Keep I/O and arbitrary
+Rust callbacks outside. Count the first begin, including a failed start. Within
+a request, retry only conflicts with the same input and within the attempt bound.
+Distinguish these attempts from [waiting and resubmission](docs/spec/waiting/README.md).
 
-## コードレビューと sub-agent の使い方
+Use `AtomicU32` value cells and `SeqCst` for values and metadata. Check arithmetic,
+capacity, indices, version bounds and other fallible conditions before the first
+shared value write. Preserve consistent observations even in aborted attempts.
+On failure discard pending writes and release acquired resources. Test the exact
+reason, resulting shared values and immediate scratch reuse.
 
-### モデルと推論レベル
+## Implementation and review
 
-sub-agent には原則として `gpt-6.3-astra` を使う。実装の推論レベルは `medium` を基本とし、
-作業の難易度と不具合の影響に応じて選ぶ。
+The lead defines scope, contracts, acceptance criteria and checks, then delegates
+implementation and tests. The implementer reports changes and results. Prefer
+`gpt-6.3-astra` for sub-agents with the following reasoning levels.
 
-| 推論レベル | 担当する作業 |
+| Level | Work |
 |---|---|
-| `low` | 失敗の影響が限定的で、結果を機械的に検証できる簡単なスクリプトや定型作業 |
-| `medium` | 通常の Rust 実装、単体テスト、DSL パーサー、コード生成、ベンチマークの実装・集計 |
-| `high` | STM の並行制御、メモリ順序、コミット・再試行の実装、および各観点のコードレビュー |
-| `xhigh` | 再現が難しい競合バグの調査や複雑な設計上の問題の分析 |
+| low | Simple mechanical scripts with limited impact and verifiable output |
+| medium | Ordinary Rust changes, unit tests, DSL parsing, code generation, benchmarks and analysis |
+| high | Concurrency, memory ordering, commit and retry logic, independent reviews |
+| xhigh | Elusive races and complex design problems |
 
-研究結果の信頼性に関わる集計スクリプトは、短くても `medium` 以上を使う。
+Use at least medium for analysis scripts that affect research conclusions.
 
-### 実装から最終検証まで
+For significant changes to concurrency, commit, retry, logs or code generation,
+have two high-reasoning reviewers independent of the implementer review the
+same diff and specifications in parallel, one per perspective. Reviewers do
+not edit files. The lead checks findings against code and tests, resolves
+disagreements, assigns fixes to the implementer and requests another review
+when warranted. The lead may cover both perspectives for local, low-risk
+changes. If sub-agents are unavailable, the lead implements and reviews both.
 
-1. 主担当が設計、仕様、作業範囲、完了条件を整理し、担当する検査を明示して実装を sub-agent に依頼する。
-2. 実装担当がコードとテストを作成し、変更内容と検証結果を主担当に報告する。
-3. 並行制御、コミット・再試行、ログ構造、コード生成などの重要な変更では、実装担当とは別の
-   `high` の sub-agent 2名に、同じ差分と関連仕様を渡す。下記の観点を1つずつ割り当て、
-   ファイルを編集せずに独立して並行レビューし、指摘と根拠を返すよう依頼する。
-4. 主担当が指摘をコードやテストと照合し、重複や見解の相違を整理して修正方針を決める。
-5. 実装担当が必要な修正を行い、主担当は変更の影響に応じて再レビューを依頼する。
-6. 主担当が最終差分と実装担当の検証結果を照合し、下記の「検証」に沿って不足する検査だけを実施して結果を報告する。
+- **Correctness and safety.** Check contracts, boundary values, overflow,
+  panic, cleanup, test gaps, memory order, lock acquisition and release,
+  opacity of aborted attempts and absence of partial writes.
+- **Performance and complexity.** Compare time and space before and after.
+  State relevant cell count N, log capacities R and W, workers and attempt
+  bound. Separate one attempt from one request, and shared storage from
+  per-worker scratch and stack. Check worst-case scans, revalidation, CAS,
+  lock duration, fixed-array copies and allocations. Separate estimates from
+  measurements.
 
-影響が局所的でリスクの低い変更では、主担当が両方の観点を確認してよい。
-sub-agent が利用できない場合は、主担当が実装と両面のレビューを行う。
+Report findings by severity with location, trigger, impact and proposed fix.
+Record coverage and remaining gaps even when a review finds no issue.
 
-### レビューの観点
+## Verification and maintenance
 
-コードレビューでは、変更規模にかかわらず次の両面を確認する。実装を変更した場合も完了報告前に同じ観点で差分を見直す。
-
-- **正しさ・安全性**
-
-  正常時と失敗時の契約、境界値、整数のオーバーフロー、panic、資源解放、テストの不足を確認する。
-  STM ではメモリ順序、ロックの取得と解放、中止した試行の途中観測を含む整合性（opacity）、
-  失敗時に部分的な書き込みが残らないことを確認する。
-
-- **性能・計算量**
-
-  変更した処理の時間・空間計算量を変更前後で比較し、入力規模と最悪時の上限を示す。
-  STM ではセル数 `N`、ログ容量 `R`・`W`、ワーカー数、試行上限のうち関係する変数を明示する。
-  1試行と再試行を含む1要求を分け、ログ走査、再検証、CAS、ロック保持時間への影響を確認する。
-  メモリは共有ストアとワーカー別の作業領域・スタックを分け、固定長配列のコピーや追加割り当ても調べる。
-
-主担当は指摘を重大度順に報告し、
-該当ファイル・行、発生条件、影響、修正案を添える。性能については理論上の見積もりと実測値を区別する。
-問題が見つからなかった観点も、確認した範囲と未検証の点を簡潔に報告する。
-
-## 検証
-
-**通常は変更した挙動と影響を受ける利用箇所を確認できる最小限の検査を選び、合格したら終了する。**
-リポジトリのルートで実行し、Cargo のビルド・テスト・依存検査には `+stable` と `--locked` を使う。
-実装担当や CI が同じ構成で合格を確認済みで、その後の変更が結果に影響しない検査は繰り返さない。
-
-### 変更に応じた検査の選び方
-
-| 変更内容 | 実行する検査 |
-|---|---|
-| 文書・コメントのみ | `git diff --check` と記述・リンクの確認。実行可能な例を変更した場合はその例だけを追加で検証する |
-| テストのみ | 追加・変更したテスト。共通のテスト補助を変更した場合はその利用箇所も含める |
-| クレート内に閉じる実装 | 変更した処理の正常系・境界値・失敗系を確認する単体テストや回帰テスト |
-| 公開 API・SPI・共通ログ・並行制御 | 影響を受ける利用側のビルドや統合テスト。STM の契約に関わる場合は[検証手順](docs/developer/testing.md)から該当する共通・方式別・履歴試験を選ぶ |
-| DSL・コード生成 | 変更した構文や型の受理・拒否を確認し、生成結果が変わる場合は該当する生成コードと参照実行を照合する |
-| 機能フラグ・依存関係・`no_std` 対応 | 影響する構成で `cargo check`。実行時依存が変わる場合は[検証手順](docs/developer/testing.md)に従い `cargo tree --edges normal,no-proc-macro` で確認する |
-| ベンチマーク・集計スクリプト | 変更箇所のテストや小さな既知データで結果を確認する。本測定は通常の検証に含めない |
-
-Rust のテストは `cargo +stable test --locked -p <crate>` に `--lib`、`--bin <name>`、
-`--test <name>` などを指定し、必要に応じてテスト名と機能フラグで絞る。
-対象のテストが実際に実行されたことを確認し、該当件数が0件なら指定を見直す。
-書式検査や Clippy も対象クレートに絞り、Clippy では `-- -D warnings` を維持する。
-
-### 検査を広げる条件
-
-- 影響範囲を絞り切れない場合や失敗の切り分けに必要な場合は、理由を示し、関連するクレートや構成へ順に広げる。
-- ワークスペース全体のテスト・Clippy や全機能の一括検査は、ユーザーが指定した場合、
-  段階の完了判定でマージ条件が求める場合、または変更がその全範囲に影響する場合に限る。
-  [検証手順](docs/developer/testing.md)から必要な検査を選ぶ。
-- ベアメタル向けのビルドに影響する場合は、`x86_64-unknown-none` と `aarch64-unknown-none` で
-  影響する構成だけを確認する。`effect-stm` では既定構成と既定機能を無効にした `alloc,tl2` 構成を区別する。
-- **長時間の網羅探索はユーザーがその実行を明示的に依頼した場合に限る。**
-  `stm-conformance` の `model` が有効な場合（`--all-features` を含む）は、通常は `-- --skip exhaustive_` を付ける。
-  [`trim_history`](crates/stm-conformance/trim_history.md#試験と再生) も実行対象なら `--skip explore::` を加える。
-
-作業報告では、選んだ検査と結果、影響範囲のうち未確認の点を簡潔に示す。
+- Run checks from the root. Use `cargo +stable` and `--locked` for builds,
+  tests and dependency checks. Scope formatting and Clippy to affected crates
+  and retain `-- -D warnings`. Confirm selected tests actually ran.
+- Reuse passing results from the implementer or CI for unchanged configurations.
+  Expand checks only to resolve failures or uncertain impact. Reserve workspace
+  checks and all-feature runs for explicit requests, applicable merge criteria
+  or changes affecting that scope. Check affected bare-metal configurations on
+  both targets listed in the testing guide.
+- Run long exhaustive searches only when explicitly requested. With
+  `stm-conformance/model` (including all features), normally append
+  `-- --skip exhaustive_` and add `--skip explore::` when running
+  [trim_history](crates/stm-conformance/trim_history.md) too.
+- Follow the [documentation policy](docs/developer/documentation.md). Update
+  the canonical guide, specifications, API docs and examples affected by the
+  change together. Link new pages from an index. Preserve historical evidence
+  and record the scope and limits of new results. Archive completed plans
+  after incorporating their current contracts into the specifications.
+- Before handoff, review the final diff, run only missing checks and report
+  the selected checks, results and unverified scope.

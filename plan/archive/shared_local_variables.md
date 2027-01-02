@@ -281,7 +281,7 @@ LV8 は構文上の破壊的変更として告知し、旧宣言へのエラー�
 
 ### 検証と記録
 
-- [開発ガイド](../../AGENTS.md#検証)に沿い、段階ごとに変更した経路を選ぶ。
+- [開発ガイド](../../AGENTS.md#verification-and-maintenance)に沿い、段階ごとに変更した経路を選ぶ。
   [コンパイラ試験](../../crates/stm-compiler/tests/shared_local.rs)と [IR 試験](../../crates/stm-ir/tests/shared_local.rs)で
   受理・位置付き拒否・不正 TIR を分ける。コード生成の変更時は[第6.4節](rust_stm_implementation_plan.md#64-コード生成と参照インタプリタの差分検証)
   の該当項目に沿い、実行経路長 k に対する 0、k−1、k、k+1 と K 前後で、両予算経路と参照実行を照合する。
