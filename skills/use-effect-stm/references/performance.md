@@ -66,10 +66,11 @@ Begin, Read, WriteLock, ClockReservation and Validation in that order.
 - Large read sets increase validation work. For SS-STM, observing g new version
   groups successively can require g(g−1)/2 earlier-version checks. Grouping
   can reduce lock acquisitions while retaining per-cell log entries.
-  Compare with `new_ungrouped()` on the same workload.
+  Compare `module::new()` and `module::new_ungrouped()` on a module with
+  co-written words. The explicit `Stm::<SsStm>` above already uses per-cell versions.
 - Changing `Policy::max_attempts(A)` also starts with a budget of 256
   instructions. Supply a budget covering the largest `K` served by that
-  policy. A smaller budget can fail only on longer paths. A larger A can
+  policy. Paths exceeding a smaller budget fail with `Fault::Budget`. A larger A can
   increase latency under contention. For a client using waiting, growth or
   delegation, inspect its [own reports](errors.md) to retain that behavior.
 
@@ -86,6 +87,11 @@ Begin, Read, WriteLock, ClockReservation and Validation in that order.
 Use target-specific object sizes to refine estimates. `size_of_val` already
 includes inline arrays and padding. Count pointed-to allocations separately.
 Avoid adding the same storage twice.
+
+For segmented stores with growing logs, exceeding 8,192 segments gives
+`InitError::InvalidShape`. The segment reference tables alone can take up to
+256 KiB of stack on a 64-bit target, outside the log budget. Check the
+[growing log limits (Japanese)](https://github.com/ytakano/effect_stm/blob/main/docs/user/advanced/ss_growing_logs.md).
 
 For a call with bounded resubmissions, let U, X and G be the total caps on
 condition rechecks/resubmissions, segment resubmissions and log resubmissions

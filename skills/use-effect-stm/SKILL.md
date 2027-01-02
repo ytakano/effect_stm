@@ -66,7 +66,7 @@ fn main() -> Result<(), Failure> {
 - The default direct worker tries up to three times including a failed first
   begin. Only conflicts trigger automatic retries with the same inputs.
   DSL `retry()` signals an unmet condition. Do not loop over every error.
-- Prefer generated methods. For per-attempt diagnostics use the generated
+- Prefer generated methods. For request totals and conflict reasons use the generated
   `bind` and `run` report. Handwritten SPI bodies bypass DSL checks.
 
 ## Choose the relevant guide

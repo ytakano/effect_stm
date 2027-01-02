@@ -7,14 +7,16 @@ resend a delegated request with an unknown outcome.**
 
 ## Read the right error
 
-- Fixed `pub shared` workers return `Result<T, Failure>`. Explicit handles use
+- Plain fixed `pub shared` workers return `Result<T, Failure>`. Explicit handles use
   `effect_stm::Error`. For [reports](performance.md) inspect `result`,
   `attempts`, `conflicts` and `reasons` on `bind(...).run(...)`.
 - With SS-STM services, handle `client::SetupError` at build or worker
   creation. Check initial data, memory limits, port capacity and registration.
   Growth and delegation make `db.worker()` fallible. Match the non-exhaustive
-  `client::ExecutionError` at execution. Direct errors arrive in
-  `Transaction(Failure)`, dispatched errors in `Dispatched(SharedError)`.
+  `client::ExecutionError` at execution. Direct transaction failures use
+  `Transaction(Failure)`. Regular delegated workers report dispatched failures
+  as `Dispatched(SharedError)`. With log growth, `LogReport.result` keeps
+  `Transaction(Failure)` even when delegation is enabled.
 - For [waiting](patterns.md), inspect `WaitReport.error` before `last` and
   its transaction result. A host worker surfaces `ExecutionError::Wait`.
   `EmptyReadSet` needs a real shared read before retry. `WaiterFull` requires
@@ -210,7 +212,9 @@ the future manually and cancels the sole registered wait by its live ticket.
 Slot 0 is dedicated to this reader. In a shared service, capture a ticket
 only while you know which request owns the slot. Pass the ticket itself
 to the timer or cancelling task. Looking up a saved slot number later can
-cancel a different request. Check whether `cancel()` won the race.
+cancel a different request. A true result from `cancel()` means the port
+recorded the reason. An in-flight resubmission can still commit. Await the
+actual outcome before deciding whether to issue a new request.
 
 <!-- test: std -->
 ```rust
@@ -266,13 +270,16 @@ an unknown outcome. Reconcile with application state before any new request.
 
 ## Recover from version exhaustion
 
-On `VersionExhausted`, stop admission. Close active waiter registries with
-`close_waiters()`, drain or cancel pending waits and join all users. Release
-workers, runtimes and borrows. Park outstanding growth rights with `.park()`.
-The exclusive owner can call `db.rebase()` on a versioned store. Stay stopped
-on failure. After success, use `resume_growth()` on segmented stores to
-resolve parked work before sharing again. Rebind handles and treat any
-resubmission as a new request.
+1. On `VersionExhausted`, stop admission. Close active waiter registries
+   with `close_waiters()` and drain or cancel pending waits. Before joining,
+   each worker holding a growth right must call `.park()` on it. On
+   `Err(right)`, retain the returned right and stay stopped.
+2. Join all users and release borrows. Recover the store from an owning
+   `AsyncRuntime` with `into_store()`. The exclusive owner can now call
+   `db.rebase()` on a versioned store. Stay stopped on failure.
+3. After success, use `db.resume_growth()` on segmented stores to resolve
+   parked work before sharing again. Rebind handles and treat any
+   resubmission as a new request.
 
 Rebase preserves committed values and node generations. It cannot fix
 `GenerationExhausted` or `WriterIdExhausted`. Reuse previously assigned

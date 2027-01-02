@@ -104,9 +104,10 @@ pub fn initialize() -> Result<effect_stm::DefaultStm<sensor::Initial>, Failure> 
 - `ss-pair-ro` includes `ss-ordered` and `ss-stm`. It optimizes log access.
   Separately, `version-groups` lets 64-bit SS-STM module constructors infer
   which words are always written together and share their version. Use
-  `DefaultStm<module::Initial>` for the inferred store type. Choose
-  `module::new_ungrouped()` or `builder().without_version_groups()` for one
-  version per word.
+  `effect_stm::DefaultStm<module::Initial>` for the inferred store type.
+  To disable grouping, use `module::new_ungrouped()` or
+  `module::with_initial_ungrouped(...)`. With `alloc` the builder also offers
+  `module::builder().without_version_groups()`.
 
 ## Bind an explicit layout
 
@@ -162,10 +163,18 @@ struct Event {
 }
 
 impl WaitPort<1> for Event {
-    fn storage(&self) -> WaitStorageRef<'_> { self.storage.as_ref() }
-    fn register(&self, _: usize) { self.ready.set(false) }
-    fn unregister(&self, _: usize) { self.ready.set(false) }
-    fn wake(&self, _: usize) { self.ready.set(true) }
+    fn storage(&self) -> WaitStorageRef<'_> {
+        self.storage.as_ref()
+    }
+    fn register(&self, _: usize) {
+        self.ready.set(false)
+    }
+    fn unregister(&self, _: usize) {
+        self.ready.set(false)
+    }
+    fn wake(&self, _: usize) {
+        self.ready.set(true)
+    }
 }
 
 stm_module! {
@@ -181,7 +190,10 @@ stm_module! {
 
 fn main() {
     let event = Event::default();
-    let db = gate::Stm::<SsStm>::new().unwrap().try_with_waiters(&event).unwrap();
+    let db = gate::Stm::<SsStm>::new()
+        .unwrap()
+        .try_with_waiters(&event)
+        .unwrap();
     let mut reader = gate::Context::<SsStm>::new();
     let mut writer = gate::Context::<SsStm>::new();
     let policy = Policy::max_attempts(3).unwrap();
