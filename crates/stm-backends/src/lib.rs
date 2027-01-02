@@ -25,6 +25,10 @@ compile_error!(
     "version64 requires 64-bit atomic operations; disable default features and select version32 with the backend"
 );
 
+mod controlled;
+pub use controlled::Controlled;
+pub use stm_spi::{LocalControl, NoControl};
+
 mod specialized;
 pub use specialized::Specialized;
 

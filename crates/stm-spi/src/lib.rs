@@ -19,6 +19,31 @@ pub use log::{Entry, Log, Read, SharedRead};
 pub use segmented::{BeginError, SegmentGuard, SegmentedBackend, SegmentedRebase, SegmentedStore};
 pub use wait::*;
 
+/// Port-defined, CPU-local execution control for a backend's critical section.
+///
+/// A real guard must be non-cloneable, neither Send nor Sync, and restore
+/// the saved state exactly once on drop, including under nested or overlapping
+/// entries. The port must prevent CPU migration, order protected accesses
+/// across both boundaries, and establish privileges before using the backend.
+/// Entry and restoration must be bounded, infallible, and free of allocation,
+/// waiting, callbacks, I/O and panics. This does not replace STM atomics.
+///
+/// Forgetting a live attempt, aborting the process or destroying its execution
+/// context can prevent restoration.
+pub trait LocalControl: Send + Sync + 'static {
+    type Guard;
+    fn enter() -> Self::Guard;
+}
+
+/// Leave local interrupts and scheduling unchanged.
+pub struct NoControl;
+
+impl LocalControl for NoControl {
+    type Guard = ();
+    #[inline]
+    fn enter() {}
+}
+
 /// In row `r`, each column `(base, stride)` names slot `base + r * stride`.
 #[doc(hidden)]
 pub struct VersionFamily {
