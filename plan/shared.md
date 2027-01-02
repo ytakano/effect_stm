@@ -133,7 +133,7 @@ pub transaction register(value: u64) -> u32 {
 | `Set<K, N>` | 所属判定、挿入、削除、範囲走査 | 固定長 B+木 | 区画内の B+木 |
 
 [既存の操作名・戻り値・走査上限](transactional_containers.md#利用例)を引き継ぐ。全型で `len()` を提供する。
-`Deque`・`Queue` の要素として固定長配列を扱う拡張は [#46 の設計案](shared_container_arrays.md)を参照。
+`Deque`・`Queue` の要素として固定長配列を扱う拡張は [#46 の仕様](shared_container_arrays.md)を参照。
 `move_to` は同じ要素型の対応する列間で使い、同一コンテナへの移動を拒否する。
 領域をまたぐ場合は値の取出しと挿入を同じ試行に含め、参照をそのまま別の領域へ移さない。
 

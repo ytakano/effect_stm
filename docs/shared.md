@@ -329,10 +329,10 @@ fn main() -> Result<(), Failure> {
 | `Queue<T, N>` | `push_back(x)`、`pop_front()`、`len()`、`is_empty()`、`clear()` | Ns + 2 | 3 |
 | `Stack<T, N>` | `push(x)`、`pop()`、`len()`、`is_empty()`、`clear()` | Ns + 1 | 2 |
 | `Vec<T, N>` | Stack の操作と `get(i)`、`set(i, x)` | Ns + 1 | 1 |
-| `[T; N]` | `get(i)`、`set(i, x)`、`len()` | Ns | Ns |
+| `[T; N]` | `get(i)`、`set(i, x)`、`len()`、[配列値との変換](#配列をまとめてキューに渡す) | Ns | Ns |
 | `BitSet<N>` | `contains(i)`、`insert(i)`、`remove(i)` | ⌈N/32⌉ | ⌈N/32⌉ |
 
-- `get`、`set`、追加、取出しは引数の評価に加えて s、ほかの操作は1を使う。
+- `get`、`set`、追加、取出しは引数の評価に加えて s、配列の `to_array()` と `copy_from(value)` は各 Ns、ほかの操作は1を使う。
   容器操作自体は共有ログを消費しない。添字と長さは `u32`。ビット番号は0から始まり、`insert` と `remove` は値が変化したときに `true` を返す。
   共有グラフには引き続き `read` と `write` を使う。自身の仮書込みを読め、他ワーカーの更新は通常どおり検証される。
 - キューとスタックは未処理の作業を表す。通常終了でも早期 `return` でも、要素が残れば
@@ -508,6 +508,55 @@ fn main() -> Result<(), Failure> {
 満杯でも Map の既存キーの置換と Set の重複挿入は成功し、`insert` は `false` を返す。
 新規追加は `true` を返す。[辞書と固定長文字列の例](../crates/stm-conformance/examples/dispatch.rs)では
 `SymbolId` 用の `&Symbols` を構築時の最後の引数に渡す。別の辞書に属する入力は束縛時に拒否する。
+
+### 配列をまとめてキューに渡す
+
+`Queue<[T; L], N>` と `Deque<[T; L], N>` では、長さ L の配列が1件で、最大 N 件を格納できる。
+次の例では1回の追加で256サイトを登録する。取出し時に `copy_from` で作業配列に複製し、
+指定したサイトを消してから配列全体を返す。添字が範囲外なら取出しも取り消す。
+
+```rust
+use effect_stm::prelude::*;
+
+stm_module! {
+    pub mod graph {
+        pub struct Site { state: u32, peer: u32 }
+        pub shared { blocks: Deque<[Site; 256], 2> }
+        pub transaction append(i: u32, site: Site) -> u32 {
+            local { sites: [Site; 256] = [Site { state: 0, peer: 0 }; 256] }
+            sites.set(i, site);
+            blocks.push_back(sites);
+            blocks.len()
+        }
+        pub transaction take(i: u32) -> [Site; 256] {
+            local { sites: [Site; 256] = [Site { state: 0, peer: 0 }; 256] }
+            sites.copy_from(blocks.pop_front());
+            sites.set(i, Site { state: 0, peer: 0 });
+            sites.to_array()
+        }
+    }
+}
+
+fn main() -> Result<(), Failure> {
+    let db = graph::new()?;
+    let mut worker = db.worker();
+    let site = graph::Site { state: 1, peer: 42 };
+    assert_eq!(worker.append(7, site)?, 1);
+    assert!(worker.take(256).is_err());
+    assert_eq!(worker.take(0)?[7], site);
+    Ok(())
+}
+```
+
+- 共有コンテナの push だけは `sites.to_array()` を `sites` と書ける。保存した配列値は以後の
+  `set` や `copy_from` から独立する。共有配列の操作は引き続き `read(a[i])` と `write(a[i], x)` を使う。
+- 取引・補助関数の引数と戻り値、`let` にも配列値を使える。`[x; L]` は x を一度だけ評価し、
+  `[a, b, c]` は左から順に各式を一度ずつ評価する。`move_to` では要素型と配列長をそろえる。
+- T はスカラーか参照を含まない DSL 構造体。配列の入れ子、列挙型、`SymbolId`、`FixedStr` は使えない。
+  配列値は1件あたり1〜4,096語。例えば `[u8; 4096]` と `[u16; 4096]` はどちらも4,096セルを使う。
+  より長い作業配列も `LOCAL_WORDS` の範囲で要素ごとに操作できる。
+- `alloc` で `#[growable(initial = 4)]` を付ける場合の区画追加と必要なメモリは
+  [検証記録](shared_container_arrays_validation.md)を参照。
 
 ## 試行上限の変更と実行結果の確認
 

@@ -13,7 +13,7 @@ fn once() -> GrowthPolicy {
     }
 }
 
-stm::stm_module! {
+fixture! {
     pub mod graph {
         pub struct Site { state: u32, peer: u32 }
         pub shared {
@@ -55,9 +55,35 @@ fn eighth_block_grows_then_trim_and_resubmission_reinitialize_the_worker() {
     let initial = builder.initial_bytes().unwrap();
     let maximum = builder.maximum_bytes().unwrap();
     let mut db = builder.budget(maximum).new().unwrap();
+    fn sizes<S: stm::dispatch::AsyncStore>(_: &S) {
+        println!(
+            "SS-STM graph store={} request={} reply={}",
+            size_of::<S>(),
+            size_of::<S::Request>(),
+            size_of::<S::Reply>()
+        );
+    }
+    sizes(&db);
+    let module = stm_compiler::containers::compile(SOURCE.parse().unwrap()).unwrap();
+    let mut model = stm_reference::containers::Model::new(&module.store);
+    let tx = &module.transactions[0];
     let mut cx = Context::<SsStm>::new();
     let mut manager = Manager::new(p).unwrap();
     for n in 1..=8 {
+        use stm_reference::containers::{Failure as LogicalFailure, Value};
+        let input = [Value::Struct {
+            id: 0,
+            fields: vec![Value::U32(n), Value::U32(!n)],
+        }];
+        if n == 8 {
+            assert_eq!(
+                model.run(&tx.args, &tx.code, &input),
+                Err(LogicalFailure::PoolExhausted)
+            );
+            assert_eq!(model.used_nodes(), 7);
+            model.publish(1).unwrap();
+        }
+        assert_eq!(model.run(&tx.args, &tx.code, &input), Ok(Value::U32(n)));
         let run = run_with_growth(
             append::bind(&db, site(n)).unwrap(),
             &mut cx,

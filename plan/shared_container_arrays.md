@@ -1,13 +1,13 @@
-# 共有 Deque・Queue の固定長配列要素（#46、設計案）
+# 共有 Deque・Queue の固定長配列要素（#46）
 
 [Issue #46](https://github.com/ytakano/effect_stm/issues/46) では `[T; L]` を一つの値として扱う。
 固定容量では既存のリング、拡張時は既存の区画プールを使う。**幅の大きな配列は1ノードに1個だけ置き、
 区画内のノード数も語数から決める**。これにより最初の push のためにグラフ全体の連続領域を確保せずに済む。
-以下の上限と配置定数は初版の提案値で、現行 API の保証ではない。
+実装済み。関連する[利用例](../docs/shared.md#配列をまとめてキューに渡す)と[検証記録](../docs/shared_container_arrays_validation.md)を参照。
 
 ## 1. 利用例と範囲
 
-次は `stm_module!` 内に書く提案構文。サイトの状態と結合先を各1語と仮定した。
+次は `stm_module!` 内に書く構文の例。サイトの状態と結合先を各1語と仮定した。
 
 ```rust
 pub mod graph {
@@ -111,11 +111,11 @@ pub transaction replace_last(i: u32, site: Site) -> Site {
    Rust の構造体のパディングを格納しない。復号は長さと正の幅を確認し、先頭の復号値で配列を初期化して
    残りを順に置き換える。復号異常時は `Invalid` を返す。`valid` も各要素に適用する。
    `unsafe`、ヒープ、`T: Default` は不要。
-4. 現在は [Field::new](../crates/stm-ir/src/containers/shared.rs) と
-   [Tx::load/store](../crates/stm/src/containers/mod.rs) がそれぞれ64語まで。
+4. 従来は [Field::new](../crates/stm-ir/src/containers/shared.rs) と
+   [Tx::load/store](../crates/stm/src/containers/mod.rs) がそれぞれ64語までだった。
    配列用に検証済みの t を const 引数として [Ring・Deque](../crates/stm/src/containers/linear.rs) に渡し、
    幅指定の load/store で `[u32; t]` を1個使う。既存の呼出しは既定幅64を維持する。
-   幅不足はアクセス前に拒否する。全幅を一時保持する方式は単純だが、スタック消費を実装時に確認する。
+   幅不足はアクセス前に拒否する。全幅を一時保持するため、スタック使用量は利用環境ごとに確認する。
 5. [生成器](../crates/stm-compiler/src/containers/emit.rs)の直接実行・委譲、回収イテレータ、版共有解析、
    [参照実行](../crates/stm-reference/src/containers.rs)を揃える。参照側では配列を論理値の列として保持し、
    生成側の語オフセット計算から独立に検査する。
@@ -147,10 +147,10 @@ pub transaction replace_last(i: u32, site: Site) -> Site {
   `P = min(64, Q, max(1, floor(4096/(D+3))))` とする。4,096セルは連続確保量を抑える目安で、
   1ノードが超える場合はノードを分割しない。区画数は `S = ceil(Q/P)`、初期公開数は `ceil(Σ q(initial)/P)`。
   最後の区画の余りで論理容量を増やさない。拡張対象がなければ区画表は不要。
-- 上の例だけを持つ場合の試算を示す。現行規則の列は幅制限だけを外した場合の仮定。1セル4バイト換算で、
+- 上の例だけを持つ場合の試算を示す。従来規則の列は幅制限だけを外した場合の仮定。1セル4バイト換算で、
   実際の確保量はバックエンドのセルサイズ、固定部、区画表、世代履歴などを含めて [PoolStore](../crates/stm-alloc/src/pool.rs) で求める。
 
-| t = 512 語、N = 4096 | 現行規則を外挿 | 提案 |
+| t = 512 語、N = 4096 | 従来規則を外挿 | 採用した配置 |
 |---|---:|---:|
 | b、D、P | 8、4100、64 | 1、516、7 |
 | Q、S、初期公開区画数 | 513、9、1 | 4096、586、1 |
@@ -165,7 +165,7 @@ pub transaction replace_last(i: u32, site: Site) -> Site {
 
 ## 4. 予算、失敗、計算量
 
-- 配列幅の上限は初案で4,096語（符号化後16 KiB）。配列値を使う取引の `TEMP_WORDS` は初案で65,536語まで。
+- 配列幅の上限は4,096語（符号化後16 KiB）。配列値を使う取引の `TEMP_WORDS` は65,536語まで。
   これは `LOCAL_WORDS` とは別枠。配列構築は命令自体の1を含めて t 命令分を課金し、入力式は別に数える。
   引数・戻り値・補助関数・分岐での配列転送も全幅を見積もる。動的予算の課金箇所と静的上限 K を一致させる。
   符号化バッファ、復号先、レジスタ、移動中の値、`or_else` の退避分を含める。
