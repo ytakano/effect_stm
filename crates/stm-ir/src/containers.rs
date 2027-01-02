@@ -8,7 +8,7 @@ pub use local::{Local, LocalLayout, LocalMethod, MAX_LOCAL_WORDS};
 mod verify;
 pub use crate::hash::container_program_hash as program_hash;
 pub use shared::{Shared, SharedLayout};
-pub use verify::{BRANCH_FRAME_WORDS, ConstantValue, Emission};
+pub use verify::{BRANCH_FRAME_WORDS, ConstantValue, Emission, VerificationError};
 
 /// Values this block may change, including field writes and nested branches.
 /// Inlined functions have a separate namespace and cannot mutate caller locals.
@@ -39,12 +39,16 @@ pub fn written_locals(code: &[Step]) -> std::collections::BTreeSet<usize> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ty {
     Value(Type),
+    /// A single immutable register containing all encoded elements.
+    Array(Type, u32),
     SymbolId,
     FixedStr(u32),
     Unit,
 }
 
 pub const MAX_EXPRESSION_DEPTH: usize = 32;
+pub const MAX_ARRAY_WORDS: u32 = 4_096;
+pub const MAX_ARRAY_TEMP_WORDS: u32 = 65_536;
 
 const WORD: Ty = Ty::Value(Type::U32);
 const BOOL: Ty = Ty::Value(Type::Bool);
@@ -74,13 +78,35 @@ impl Ty {
         match self {
             Self::Value(t) => defs.comparison(t),
             Self::SymbolId | Self::FixedStr(1..=124) => Comparison::Total,
-            Self::Unit | Self::FixedStr(_) => Comparison::None,
+            Self::Unit | Self::FixedStr(_) | Self::Array(..) => Comparison::None,
+        }
+    }
+
+    /// Only scalar and flat scalar-record elements cross the array ABI.
+    pub fn array_words(self, defs: &Definitions) -> Option<u32> {
+        let Self::Array(element, len) = self else {
+            return None;
+        };
+        if !defs.is_valid() || !(element.is_scalar() || matches!(element, Type::Struct(_))) {
+            return None;
+        }
+        let words = Self::Value(element).words(defs)?.checked_mul(len)?;
+        (1..=MAX_ARRAY_WORDS).contains(&words).then_some(words)
+    }
+
+    /// A local value transfer supplements an existing one-word operation.
+    /// An array argument to an inlined helper pays for every word.
+    pub fn transfer_ticks(self, defs: &Definitions) -> Option<u32> {
+        match self {
+            Self::Array(..) => self.array_words(defs),
+            _ => self.words(defs)?.checked_sub(1),
         }
     }
 
     pub fn words(self, defs: &Definitions) -> Option<u32> {
         let width = |s: &crate::StructDef| s.fields.iter().map(|f| scalar_words(f.1)).sum::<u32>();
         match self {
+            Self::Array(..) => self.array_words(defs),
             Self::Value(t) if t.is_scalar() => Some(scalar_words(t)),
             Self::Value(Type::Struct(i)) if !defs.is_node(i) => Some(width(defs.structure(i)?)),
             Self::Value(Type::Enum(i)) => {
@@ -496,6 +522,15 @@ impl Binary {
 #[derive(Debug)]
 pub enum Step {
     Param(usize),
+    /// Repeat a single evaluated operand without unrolling its expression.
+    ArrayRepeat {
+        ty: Ty,
+        value: usize,
+    },
+    ArrayLiteral {
+        ty: Ty,
+        values: Vec<usize>,
+    },
     /// The only legal position is immediately after all transaction parameters.
     LocalDecl(Vec<Local>),
     /// Initialize an explicitly filled array from one evaluated element.
@@ -510,7 +545,7 @@ pub enum Step {
         ty: Ty,
         value: usize,
     },
-    /// Transfer cost of a wide local already represented by an SSA value.
+    /// Transfer cost of a wide local or an inlined array argument.
     LocalTransfer {
         ty: Ty,
         value: usize,

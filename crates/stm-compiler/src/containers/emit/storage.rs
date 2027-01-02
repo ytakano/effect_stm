@@ -6,6 +6,11 @@ use super::*;
 
 fn local_ty(t: Ty, defs: &Definitions) -> TokenStream {
     match t {
+        Ty::Array(item, n) => {
+            let item = local_ty(Ty::Value(item), defs);
+            let n = n as usize;
+            quote!([#item; #n])
+        }
         Ty::Value(Type::Struct(i) | Type::Enum(i)) => {
             let name = ident(defs[i].name());
             quote!(self::#name)
@@ -248,6 +253,10 @@ pub(super) fn emit(
         const __PER_SEGMENT:__p::u32 = #selected;
         pub const CELLS:__p::usize = __LAYOUT.fixed_words();
         pub const FIXED_CELLS:__p::usize = #fixed_cells;
+        const _: () = #rt::__core::assert!(
+            FIXED_CELLS <= (__p::isize::MAX as __p::usize) / 4,
+            "fixed shared image exceeds the target's maximum array size"
+        );
         pub const SEGMENTS:__p::usize = #segments;
         pub const INITIAL_SEGMENTS:__p::usize = #initial_segments;
         pub const PER_SEGMENT:__p::u32 = #per_segment;

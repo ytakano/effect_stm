@@ -40,14 +40,21 @@ impl Field {
         shared: Option<Shared>,
     ) -> Option<Self> {
         use Kind::*;
-        let width = |t: Ty| t.words(definitions).filter(|n| (1..=64).contains(n));
+        let width = |t: Ty| match t {
+            Ty::Array(..) => None,
+            _ => t.words(definitions).filter(|n| (1..=64).contains(n)),
+        };
+        let ring_width = |t: Ty| match t {
+            Ty::Array(..) if shared.is_some() => t.array_words(definitions),
+            _ => width(t),
+        };
         let (header, node) = match kind {
             Var => (1, 0),
             Value(t, n) => (n.unwrap_or(1).checked_mul(width(t)?)?, 0),
             RingQueue(t, c) | RingDeque(t, c) if c > 0 => {
-                (2u32.checked_add(c.checked_mul(width(t)?)?)?, 0)
+                (2u32.checked_add(c.checked_mul(ring_width(t)?)?)?, 0)
             }
-            VecDeque(t, b) if b > 0 => (3, 4u32.checked_add(b.checked_mul(width(t)?)?)?),
+            VecDeque(t, b) if b > 0 => (3, 4u32.checked_add(b.checked_mul(ring_width(t)?)?)?),
             List(t) => (3, 2 + width(t)?),
             Tree(k, v, f @ (4 | 8 | 16), 1..=32)
                 if k.comparison(definitions) == Comparison::Total =>
@@ -68,7 +75,7 @@ impl Field {
 }
 
 impl Shared {
-    fn physical_kind(self) -> Option<Kind> {
+    fn physical_kind(self, defs: &Definitions) -> Option<Kind> {
         let n = self.capacity;
         if n == 0 || self.initial.is_some_and(|i| i > n) {
             return None;
@@ -81,7 +88,8 @@ impl Shared {
             }
             Kind::RingQueue(t, c) | Kind::RingDeque(t, c) if c == n => {
                 Some(if self.initial.is_some() {
-                    Kind::VecDeque(t, n.min(8))
+                    let block = if t.words(defs)? > 64 { 1 } else { n.min(8) };
+                    Kind::VecDeque(t, block)
                 } else {
                     self.kind
                 })
@@ -125,11 +133,13 @@ impl Store {
         let mut fields = Vec::with_capacity(declarations.len());
         let (mut fixed, mut grow) = (Pool::default(), Pool::default());
         let (mut prefix, mut initial) = (0u32, 0u32);
+        let mut growable_arrays = false;
         for &decl in declarations {
-            let kind = decl.physical_kind()?;
+            let kind = decl.physical_kind(&definitions)?;
             let field = Field::new(&definitions, kind, prefix, Some(decl))?;
             prefix = prefix.checked_add(field.header)?;
             let pool = if let Some(i) = decl.initial {
+                growable_arrays |= matches!(kind, Kind::VecDeque(Ty::Array(..), _));
                 initial = initial.checked_add(kind.nodes(i))?;
                 &mut grow
             } else {
@@ -153,7 +163,13 @@ impl Store {
             initial_segments: 0,
         };
         if grow.count != 0 {
-            let size = grow.count.min(64);
+            let mut size = grow.count.min(64);
+            if growable_arrays {
+                // One physical stride is shared across all growable fields.
+                // A node exceeding the target size still fits one segment.
+                let stride = grow.width.checked_add(3)?;
+                size = size.min((4096 / stride).max(1));
+            }
             let segments = grow.count.div_ceil(size);
             let hosted = (fixed_words, size.checked_mul(segments)?, grow.width);
             pool_words(hosted)?;

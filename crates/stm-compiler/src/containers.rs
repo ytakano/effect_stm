@@ -184,6 +184,7 @@ fn checked_type(input: ParseStream, defs: &Definitions, key_of: Option<&Ident>) 
 fn comparison_type(defs: &Definitions, ty: Ty) -> String {
     match ty {
         Ty::Value(t) => crate::comparison_type(defs, t),
+        Ty::Array(t, n) => format!("[{}; {n}]", crate::comparison_type(defs, t)),
         Ty::FixedStr(n) => format!("FixedStr<{n}>"),
         Ty::SymbolId => "SymbolId".into(),
         Ty::Unit => "()".into(),
@@ -559,7 +560,7 @@ impl<'a> Builder<'a> {
         self.components += match storage {
             _ if self.helpers.is_some() && matches!(step, Step::Literal(_)) => 0,
             Ty::Value(t) => self.values.width(t).expect("verified type"),
-            Ty::FixedStr(_) | Ty::SymbolId => 1,
+            Ty::Array(..) | Ty::FixedStr(_) | Ty::SymbolId => 1,
             Ty::Unit => 0,
         };
         if matches!(step, Step::Param(_)) && self.components > MAX_SCALARS {
