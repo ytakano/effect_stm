@@ -687,3 +687,24 @@ fn segment_validation_detects_stale_overlap_and_tracks_costs() {
     assert_eq!(B::into_values(store), [0]);
     assert_eq!(cells.map(|s| s.map(B::into_value)), [[1, 5]]);
 }
+
+#[test]
+fn controlled_drop_releases_prepared_locks_before_exit() {
+    use crate::controlled::tests::{Boundary::*, Probe, check};
+    type B = crate::Controlled<Bounded<Probe, History>, Probe>;
+    let store = B::init([3, 4]);
+    let mut scratch = B::scratch::<1, 2>();
+    let mut tx = B::begin(&store, &mut scratch).unwrap();
+    tx.write(1, 8).unwrap();
+    tx.write(0, 7).unwrap();
+    tx.prepare().unwrap();
+    assert_eq!(versions(&store), [1, 1]);
+    drop(tx);
+    check(6, &[Enter(0), Exit(6)]);
+    assert_eq!(versions(&store), [0, 0]);
+    let mut tx = B::begin(&store, &mut scratch).unwrap();
+    assert_eq!(tx.read(1), Ok(4));
+    tx.commit_read_only().unwrap();
+    check(3, &[]);
+    assert_eq!(B::into_values(store), [3, 4]);
+}

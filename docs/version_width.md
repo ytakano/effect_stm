@@ -14,7 +14,9 @@
   版幅を指定せず方式だけを選ぶ場合は64ビットになる。別の依存が32ビットを要求する構成では、
   通常名を使う側も `version64` を明示すると両幅が有効になる。型名ごとの幅は変わらない。
 - 64ビット版は64ビット atomic を必要とする。32ビット版の固定容量ストアでは32ビット atomic で動作する。
-  `alloc`、`delegation`、`std` は版幅にかかわらず64ビット atomic を必要とする。
+  [M55 の独立した起動例](../ports/baremetal/boards/README.md)では単一コア・特権実行時に限り、
+  既定機能を無効にし `version64,emulated-atomic64` と最終バイナリの割り込み禁止による補完を選べる。
+  `alloc`、`delegation`、`std`、`version-groups` はネイティブの64ビット atomic を必要とする。
 - 版幅が変わるとストア、作業領域、区画の型やサイズ、`Backend::ID` が変わる。
   DCTL・DCOTL は書き手 ID も同じ幅。Global Lock に版幅はない。
   既存の区画や作業領域を異なる幅のストアに流用しない。

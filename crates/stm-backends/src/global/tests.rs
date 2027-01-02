@@ -194,3 +194,41 @@ fn private_counter_offsets_match_the_store() {
     assert_eq!(GlobalLock::cell_offsets::<32>(32), None);
     assert_eq!(GlobalLock::cell_offsets::<32>(usize::MAX), None);
 }
+
+#[test]
+fn controlled_begin_failure_and_drop_each_restore_their_own_guard() {
+    use crate::controlled::tests::{Boundary::*, Probe, check};
+    type B = crate::Controlled<Global<Probe>, Probe>;
+    let store = B::init([10]);
+    let mut first = B::scratch::<0, 1>();
+    let mut second = B::scratch::<1, 0>();
+    let mut holder = B::begin(&store, &mut first).unwrap();
+    holder.write(0, 20).unwrap();
+    assert!(matches!(
+        B::begin(&store, &mut second),
+        Err(Fault::Conflict(ConflictReason::Begin))
+    ));
+    drop(holder);
+    check(3, &[Enter(0), Enter(1), Exit(2), Exit(3)]);
+    assert_idle(&store, &first, 1, [10]);
+    let mut reader = B::begin(&store, &mut second).unwrap();
+    assert_eq!(reader.read(0), Ok(10));
+    reader.commit().unwrap();
+    check(3, &[Enter(0), Exit(3)]);
+    assert_idle(&store, &second, 1, [10]);
+}
+
+#[test]
+fn the_guard_only_restricts_live_controlled_attempts() {
+    use crate::controlled::tests::Probe;
+
+    fn send<T: Send>() {}
+    fn share<T: Sync>() {}
+    type B = crate::Controlled<GlobalLock, Probe>;
+    send::<<B as Backend>::Scratch<1, 1>>();
+    send::<<B as Backend>::Store<1>>();
+    share::<<B as Backend>::Store<1>>();
+    send::<<GlobalLock as Backend>::Tx<'static, 1, 1, 1>>();
+    share::<<GlobalLock as Backend>::Tx<'static, 1, 1, 1>>();
+    send::<<crate::Controlled<GlobalLock, crate::NoControl> as Backend>::Tx<'static, 1, 1, 1>>();
+}

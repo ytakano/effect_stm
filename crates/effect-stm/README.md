@@ -178,6 +178,13 @@ Global Lock を除く標準型は64ビットの版管理語を使います。共
 effect-stm = { path = "../crates/effect-stm", default-features = false, features = ["ss-pair-ro", "version32"] }
 ```
 
+### 固定長ストアの実行制御
+
+`Stm<B>` と `Context<B>` の方式に `Controlled<SsStm32, BoardIrq>` のような型を指定できます。
+`BoardIrq` はポートが実装する `LocalControl` です。通常の `SsStm32` は制御を追加しません。
+2PLSF の制御には `2plsf` の `TwoPlsfNoWait` または `TwoPlsfNoWait32` を使います。
+[制御の選択と前提](../../ports/baremetal/README.md)と[各方式の保護区間](../../plan/baremetal_execution_control.md)を確認してください。
+
 ## 実行環境と追加機能
 
 | feature | 利用できる機能 |
@@ -187,6 +194,7 @@ effect-stm = { path = "../crates/effect-stm", default-features = false, features
 | `delegation` | `alloc` と[同期](../stm-delegation/README.md)・[非同期](../../docs/async_delegation.md)の要求委譲。`no_std` でも `Runtime` と `AsyncRuntime` を利用可能 |
 | `version64`（既定） | [64ビット版管理](../../docs/version_width.md)の標準型と `Wide` 別名 |
 | `version32` | 32ビット版管理の型を追加 |
+| `emulated-atomic64` | [M55 の特権・単一コア限定の追加構成](../../ports/baremetal/boards/README.md)。固定長の `version64` と最終バイナリでの明示設定が必要 |
 | `version-groups`（既定） | [固定長と拡張ストアの版共有](#版共有の既定値と無効化)。既定の版幅が32ビットのときは明示指定でのみ64ビット版の推論を使用 |
 | `explicit-layout` | [明示レイアウト](../../docs/typed_layout.md) と領域ハンドル |
 | `free-list`、`indexed`、`bitmap`、`hierarchical-bitmap`、`worker-free-list` | 明示レイアウトの Pool の空き管理方式 |

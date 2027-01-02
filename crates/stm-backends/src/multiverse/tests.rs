@@ -616,3 +616,32 @@ fn rebase_allows_multiple_cycles_at_small_and_actual_sequence_limits() {
     run::<Short>(6);
     run::<Native>(Version::MAX - 1);
 }
+
+#[test]
+fn controlled_history_shortage_restores_even_sequence_before_exit() {
+    use crate::controlled::tests::{Boundary::*, Probe, check};
+    type B = crate::Controlled<Bounded<Probe, ()>, Probe>;
+    let store = B::init([10]);
+    let mut a = registered::<1, 0>();
+    let mut b = registered::<1, 0>();
+    let mut c = registered::<1, 0>();
+    let first = Multiverse::begin(&store, &mut a).unwrap();
+    update(&store, 0, 11);
+    let second = Multiverse::begin(&store, &mut b).unwrap();
+    update(&store, 0, 12);
+    let third = Multiverse::begin(&store, &mut c).unwrap();
+    let mut scratch = B::scratch::<0, 1>();
+    let mut tx = B::begin(&store, &mut scratch).unwrap();
+    tx.write(0, 13).unwrap();
+    assert_eq!(tx.commit(), Err(Fault::Conflict(WriteLock)));
+    // Begin, odd CAS, reader table, current stamp, two intervals, rollback.
+    check(8 + READERS, &[Enter(1), Exit(8 + READERS)]);
+    state(&store, 6, [(6, 12)], &[2, 4, 6]);
+    drop((first, second, third));
+    let mut tx = B::begin(&store, &mut scratch).unwrap();
+    tx.write(0, 13).unwrap();
+    tx.commit().unwrap();
+    // A conflict requests a versioned begin. The first write unregisters.
+    check(9 + READERS, &[Enter(5), Exit(9 + READERS)]);
+    state(&store, 8, [(8, 13)], &[]);
+}

@@ -9,7 +9,7 @@
 #[cfg(any(feature = "dctl-bounded", feature = "dcotl-bounded"))]
 #[path = "dctl.rs"]
 mod dctl;
-#[cfg(all(feature = "ss-stm", feature = "version64"))]
+#[cfg(all(feature = "ss-stm", feature = "version64", target_has_atomic = "64"))]
 #[path = "growing.rs"]
 mod growing;
 #[cfg(feature = "multiverse-bounded")]
@@ -33,7 +33,10 @@ mod tl2_grouped;
 #[cfg(feature = "2plsf-bounded")]
 #[path = "two_plsf.rs"]
 mod two_plsf;
-#[cfg(all(feature = "ss-stm", feature = "version64"))]
+#[cfg(any(
+    feature = "version-groups",
+    all(feature = "ss-stm", feature = "version64", target_has_atomic = "64")
+))]
 #[path = "version_groups.rs"]
 mod version_groups;
 #[cfg(test)]
@@ -48,7 +51,7 @@ pub mod aliases {
     pub use super::dctl::{Dcotl as DcotlWide, DcotlWithCounters as DcotlWideWithCounters};
     #[cfg(feature = "dctl-bounded")]
     pub use super::dctl::{Dctl as DctlWide, DctlWithCounters as DctlWideWithCounters};
-    #[cfg(all(feature = "ss-stm", feature = "version64"))]
+    #[cfg(all(feature = "ss-stm", feature = "version64", target_has_atomic = "64"))]
     pub use super::growing::{Growing, GrowingWithCounters, IndividualVersions};
     #[cfg(feature = "multiverse-bounded")]
     pub use super::multiverse::{
@@ -68,7 +71,9 @@ pub mod aliases {
     pub use super::tl2_grouped::{GroupedTl2, GroupedTl2WithCounters};
     #[cfg(feature = "2plsf-bounded")]
     pub use super::two_plsf::{
-        TwoPlsf as TwoPlsfWide, TwoPlsfWithCounters as TwoPlsfWideWithCounters,
+        TwoPlsf as TwoPlsfWide, TwoPlsfNoWait as TwoPlsfNoWaitWide,
+        TwoPlsfNoWaitWithCounters as TwoPlsfNoWaitWideWithCounters,
+        TwoPlsfWithCounters as TwoPlsfWideWithCounters,
     };
 }
 
@@ -80,6 +85,8 @@ pub mod model {
     pub type DcotlWide<H> = super::dctl::Bounded<H, (), true>;
     #[cfg(feature = "2plsf-bounded")]
     pub type TwoPlsfWide<H> = super::two_plsf::Bounded<H, ()>;
+    #[cfg(feature = "2plsf-bounded")]
+    pub type TwoPlsfNoWaitWide<H> = super::two_plsf::Bounded<H, (), false>;
     #[cfg(feature = "multiverse-bounded")]
     pub type MultiverseWide<H> = super::multiverse::Bounded<H, ()>;
     #[cfg(feature = "ss-stm")]
@@ -119,11 +126,22 @@ pub mod model {
     };
 }
 
-mod version {
+pub(super) mod version {
     use crate::atomic::{Observer, Step};
     use core::sync::atomic::Ordering::SeqCst;
 
+    #[cfg(target_has_atomic = "64")]
     pub use core::sync::atomic::AtomicU64 as AtomicVersion;
+    #[cfg(not(target_has_atomic = "64"))]
+    pub use portable_atomic::AtomicU64 as AtomicVersion;
+
+    // Reject portable-atomic's global lock fallback. A preempted holder
+    // could deadlock even when the transaction uses no local control.
+    #[cfg(not(target_has_atomic = "64"))]
+    const _: () = assert!(
+        AtomicVersion::is_always_lock_free(),
+        "emulated-atomic64 requires the final single-core board to select interrupt masking"
+    );
     pub type Version = u64;
 
     #[cfg(any(test, feature = "dctl-bounded", feature = "dcotl-bounded"))]
@@ -257,8 +275,9 @@ fn writer_ids_increase_within_each_width_across_backends_and_diagnostics() {
 #[test]
 fn exhausting_one_width_never_borrows_from_the_other() {
     use crate::model::{Observer, SegmentFixture, Step};
-    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
+    use core::sync::atomic::{AtomicU32, Ordering::SeqCst};
     use stm_spi::{Attempt, Fault};
+    use version::AtomicVersion as AtomicU64;
     static SMALL: AtomicU32 = AtomicU32::new(u32::MAX - 1);
     static LARGE: AtomicU64 = AtomicU64::new((u32::MAX - 1) as u64);
     struct Private;

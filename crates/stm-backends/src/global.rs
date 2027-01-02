@@ -1,6 +1,7 @@
 //! Global lock backend (`global-try`).
 
 use crate::atomic::{self, Native, Observer};
+use crate::controlled::{Controllable, Held, Region};
 use crate::layout::{Destinations, Layout, Segments};
 use core::{marker::PhantomData, sync::atomic::AtomicU32};
 use stm_spi::{Attempt, Backend, ConflictReason, Fault, Log, Read};
@@ -10,6 +11,43 @@ use stm_spi::{SegmentGuard, SegmentedBackend};
 /// The holder sees a stable snapshot plus its own buffered writes, so even
 /// aborted attempts need no version checks. Successful attempts serialize
 /// immediately before unlocking, after publishing the entire write set.
+///
+/// With a CPU-local guard, even a freshly started attempt must stay
+/// on the acquiring thread.
+///
+/// ```compile_fail,E0277
+/// use stm_backends::{Controlled, GlobalLock, LocalControl};
+/// use stm_spi::Backend;
+/// struct Port;
+/// struct Guard(core::marker::PhantomData<*mut ()>);
+/// impl LocalControl for Port {
+///     type Guard = Guard;
+///     fn enter() -> Guard { Guard(core::marker::PhantomData) }
+/// }
+/// fn send<T: Send>() {}
+/// send::<<Controlled<GlobalLock, Port> as Backend>::Tx<'static, 1, 1, 1>>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// use stm_backends::{Controlled, GlobalLock, LocalControl};
+/// use stm_spi::Backend;
+/// struct Port;
+/// struct Guard(core::marker::PhantomData<*mut ()>);
+/// impl LocalControl for Port {
+///     type Guard = Guard;
+///     fn enter() -> Guard { Guard(core::marker::PhantomData) }
+/// }
+/// fn share<T: Sync>() {}
+/// share::<<Controlled<GlobalLock, Port> as Backend>::Tx<'static, 1, 1, 1>>();
+/// ```
+///
+/// Control applies only to fixed stores.
+///
+/// ```compile_fail,E0277
+/// use stm_backends::{Controlled, GlobalLock, NoControl};
+/// fn segmented<B: stm_spi::SegmentedBackend>() {}
+/// segmented::<Controlled<GlobalLock, NoControl>>();
+/// ```
 pub struct GlobalLock;
 
 impl GlobalLock {
@@ -25,7 +63,7 @@ impl GlobalLock {
     }
 }
 
-#[cfg(feature = "test-hooks")]
+#[cfg(any(test, feature = "test-hooks"))]
 pub struct Global<H>(PhantomData<H>);
 
 pub struct Store<const N: usize> {
@@ -41,7 +79,16 @@ pub struct Scratch<const R: usize, const W: usize> {
     releases: usize,
 }
 
-pub struct Tx<'a, const N: usize, const R: usize, const W: usize, H: Observer = Native, L = ()> {
+pub struct Tx<
+    'a,
+    const N: usize,
+    const R: usize,
+    const W: usize,
+    H: Observer = Native,
+    L = (),
+    G: Region = (),
+> {
+    _control: G,
     layout: L,
     hook: PhantomData<H>,
     store: &'a Store<N>,
@@ -84,7 +131,7 @@ impl Backend for GlobalLock {
     }
 }
 
-#[cfg(feature = "test-hooks")]
+#[cfg(any(test, feature = "test-hooks"))]
 impl<H: Observer> Backend for Global<H> {
     const ID: &'static str = GlobalLock::ID;
     type Store<const N: usize> = Store<N>;
@@ -107,6 +154,31 @@ impl<H: Observer> Backend for Global<H> {
         store: &'a Store<N>,
         scratch: &'a mut Scratch<R, W>,
     ) -> Result<Tx<'a, N, R, W, H>, Fault> {
+        Tx::begin(store, scratch, ())
+    }
+}
+
+impl<C: stm_spi::LocalControl> Controllable<C> for GlobalLock {
+    type ControlledTx<'a, const N: usize, const R: usize, const W: usize> =
+        Tx<'a, N, R, W, Native, (), Held<C>>;
+
+    fn begin_controlled<'a, const N: usize, const R: usize, const W: usize>(
+        store: &'a Self::Store<N>,
+        scratch: &'a mut Self::Scratch<R, W>,
+    ) -> Result<Self::ControlledTx<'a, N, R, W>, Fault> {
+        Tx::begin(store, scratch, ())
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl<C: stm_spi::LocalControl, H: Observer> Controllable<C> for Global<H> {
+    type ControlledTx<'a, const N: usize, const R: usize, const W: usize> =
+        Tx<'a, N, R, W, H, (), Held<C>>;
+
+    fn begin_controlled<'a, const N: usize, const R: usize, const W: usize>(
+        store: &'a Self::Store<N>,
+        scratch: &'a mut Self::Scratch<R, W>,
+    ) -> Result<Self::ControlledTx<'a, N, R, W>, Fault> {
         Tx::begin(store, scratch, ())
     }
 }
@@ -138,7 +210,7 @@ impl SegmentedBackend for GlobalLock {
     }
 }
 
-#[cfg(feature = "test-hooks")]
+#[cfg(any(test, feature = "test-hooks"))]
 impl<H: Observer> SegmentedBackend for Global<H> {
     type Cell = AtomicU32;
 
@@ -166,7 +238,9 @@ impl<H: Observer> SegmentedBackend for Global<H> {
     }
 }
 
-impl<'a, H: Observer, L, const N: usize, const R: usize, const W: usize> Tx<'a, N, R, W, H, L> {
+impl<'a, H: Observer, L, G: Region, const N: usize, const R: usize, const W: usize>
+    Tx<'a, N, R, W, H, L, G>
+{
     #[inline]
     fn begin(
         store: &'a Store<N>,
@@ -175,12 +249,15 @@ impl<'a, H: Observer, L, const N: usize, const R: usize, const W: usize> Tx<'a, 
     ) -> Result<Self, Fault> {
         // A forgotten SPI guard may have left entries for a different store.
         scratch.log.reset();
+        let mut control = G::default();
+        control.enter();
         atomic::cas::<H>(&store.lock, 0, 1).map_err(|_| Fault::Conflict(ConflictReason::Begin))?;
         #[cfg(test)]
         {
             scratch.acquisitions = scratch.acquisitions.saturating_add(1);
         }
         Ok(Tx {
+            _control: control,
             layout,
             hook: PhantomData,
             store,
@@ -219,8 +296,8 @@ impl<'a, H: Observer, L, const N: usize, const R: usize, const W: usize> Tx<'a, 
     }
 }
 
-impl<H: Observer, L, const N: usize, const R: usize, const W: usize> Drop
-    for Tx<'_, N, R, W, H, L>
+impl<H: Observer, L, G: Region, const N: usize, const R: usize, const W: usize> Drop
+    for Tx<'_, N, R, W, H, L, G>
 {
     fn drop(&mut self) {
         self.release();
@@ -228,12 +305,12 @@ impl<H: Observer, L, const N: usize, const R: usize, const W: usize> Drop
 }
 
 impl_log_access!(
-    Tx<'_, N, R, W, H, L>,
-    H: Observer, L: Layout<AtomicU32>
+    Tx<'_, N, R, W, H, L, G>,
+    G: Region, H: Observer, L: Layout<AtomicU32>
 );
 
-impl<H: Observer, L: Layout<AtomicU32>, const N: usize, const R: usize, const W: usize> Attempt
-    for Tx<'_, N, R, W, H, L>
+impl<H: Observer, L: Layout<AtomicU32>, G: Region, const N: usize, const R: usize, const W: usize>
+    Attempt for Tx<'_, N, R, W, H, L, G>
 {
     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
         let cell = self.layout.get(&self.store.cells, slot)?;

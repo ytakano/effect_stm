@@ -4,13 +4,27 @@
 //! `version32` for the explicit 32-bit types. To omit the 64-bit types,
 //! disable default features and select `version32` with the backend.
 //! Global Lock has no version words.
+//!
+//! On bare-metal Arm without native 64-bit atomics, an isolated, privileged
+//! single-core application may explicitly enable both `version64` and
+//! `emulated-atomic64`. The final binary must also configure portable-atomic
+//! for single-core interrupt masking. Each wide operation then masks local
+//! interrupts even when no transaction-level control is selected.
 
 #![no_std]
 #![forbid(unsafe_code)]
 
 #[cfg(all(
     any(feature = "version64", not(feature = "version32")),
-    not(target_has_atomic = "64"),
+    not(any(
+        target_has_atomic = "64",
+        all(
+            feature = "version64",
+            feature = "emulated-atomic64",
+            target_arch = "arm",
+            target_os = "none"
+        )
+    )),
     any(
         feature = "ss-stm",
         feature = "tl2-bounded",
@@ -24,6 +38,48 @@
 compile_error!(
     "version64 requires 64-bit atomic operations; disable default features and select version32 with the backend"
 );
+
+#[cfg(all(
+    feature = "emulated-atomic64",
+    not(target_has_atomic = "64"),
+    not(all(feature = "version64", target_arch = "arm", target_os = "none"))
+))]
+compile_error!("emulated-atomic64 requires explicit version64 on bare-metal Arm");
+
+#[cfg(all(feature = "version-groups", not(target_has_atomic = "64")))]
+compile_error!("version-groups requires native 64-bit atomics");
+
+// Keep the implementation, exports and test issuer on the same width gate.
+macro_rules! with_wide {
+    ($item:item) => {
+        #[cfg(all(
+            any(feature = "version64", not(feature = "version32")),
+            any(
+                target_has_atomic = "64",
+                all(
+                    feature = "version64",
+                    feature = "emulated-atomic64",
+                    target_arch = "arm",
+                    target_os = "none"
+                )
+            ),
+            any(
+                feature = "ss-stm",
+                feature = "tl2-bounded",
+                feature = "norec-bounded",
+                feature = "dctl-bounded",
+                feature = "dcotl-bounded",
+                feature = "2plsf-bounded",
+                feature = "multiverse-bounded"
+            )
+        ))]
+        $item
+    };
+}
+
+mod controlled;
+pub use controlled::Controlled;
+pub use stm_spi::{LocalControl, NoControl};
 
 mod specialized;
 pub use specialized::Specialized;
@@ -166,20 +222,7 @@ mod dctl;
     feature = "multiverse-bounded"
 ))]
 mod diagnostics;
-#[cfg(all(
-    any(feature = "version64", not(feature = "version32")),
-    target_has_atomic = "64",
-    any(
-        feature = "ss-stm",
-        feature = "tl2-bounded",
-        feature = "norec-bounded",
-        feature = "dctl-bounded",
-        feature = "dcotl-bounded",
-        feature = "2plsf-bounded",
-        feature = "multiverse-bounded"
-    )
-))]
-mod wide;
+with_wide! { mod wide; }
 
 #[cfg(feature = "global-try")]
 mod global;
@@ -222,20 +265,7 @@ mod version_tests;
 #[cfg(feature = "global-try")]
 pub use global::GlobalLock;
 
-#[cfg(all(
-    any(feature = "version64", not(feature = "version32")),
-    target_has_atomic = "64",
-    any(
-        feature = "ss-stm",
-        feature = "tl2-bounded",
-        feature = "norec-bounded",
-        feature = "dctl-bounded",
-        feature = "dcotl-bounded",
-        feature = "2plsf-bounded",
-        feature = "multiverse-bounded"
-    )
-))]
-pub use wide::{aliases::*, exports::*};
+with_wide! { pub use wide::{aliases::*, exports::*}; }
 
 #[cfg(all(feature = "version32", feature = "dcotl-bounded"))]
 pub use dctl::{Dcotl as Dcotl32, DcotlWithCounters as Dcotl32WithCounters};
@@ -254,7 +284,11 @@ pub use ss_stm::{
 #[cfg(all(feature = "version32", feature = "tl2-bounded"))]
 pub use tl2::{Tl2 as Tl232, Tl2WithCounters as Tl232WithCounters};
 #[cfg(all(feature = "version32", feature = "2plsf-bounded"))]
-pub use two_plsf::{TwoPlsf as TwoPlsf32, TwoPlsfWithCounters as TwoPlsf32WithCounters};
+pub use two_plsf::{
+    TwoPlsf as TwoPlsf32, TwoPlsfNoWait as TwoPlsfNoWait32,
+    TwoPlsfNoWaitWithCounters as TwoPlsfNoWait32WithCounters,
+    TwoPlsfWithCounters as TwoPlsf32WithCounters,
+};
 
 /// Instrumented backend types for deterministic host tests only.
 #[cfg(all(
@@ -293,20 +327,7 @@ pub mod model {
     }
     #[cfg(feature = "global-try")]
     pub use super::global::Global;
-    #[cfg(all(
-        any(feature = "version64", not(feature = "version32")),
-        target_has_atomic = "64",
-        any(
-            feature = "ss-stm",
-            feature = "tl2-bounded",
-            feature = "norec-bounded",
-            feature = "dctl-bounded",
-            feature = "dcotl-bounded",
-            feature = "2plsf-bounded",
-            feature = "multiverse-bounded"
-        )
-    ))]
-    pub use crate::wide::{exports::model::*, model::*};
+    with_wide! { pub use crate::wide::{exports::model::*, model::*}; }
 }
 
 #[cfg(all(

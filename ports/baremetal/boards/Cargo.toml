@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "stm-board"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[lib]
+crate-type = ["staticlib"]
+
+[features]
+probes = ["global", "ss-stm", "tl2", "norec", "dctl", "dcotl", "2plsf", "multiverse"]
+version32 = ["stm-baremetal/version32"]
+version64 = ["stm-baremetal/version64"]
+emulated-atomic64 = ["version64", "effect-stm/emulated-atomic64", "dep:portable-atomic"]
+boundaries = ["probes", "emulated-atomic64", "dep:stm-backends", "stm-backends/test-hooks"]
+ss-stm = ["stm-baremetal/ss-stm"]
+global = ["stm-baremetal/global-try"]
+tl2 = ["stm-baremetal/tl2-bounded"]
+norec = ["stm-baremetal/norec-bounded"]
+dctl = ["effect-stm/dctl"]
+dcotl = ["effect-stm/dcotl"]
+2plsf = ["effect-stm/2plsf"]
+multiverse = ["effect-stm/multiverse"]
+
+[dependencies]
+stm-backends = { path = "../../../crates/stm-backends", default-features = false, optional = true }
+stm-baremetal = { path = "..", default-features = false }
+effect-stm = { path = "../../../crates/effect-stm", default-features = false, features = ["free-list"] }
+
+[target.'cfg(all(target_arch = "arm", target_os = "none"))'.dependencies]
+portable-atomic = { version = "=1.15.0", optional = true, default-features = false, features = ["fallback", "unsafe-assume-single-core"] }

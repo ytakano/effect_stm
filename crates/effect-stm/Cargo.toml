@@ -27,6 +27,7 @@ all-backends = ["ss-stm", "global", "tl2", "norec", "dctl", "dcotl", "2plsf", "m
 
 version32 = ["stm-backends/version32", "stm-alloc?/version32", "stm-host?/version32"]
 version64 = ["stm-backends/version64", "stm-alloc?/version64", "stm-host?/version64"]
+emulated-atomic64 = ["stm-backends/emulated-atomic64"]
 explicit-layout = ["stm/explicit-layout"]
 free-list = ["stm/free-list"]
 indexed = ["stm/indexed"]

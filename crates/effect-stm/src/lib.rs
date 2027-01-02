@@ -81,6 +81,7 @@ extern crate std;
 pub mod client;
 
 pub use stm::*;
+pub use stm_backends::{Controlled, LocalControl, NoControl};
 
 #[cfg(all(feature = "alloc", feature = "ss-stm", feature = "version64"))]
 pub mod logs;
@@ -258,7 +259,10 @@ macro_rules! stm_module {
 
 /// The shared-state DSL, common types and selected standard backend types.
 pub mod prelude {
-    pub use crate::{Backend, Fault, Policy, containers::Failure, stm_module};
+    pub use crate::{
+        Backend, Controlled, Fault, LocalControl, NoControl, Policy, containers::Failure,
+        stm_module,
+    };
 
     #[cfg(feature = "global")]
     pub use crate::backends::GlobalLock;
@@ -278,6 +282,7 @@ pub mod prelude {
     standard!("dctl", Dctl, Dctl32);
     standard!("dcotl", Dcotl, Dcotl32);
     standard!("2plsf", TwoPlsf, TwoPlsf32);
+    standard!("2plsf", TwoPlsfNoWait, TwoPlsfNoWait32);
     standard!("multiverse", Multiverse, Multiverse32);
 }
 
@@ -321,6 +326,8 @@ pub mod backends {
     backend!("2plsf",
         TwoPlsf, TwoPlsfWide, TwoPlsf32;
         TwoPlsfWithCounters, TwoPlsfWideWithCounters, TwoPlsf32WithCounters;
+        TwoPlsfNoWait, TwoPlsfNoWaitWide, TwoPlsfNoWait32;
+        TwoPlsfNoWaitWithCounters, TwoPlsfNoWaitWideWithCounters, TwoPlsfNoWait32WithCounters;
     );
     backend!("multiverse",
         Multiverse, MultiverseWide, Multiverse32;

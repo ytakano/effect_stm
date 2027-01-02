@@ -594,3 +594,57 @@ fn rebase_restores_first_conflict_arbitration_after_priority_exhaustion() {
     run::<Short>(4);
     run::<Native>(Version::MAX);
 }
+
+#[test]
+fn no_wait_never_uses_even_an_exhausted_priority_clock() {
+    use crate::controlled::tests::{Boundary::*, Probe, check};
+    type B = crate::Controlled<Bounded<Probe, Counts, false>, Probe>;
+    assert_ne!(TwoPlsfNoWait::ID, TwoPlsf::ID);
+    assert_eq!(B::ID, TwoPlsfNoWaitWithCounters::ID);
+    assert_ne!(B::ID, TwoPlsfWithCounters::ID);
+    let mut store = B::init([10, 20]);
+    store.clock.store(Version::MAX, SeqCst);
+    let mut first = TwoPlsfNoWait::scratch::<1, 1>();
+    let mut second = B::scratch::<1, 2>();
+    let mut reader = TwoPlsfNoWait::begin(&store, &mut first).unwrap();
+    assert_eq!(reader.read(1), Ok(20));
+
+    let mut tx = B::begin(&store, &mut second).unwrap();
+    assert_eq!(tx.read(1), Ok(20));
+    tx.write(1, 99).unwrap();
+    tx.write(0, 98).unwrap();
+    assert_eq!(tx.prepare(), Err(Fault::Conflict(WriteLock)));
+    // Undo only the provisional upgrade. Keep the old read right and prefix.
+    state(&store, Version::MAX, 3, [(10, 0, 2), (20, 3, 0)]);
+    drop(tx);
+    check(14, &[Enter(3), Exit(14)]);
+    assert_eq!(B::take_counters(&mut second), counts(3, 1));
+    state(&store, Version::MAX, 1, [(10, 0, 0), (20, 1, 0)]);
+
+    reader.write(1, 22).unwrap();
+    reader.prepare().unwrap();
+    let mut tx = B::begin(&store, &mut second).unwrap();
+    assert_eq!(tx.read(1), Err(Fault::Conflict(Read)));
+    state(&store, Version::MAX, 3, [(10, 0, 0), (20, 1, 1)]);
+    tx.abort();
+    check(7, &[Enter(3), Exit(7)]);
+    assert_eq!(B::take_counters(&mut second), counts(1, 0));
+
+    let mut tx = B::begin(&store, &mut second).unwrap();
+    tx.write(1, 55).unwrap();
+    assert_eq!(tx.read(1), Ok(55));
+    assert_eq!(tx.commit(), Err(Fault::Conflict(WriteLock)));
+    check(4, &[Enter(2), Exit(4)]);
+    assert_eq!(B::take_counters(&mut second), counts(2, 1));
+    drop(reader);
+    state(&store, Version::MAX, 0, [(10, 0, 0), (20, 0, 0)]);
+
+    B::begin(&store, &mut second).unwrap().commit().unwrap();
+    check(3, &[]);
+    let mut tx = B::begin(&store, &mut second).unwrap();
+    tx.write(1, 21).unwrap();
+    tx.commit().unwrap();
+    check(7, &[Enter(2), Exit(7)]);
+    B::rebase(&mut store).unwrap();
+    state(&store, 1, 0, [(10, 0, 0), (21, 0, 0)]);
+}

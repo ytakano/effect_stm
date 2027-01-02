@@ -224,7 +224,7 @@ fn both_begins_load_the_last_id_before_either_cas() {
                     counts: Counts::default(),
                 };
                 let result = store
-                    .begin::<_, _, Race, _, O, _>(&mut cx, &next, ())
+                    .begin::<_, _, Race, _, O, _, ()>(&mut cx, &next, ())
                     .map(Attempt::abort);
                 (result, cx)
             };
@@ -249,7 +249,7 @@ fn both_begins_load_the_last_id_before_either_cas() {
             );
             state(&store, after, [(10, 0, 0)]);
             assert!(matches!(
-                store.begin::<_, _, Race, _, O, _>(&mut loser, &next, ()),
+                store.begin::<_, _, Race, _, O, _, ()>(&mut loser, &next, ()),
                 Err(Fault::WriterIdExhausted)
             ));
             assert_eq!(
@@ -280,7 +280,7 @@ fn local_id_exhaustion_survives_a_clock_rebase() {
         let mut unassigned = deferred();
         let mut store = Measured::<Short, O>::init([10]);
         let mut tx = store
-            .begin::<_, _, Short, _, O, _>(&mut issued, &next, ())
+            .begin::<_, _, Short, _, O, _, ()>(&mut issued, &next, ())
             .unwrap();
         tx.write(0, 11).unwrap();
         tx.commit().unwrap();
@@ -289,7 +289,7 @@ fn local_id_exhaustion_survives_a_clock_rebase() {
 
         let rejected = |s: &Store<1>, cx: &mut Scratch<1, 1, Counts>| {
             assert!(matches!(
-                s.begin::<_, _, Short, _, O, _>(cx, &next, ()),
+                s.begin::<_, _, Short, _, O, _, ()>(cx, &next, ()),
                 Err(Fault::WriterIdExhausted)
             ));
             assert_eq!((cx.me, next.load(SeqCst)), (0, LOCKED));
@@ -301,7 +301,7 @@ fn local_id_exhaustion_survives_a_clock_rebase() {
         rejected(&store, &mut unassigned);
         state(&store, 3, [(11, 1, LOCKED - 1)]);
         let mut tx = store
-            .begin::<_, _, Short, _, O, _>(&mut issued, &next, ())
+            .begin::<_, _, Short, _, O, _, ()>(&mut issued, &next, ())
             .unwrap();
         tx.write(0, 99).unwrap();
         assert_eq!(tx.commit(), Err(Fault::VersionExhausted));
@@ -311,7 +311,7 @@ fn local_id_exhaustion_survives_a_clock_rebase() {
         rejected(&store, &mut unassigned);
         state(&store, 1, [(11, 0, 0)]);
         let mut tx = store
-            .begin::<_, _, Short, _, O, _>(&mut issued, &next, ())
+            .begin::<_, _, Short, _, O, _, ()>(&mut issued, &next, ())
             .unwrap();
         assert_eq!(tx.read(0), Ok(11));
         tx.write(0, 12).unwrap();
@@ -492,6 +492,34 @@ fn after_rebase_blind_writes_and_self_locked_validation_still_differ() {
             prior.commit().unwrap();
             state(&store, 2, [(98, 2, id), (99, 2, id)]);
         }
+    }
+    #[cfg(feature = "dctl-bounded")]
+    run::<false>();
+    #[cfg(feature = "dcotl-bounded")]
+    run::<true>();
+}
+
+#[test]
+fn controlled_conflict_ticks_after_prefix_rollback_and_exit() {
+    use crate::controlled::tests::{Boundary::*, Probe, check};
+    type B<const O: bool> = crate::Controlled<Measured<Probe, O>, Probe>;
+    fn run<const O: bool>() {
+        let store = B::<O>::init([10, 20]);
+        let mut scratch = B::<O>::scratch::<0, 2>();
+        store.cells[1].writer.store(LOCKED, SeqCst);
+        let mut tx = B::<O>::begin(&store, &mut scratch).unwrap();
+        tx.write(1, 22).unwrap();
+        tx.write(0, 11).unwrap();
+        assert_eq!(tx.commit(), Err(Fault::Conflict(WriteLock)));
+        // The last load/CAS pair advances the conflict clock.
+        check(8, &[Enter(1), Exit(6)]);
+        state(&store, 2, [(10, 0, 0), (20, 0, LOCKED)]);
+        store.cells[1].writer.store(0, SeqCst);
+        let mut tx = B::<O>::begin(&store, &mut scratch).unwrap();
+        tx.write(0, 11).unwrap();
+        tx.commit().unwrap();
+        check(8, &[Enter(1), Exit(8)]);
+        state(&store, 2, [(11, 2, scratch.me), (20, 0, 0)]);
     }
     #[cfg(feature = "dctl-bounded")]
     run::<false>();

@@ -124,6 +124,7 @@ mod tests {
     }
 }
 
+pub mod control;
 pub mod events;
 
 /// Bare-metal smoke entry point for a board or emulator harness.

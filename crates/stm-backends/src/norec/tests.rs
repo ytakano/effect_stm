@@ -532,3 +532,41 @@ fn segmented_revalidation_distinguishes_high_bits_and_checks_the_last_sequence()
         assert_eq!(segments.map(|s| s.map(Norec::into_value)), [[42, 50]]);
     }
 }
+
+#[test]
+fn controlled_cas_releases_before_validation_and_reenters_only_after_limit_check() {
+    use crate::controlled::tests::{Boundary::*, Probe, check};
+    static DB: Store<3> = fixture();
+    static STEP: AtomicU32 = AtomicU32::new(0);
+    struct Rival;
+    impl Observer for Rival {
+        fn step(event: Step) {
+            Probe::step(event);
+            // Lose the second CAS after a successful empty-set validation.
+            if STEP.fetch_add(1, SeqCst) == 3 {
+                let _ = update(&DB, 2, 32);
+            }
+        }
+    }
+    type B = crate::Controlled<Bounded<Rival, ()>, Probe>;
+    let mut scratch = B::scratch::<0, 1>();
+    let mut tx = B::begin(&DB, &mut scratch).unwrap();
+    tx.write(0, 99).unwrap();
+    update(&DB, 2, 31).unwrap();
+    assert_eq!(tx.commit(), Err(Fault::Conflict(WriteLock)));
+    check(5, &[Enter(1), Exit(2), Enter(4), Exit(5)]);
+    state(&DB, &scratch, 4, [10, 20, 32]);
+
+    let mut tx = B::begin(&DB, &mut scratch).unwrap();
+    tx.write(0, 99).unwrap();
+    update(&DB, 2, 33).unwrap();
+    assert_eq!(tx.commit_with_limit(6), Err(Fault::VersionExhausted));
+    check(4, &[Enter(1), Exit(2)]);
+    state(&DB, &scratch, 6, [10, 20, 33]);
+
+    let mut tx = B::begin(&DB, &mut scratch).unwrap();
+    tx.write(0, 11).unwrap();
+    tx.commit().unwrap();
+    check(4, &[Enter(1), Exit(4)]);
+    state(&DB, &scratch, 8, [11, 20, 33]);
+}

@@ -901,7 +901,13 @@ WM3b の[固定9負荷の検証条件](linux_evaluation.md)を参照。[WM2](#�
 
 ## 8. no_stdとAwkernelへの移植
 
-両ポートは `effect-stm` に依存し、固定容量の SS-STM を既定にする。従来の3方式も単独選択できる。
+[ベアメタルの実行制御（#12・#13）](baremetal_execution_control.md)では、Cortex-M55・x86_64・AArch64 で
+プリエンプション抑制とローカル IRQ マスクを選択できる。[QEMU の起動例](../ports/baremetal/boards/README.md)では
+M55 の単一コア・特権実行時に限り64ビット atomic の補完も明示的に選べる。
+区画や動的拡張の版幅要件は維持する。Awkernel 本体への統合はこの変更の対象外とする。
+
+`ports/baremetal` と `ports/awkernel` は `effect-stm` に依存し、固定容量の SS-STM を既定にする。
+従来の3方式も単独選択できる。
 Awkernel の動的拡張例では既定の SS-STM に `alloc` を選び、アロケータと64ビット atomic を利用する。
 区画表の公開語は版幅によらず64ビットである。ポートのホスト試験とターゲット用ライブラリの
 ビルドは、M7 の最小バイナリのリンクと実機検証から区別する。

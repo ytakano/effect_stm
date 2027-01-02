@@ -89,15 +89,15 @@ pub trait Observer: Send + Sync + 'static {
         None
     }
 
-    /// As for `writer_ids_32`, for a separate group of wide fixtures.
-    #[cfg(all(
-        feature = "test-hooks",
-        any(feature = "version64", not(feature = "version32")),
-        target_has_atomic = "64",
-        any(feature = "dctl-bounded", feature = "dcotl-bounded")
-    ))]
-    fn writer_ids_64() -> Option<&'static core::sync::atomic::AtomicU64> {
-        None
+    with_wide! {
+        /// As for `writer_ids_32`, for a separate group of wide fixtures.
+        #[cfg(all(
+            feature = "test-hooks",
+            any(feature = "dctl-bounded", feature = "dcotl-bounded")
+        ))]
+        fn writer_ids_64() -> Option<&'static crate::wide::version::AtomicVersion> {
+            None
+        }
     }
 
     /// One operation on a DCTL/DCOTL cell's writer/lock word. Distinguish

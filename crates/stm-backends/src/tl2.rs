@@ -5,6 +5,7 @@
 //! every original observation is confirmed to hold there.
 
 use super::version::{self, AtomicVersion, Version};
+use crate::controlled::{Controllable, Held, Region};
 use crate::layout::{Destinations, Layout, Segments};
 use crate::{
     atomic::{self, Native, Observer},
@@ -251,7 +252,9 @@ pub struct Tx<
     H: Observer,
     D,
     L: Layout<Cell> = (),
+    G: Region = (),
 > {
+    control: G,
     layout: L,
     store: &'a Store<N>,
     scratch: &'a mut Scratch<R, W, D>,
@@ -311,6 +314,18 @@ impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
         store: &'a Store<N>,
         scratch: &'a mut Scratch<R, W, D>,
     ) -> Result<Self::Tx<'a, N, R, W>, Fault> {
+        Tx::begin(store, scratch, ())
+    }
+}
+
+impl<C: stm_spi::LocalControl, H: Observer, D: Diagnostics> Controllable<C> for Bounded<H, D> {
+    type ControlledTx<'a, const N: usize, const R: usize, const W: usize> =
+        Tx<'a, N, R, W, H, D, (), Held<C>>;
+
+    fn begin_controlled<'a, const N: usize, const R: usize, const W: usize>(
+        store: &'a Self::Store<N>,
+        scratch: &'a mut Self::Scratch<R, W>,
+    ) -> Result<Self::ControlledTx<'a, N, R, W>, Fault> {
         Tx::begin(store, scratch, ())
     }
 }
@@ -448,7 +463,8 @@ impl<
     H: Observer,
     D: Diagnostics,
     L: Layout<Cell>,
-> Tx<'a, N, R, W, H, D, L>
+    G: Region,
+> Tx<'a, N, R, W, H, D, L, G>
 {
     fn begin(
         store: &'a Store<N>,
@@ -459,6 +475,7 @@ impl<
         scratch.counts.count(|d| &mut d.attempts);
         scratch.log.reset();
         Ok(Tx {
+            control: G::default(),
             layout,
             store,
             scratch,
@@ -470,8 +487,8 @@ impl<
     }
 }
 
-impl<const N: usize, const R: usize, const W: usize, H: Observer, D, L: Layout<Cell>>
-    Tx<'_, N, R, W, H, D, L>
+impl<const N: usize, const R: usize, const W: usize, H: Observer, D, L: Layout<Cell>, G: Region>
+    Tx<'_, N, R, W, H, D, L, G>
 {
     fn rollback(&mut self) {
         for entry in self.scratch.log.writes().iter().take(self.acquired) {
@@ -489,20 +506,29 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D, L: Layout<C
     }
 }
 
-impl<const N: usize, const R: usize, const W: usize, H: Observer, D, L: Layout<Cell>> Drop
-    for Tx<'_, N, R, W, H, D, L>
+impl<const N: usize, const R: usize, const W: usize, H: Observer, D, L: Layout<Cell>, G: Region>
+    Drop for Tx<'_, N, R, W, H, D, L, G>
 {
     fn drop(&mut self) {
         self.rollback();
     }
 }
 
-impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics, L: Layout<Cell>>
-    Tx<'_, N, R, W, H, D, L>
+impl<
+    const N: usize,
+    const R: usize,
+    const W: usize,
+    H: Observer,
+    D: Diagnostics,
+    L: Layout<Cell>,
+    G: Region,
+> Tx<'_, N, R, W, H, D, L, G>
 {
     fn prepare(&mut self, limit: Version) -> Result<Version, Fault> {
         let Scratch { log, counts } = &mut *self.scratch;
-        for (slot, saved) in log.sorted_write_metadata() {
+        let writes = log.sorted_write_metadata();
+        self.control.enter();
+        for (slot, saved) in writes {
             let lock = &self.layout.get(&self.store.cells, slot)?.lock;
             *saved = acquire::<H>(lock, counts)?;
             self.acquired += 1;
@@ -572,12 +598,19 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
 }
 
 impl_log_access!(
-    Tx<'_, N, R, W, H, D, L>,
-    H: Observer, D: Diagnostics, L: Layout<Cell>
+    Tx<'_, N, R, W, H, D, L, G>,
+    G: Region, H: Observer, D: Diagnostics, L: Layout<Cell>
 );
 
-impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics, L: Layout<Cell>>
-    Tx<'_, N, R, W, H, D, L>
+impl<
+    const N: usize,
+    const R: usize,
+    const W: usize,
+    H: Observer,
+    D: Diagnostics,
+    L: Layout<Cell>,
+    G: Region,
+> Tx<'_, N, R, W, H, D, L, G>
 {
     #[inline]
     fn read_cell<const SINGLE: bool>(&mut self, slot: usize) -> Result<u32, Fault> {
@@ -598,8 +631,15 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
     }
 }
 
-impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics, L: Layout<Cell>>
-    Attempt for Tx<'_, N, R, W, H, D, L>
+impl<
+    const N: usize,
+    const R: usize,
+    const W: usize,
+    H: Observer,
+    D: Diagnostics,
+    L: Layout<Cell>,
+    G: Region,
+> Attempt for Tx<'_, N, R, W, H, D, L, G>
 {
     #[inline]
     fn begin_read_only(&mut self, elide_log: bool) {
