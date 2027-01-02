@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Build a standalone no_std image, then check its completion words through QMP."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import select
+import subprocess
+import time
+
+ROOT = Path(__file__).resolve().parent
+OUT = ROOT / "target"
+BOARDS = {
+    "m55": ("thumbv8m.main-none-eabi", "arm", "mps3-an547", "cortex-m55", 0x20078000),
+    "x86_64": ("x86_64-unknown-none", "x86_64", "pc", "qemu64", 0x800000),
+    "aarch64": ("aarch64-unknown-none", "aarch64", "virt,gic-version=2", "cortex-a53", 0x40800000),
+}
+
+
+def run(*args, output=None, env=None):
+    if output:
+        with output.open("wb") as out:
+            subprocess.run(args, check=True, stdout=out, env=env)
+    else:
+        subprocess.run(args, check=True, env=env)
+
+
+def build(board, width, features):
+    target, arch, _, cpu, _ = BOARDS[board]
+    path = OUT / "images" / board / f"{width}-{'-'.join(features)}"
+    path.mkdir(parents=True, exist_ok=True)
+    flags = ["--locked", "--manifest-path", ROOT / "Cargo.toml", "--target", target,
+             "--features", ",".join([f"version{width}", *features])]
+    env = dict(os.environ, CARGO_TARGET_DIR=str(OUT))
+    cc = ["clang", f"--target={arch}-none-elf"]
+    if board == "m55":
+        cc[1] = "--target=arm-none-eabi"
+        cc.extend(["-mthumb", f"-mcpu={cpu}"])
+        env["RUSTFLAGS"] = f"-Ctarget-cpu={cpu}"
+    run("cargo", "+stable", "build", "--release", *flags, env=env)
+    tree = path / "dependencies.txt"
+    run("cargo", "+stable", "tree", *flags, "--edges", "normal,no-proc-macro",
+        "--format", "{p} [{f}]", output=tree, env=env)
+    for forbidden in ("stm-reference", "stm-compiler", "stm-ir", "stm-macros", "stm-host"):
+        if forbidden in tree.read_text():
+            raise RuntimeError(f"unexpected runtime dependency: {forbidden}")
+    obj = path / "start.o"
+    image = path / "board.elf"
+    lib = OUT / target / "release" / "libstm_board.a"
+    run(*cc, "-c", ROOT / board / "start.S", "-o", obj)
+    run("ld.lld", "-T", ROOT / board / "link.ld", "--gc-sections", obj, lib,
+        "-o", image, f"-Map={path / 'link.map'}")
+    run("llvm-objdump", "-d", image, output=path / "assembly.txt")
+    run("llvm-nm", "-n", "-S", "-C", image, output=path / "symbols.txt")
+    if board == "x86_64":
+        run("llvm-objcopy", "-O", "binary", image, path / "board.bin")
+        image = path / "board.bin"
+    return image
+
+
+class Monitor:
+    def __init__(self, proc):
+        self.proc = proc
+        self.deadline = time.monotonic() + 15
+        self.receive("QMP")
+        self.command("qmp_capabilities")
+
+    def receive(self, key):
+        while True:
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0 or not select.select([self.proc.stdout], [], [], remaining)[0]:
+                raise TimeoutError("QEMU did not report completion")
+            line = self.proc.stdout.readline()
+            if not line:
+                raise RuntimeError("QEMU exited before completion")
+            reply = json.loads(line)
+            if "error" in reply:
+                raise RuntimeError(reply)
+            if key in reply:
+                return reply[key]
+
+    def command(self, name, **args):
+        request = {"execute": name, "arguments": args}
+        self.proc.stdin.write(json.dumps(request).encode() + b"\n")
+        return self.receive("return")
+
+    def words(self, address, count):
+        command = f"xp /{count}xw {address:#x}"
+        result = self.command("human-monitor-command", **{"command-line": command})
+        words = [int(word, 16) for line in result.splitlines() for word in line.split()[1:]]
+        if len(words) != count:
+            raise RuntimeError(result)
+        return words
+
+
+def check(board, image, expected):
+    _, arch, machine, cpu, address = BOARDS[board]
+    cmd = [f"qemu-system-{arch}", "-machine", machine, "-cpu", cpu, "-smp", "1",
+           "-display", "none", "-serial", "null", "-monitor", "none",
+           "-qmp", "stdio", "-no-reboot", "-kernel", image]
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as proc:
+        try:
+            qmp = Monitor(proc)
+            while True:
+                flags, done = qmp.words(address, 2)
+                if done:
+                    break
+                time.sleep(0.025)
+            if done != 0xCAFEF00D or flags != expected:
+                raise RuntimeError(f"{image}: flags={flags:#x} expected={expected:#x} status={done:#x}")
+            print(f"PASS {board} {image.parent.name} flags={flags:#x}", flush=True)
+            qmp.command("quit")
+            proc.wait(timeout=3)
+        finally:
+            proc.terminate()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--board", choices=BOARDS)
+    args = parser.parse_args()
+    for board in [args.board] if args.board else BOARDS:
+        width = 32 if board == "m55" else 64
+        image = build(board, width, ["ss-stm"])
+        check(board, image, 1)
+
+
+if __name__ == "__main__":
+    main()
