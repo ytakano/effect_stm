@@ -10,20 +10,37 @@ pub(super) struct Function {
 }
 
 impl Function {
-    pub(super) fn parse(input: ParseStream, defs: &Definitions) -> Result<Self> {
+    pub(super) fn parse(
+        input: ParseStream,
+        store: &Store,
+        fields: &HashMap<Ident, usize>,
+        export: bool,
+    ) -> Result<Self> {
+        let signature_type = |input: ParseStream| {
+            if input.peek(kw::Ref) {
+                if export {
+                    return Err(
+                        input.error("references cannot cross a public transaction boundary")
+                    );
+                }
+                shared::reference_type(input, store, fields)
+            } else {
+                array::value_type(input, store.definitions())
+            }
+        };
         let args;
         parenthesized!(args in input);
         let mut params = vec![];
         while !args.is_empty() {
             let id = name(&args)?;
             args.parse::<Token![:]>()?;
-            params.push((id, array::value_type(&args, defs)?));
+            params.push((id, signature_type(&args)?));
             if !args.is_empty() {
                 args.parse::<Token![,]>()?;
             }
         }
         input.parse::<Token![->]>()?;
-        let result = array::value_type(input, defs)?;
+        let result = signature_type(input)?;
         let body;
         braced!(body in input);
         Ok(Self {
@@ -536,6 +553,50 @@ impl<'a> Builder<'a> {
         Ok((r, span))
     }
 
+    pub(super) fn reference_op(
+        &mut self,
+        method: Method,
+        input: ParseStream,
+        depth: usize,
+        span: Span,
+    ) -> Result<usize> {
+        let args;
+        parenthesized!(args in input);
+        let mut operands = vec![];
+        let field = if matches!(method, Method::IsNull | Method::SameRef) {
+            let r = self.value_expr(&args, 0, depth)?;
+            let Ty::Ref(pool) = self.types[r] else {
+                return Err(Error::new(span, "expected a shared node reference"));
+            };
+            operands.push(r);
+            pool
+        } else {
+            let field = self.field(&args)?;
+            if !matches!(self.store.fields()[field].kind, Kind::Pool(..)) {
+                return Err(Error::new(span, "expected a shared Pool"));
+            }
+            field
+        };
+        if matches!(method, Method::Free | Method::SameRef) {
+            args.parse::<Token![,]>()?;
+            let r = self.value_expr(&args, 0, depth)?;
+            self.expect(r, Ty::Ref(field), span)?;
+            operands.push(r);
+        }
+        if !args.is_empty() {
+            return Err(args.error("unexpected reference operand"));
+        }
+        self.operation(
+            Operation {
+                field,
+                method,
+                limit: None,
+            },
+            operands,
+            span,
+        )
+    }
+
     pub(super) fn access(&mut self, id: Ident, input: ParseStream, depth: usize) -> Result<usize> {
         let args;
         parenthesized!(args in input);
@@ -543,6 +604,23 @@ impl<'a> Builder<'a> {
         let declaration = self.store.fields()[field].shared.unwrap();
         let mut operands = vec![];
         let t = match declaration.kind {
+            Kind::Root(pool) => Ty::Ref(pool),
+            Kind::Pool(..) => {
+                // Keep the reference itself until the call. The right hand
+                // side of a write may free and reallocate its destination.
+                let index;
+                let at = bracketed!(index in args).span.open();
+                let r = self.value_expr(&index, 0, depth)?;
+                self.expect(r, Ty::Ref(field), at)?;
+                if !index.is_empty() {
+                    return Err(index.error("expected one node reference"));
+                }
+                operands.push(r);
+                self.store
+                    .node_target(field, None)
+                    .ok_or_else(|| Error::new(at, "invalid node type"))?
+                    .0
+            }
             Kind::Value(item, count) => {
                 if let Some(len) = count {
                     let (index, span) = self.shared_index(&args, depth, len)?;
@@ -570,14 +648,14 @@ impl<'a> Builder<'a> {
             _ => {
                 return Err(Error::new(
                     id.span(),
-                    "expected a shared value, array or Deque",
+                    "expected a shared value, array, Deque, root or Pool node",
                 ));
             }
         };
         let projection = if args.peek(Token![.]) {
             args.parse::<Token![.]>()?;
             let member = name(&args)?;
-            let Ty::Value(Type::Struct(i)) = t else {
+            let (Ty::Value(Type::Struct(i)) | Ty::Node(_, i)) = t else {
                 return Err(Error::new(member.span(), "expected a shared struct"));
             };
             Some(
@@ -594,7 +672,13 @@ impl<'a> Builder<'a> {
             None
         };
         let write = id == "write";
-        let method = if matches!(declaration.kind, Kind::RingDeque(..)) {
+        let method = if matches!(declaration.kind, Kind::Pool(..)) {
+            if write {
+                Method::NodeWrite(projection)
+            } else {
+                Method::NodeRead(projection)
+            }
+        } else if matches!(declaration.kind, Kind::RingDeque(..)) {
             let inner = operands.len() == 2;
             if write {
                 Method::DequeWrite {
@@ -655,7 +739,7 @@ impl<'a> Builder<'a> {
         depth: usize,
     ) -> Result<usize> {
         let span = input.span();
-        let (ty, tag, def) = match &self.store.definitions()[i] {
+        let (mut ty, tag, def) = match &self.store.definitions()[i] {
             TypeDef::Struct(def) => (Ty::Value(Type::Struct(i)), 0, def),
             TypeDef::Enum(def) => {
                 let tag = enums::variant(def, input)?;
@@ -684,7 +768,22 @@ impl<'a> Builder<'a> {
                         .get(&field)
                         .ok_or_else(|| Error::new(field.span(), "expected a bound field value"))?
                 };
-                self.expect(r, Ty::Value(def.fields[j].1), field.span())?;
+                if let Type::NodeRef(owner) = def.fields[j].1 {
+                    let Ty::Ref(pool) = self.types[r] else {
+                        return Err(Error::new(field.span(), "expected a shared node reference"));
+                    };
+                    if !matches!(self.store.fields()[pool].kind, Kind::Pool(id, _) if id == owner)
+                        || matches!(ty, Ty::Node(other, _) if other != pool)
+                    {
+                        return Err(Error::new(
+                            field.span(),
+                            "node references must belong to the same Pool of this type",
+                        ));
+                    }
+                    ty = Ty::Node(pool, owner);
+                } else {
+                    self.expect(r, Ty::Value(def.fields[j].1), field.span())?;
+                }
                 if fields[j].replace(r).is_some() {
                     return Err(Error::new(field.span(), "duplicate constructor field"));
                 }

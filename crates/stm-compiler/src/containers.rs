@@ -28,6 +28,7 @@ mod kw {
     syn::custom_keyword!(store);
     syn::custom_keyword!(shared);
     syn::custom_keyword!(local);
+    syn::custom_keyword!(Ref);
 }
 
 #[derive(Debug)]
@@ -232,6 +233,8 @@ fn checked_type(input: ParseStream, defs: &Definitions, key_of: Option<&Ident>) 
 
 fn comparison_type(defs: &Definitions, ty: Ty) -> String {
     match ty {
+        Ty::Ref(pool) => format!("Ref<pool #{pool}>"),
+        Ty::Node(pool, id) => format!("{} in pool #{pool}", defs[id].name()),
         Ty::Value(t) => crate::comparison_type(defs, t),
         Ty::Array(t, n) => format!("[{}; {n}]", crate::comparison_type(defs, t)),
         Ty::FixedStr(n) => format!("FixedStr<{n}>"),
@@ -407,7 +410,17 @@ fn parse_module(input: ParseStream, shared: bool) -> Result<CheckedModule> {
             body.parse::<Token![struct]>()?;
             let id = name(&body)?;
             unique(&id)?;
-            defs.push(TypeDef::Struct(parse_fields(id, &body, false)?));
+            let record = if shared {
+                let mut embedded = vec![];
+                let def = crate::parse_record(id, &body, false, Some((defs.len(), &mut embedded)))?;
+                if let Some((_, _, ty)) = embedded.first() {
+                    return Err(Error::new(ty.span(), "expected a scalar or self reference"));
+                }
+                def
+            } else {
+                parse_fields(id, &body, false)?
+            };
+            defs.push(TypeDef::Struct(record));
         } else {
             body.parse::<Token![enum]>()?;
             let id = name(&body)?;
@@ -593,7 +606,8 @@ impl<'a> Builder<'a> {
         self.components += match storage {
             _ if self.helpers.is_some() && matches!(step, Step::Literal(_)) => 0,
             Ty::Value(t) => self.values.width(t).expect("verified type"),
-            Ty::Array(..) | Ty::FixedStr(_) | Ty::SymbolId => 1,
+            Ty::Node(_, id) => self.store.definitions().structure(id).unwrap().fields.len(),
+            Ty::Ref(_) | Ty::Array(..) | Ty::FixedStr(_) | Ty::SymbolId => 1,
             Ty::Unit => 0,
         };
         if matches!(step, Step::Param(_)) && self.components > MAX_SCALARS {
@@ -834,16 +848,16 @@ impl<'a> Builder<'a> {
         while input.peek(Token![.]) {
             input.parse::<Token![.]>()?;
             let field = name(input)?;
-            let Ty::Value(Type::Struct(id)) = self.types[r] else {
+            let (Ty::Value(Type::Struct(id)) | Ty::Node(_, id)) = self.types[r] else {
                 return Err(Error::new(field.span(), "expected a struct"));
             };
             let fields = &self.store.definitions().structure(id).unwrap().fields;
             let ty = fields
                 .iter()
                 .find(|(n, _)| field == n)
-                .ok_or_else(|| Error::new(field.span(), "unknown field"))?
-                .1;
-            r = self.push(Step::Project(r, field.to_string()), Ty::Value(ty), span)?;
+                .and_then(|(_, t)| self.types[r].member(*t))
+                .ok_or_else(|| Error::new(field.span(), "unknown field"))?;
+            r = self.push(Step::Project(r, field.to_string()), ty, span)?;
         }
         loop {
             use Binary::*;
@@ -956,6 +970,17 @@ impl<'a> Builder<'a> {
         if let Some(helpers) = self.helpers {
             if id == "read" || id == "write" {
                 return self.access(id, input, depth);
+            }
+            let method = match id.to_string().as_str() {
+                "alloc" => Some(Method::Alloc),
+                "free" => Some(Method::Free),
+                "null" => Some(Method::Null),
+                "is_null" => Some(Method::IsNull),
+                "same_ref" => Some(Method::SameRef),
+                _ => None,
+            };
+            if let Some(method) = method {
+                return self.reference_op(method, input, depth, span);
             }
             if let Some(f) = helpers.get(&id) {
                 return self.inline(id, f, input, depth);

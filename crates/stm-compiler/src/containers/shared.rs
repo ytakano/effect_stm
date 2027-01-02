@@ -66,6 +66,28 @@ fn growable(input: ParseStream) -> Result<Option<u32>> {
     Ok(Some(initial))
 }
 
+fn reference(input: ParseStream) -> Result<Ident> {
+    input.parse::<kw::Ref>()?;
+    input.parse::<Token![<]>()?;
+    let target = name(input)?;
+    input.parse::<Token![>]>()?;
+    Ok(target)
+}
+
+pub(super) fn reference_type(
+    input: ParseStream,
+    store: &Store,
+    fields: &HashMap<Ident, usize>,
+) -> Result<Ty> {
+    let target = reference(input)?;
+    fields
+        .get(&target)
+        .copied()
+        .filter(|&i| matches!(store.fields()[i].kind, Kind::Pool(..)))
+        .map(Ty::Ref)
+        .ok_or_else(|| Error::new(target.span(), "expected a shared Pool"))
+}
+
 fn shape(input: ParseStream, defs: &Definitions) -> Result<(Kind, u32)> {
     if input.peek(syn::token::Bracket) {
         let array;
@@ -79,6 +101,19 @@ fn shape(input: ParseStream, defs: &Definitions) -> Result<(Kind, u32)> {
         return Ok((Kind::Value(item, Some(count)), count));
     }
     let id = name(&input.fork())?;
+    if id == "Pool" {
+        name(input)?;
+        input.parse::<Token![<]>()?;
+        let item = name(input)?;
+        let record = defs
+            .type_id(&item.to_string())
+            .filter(|&i| defs.structure(i).is_some())
+            .ok_or_else(|| Error::new(item.span(), "expected a struct declared in this module"))?;
+        input.parse::<Token![,]>()?;
+        let count = number(input)?;
+        input.parse::<Token![>]>()?;
+        return Ok((Kind::Pool(record, count), count));
+    }
     if !matches!(
         id.to_string().as_str(),
         "Queue" | "Deque" | "List" | "Map" | "Set"
@@ -235,12 +270,22 @@ pub(super) fn module(
     let mut fields = HashMap::new();
     let mut declarations = vec![];
     let mut shapes = vec![];
+    let mut roots = vec![];
     while !body.is_empty() {
         let initial = growable(&body)?;
         let field = name(&body)?;
         unique(&field)?;
         body.parse::<Token![:]>()?;
-        let (kind, capacity) = shape(&body, &defs)?;
+        let (kind, capacity) = if body.peek(kw::Ref) {
+            // Resolve forward references after collecting all declaration names.
+            roots.push((shapes.len(), reference(&body)?));
+            (Kind::Root(usize::MAX), 1)
+        } else {
+            shape(&body, &defs)?
+        };
+        if initial.is_some() && matches!(kind, Kind::Pool(..) | Kind::Root(_)) {
+            return Err(Error::new(field.span(), "Pool and Ref cannot be growable"));
+        }
         if capacity == 0 || initial.is_some_and(|n| n > capacity) {
             return Err(Error::new(
                 field.span(),
@@ -282,10 +327,23 @@ pub(super) fn module(
             body.parse::<Token![,]>()?;
         }
     }
+    for (i, target) in roots {
+        let pool = fields
+            .get(&target)
+            .copied()
+            .filter(|&p| matches!(shapes[p].kind, Kind::Pool(..)))
+            .ok_or_else(|| Error::new(target.span(), "expected a shared Pool"))?;
+        shapes[i].kind = Kind::Root(pool);
+    }
     let store = Store::shared(defs.clone(), &shapes).ok_or_else(|| {
         // Refine the diagnostic only after a rejected layout.
-        let failed =
-            (1..=shapes.len()).find(|&n| Store::shared(defs.clone(), &shapes[..n]).is_none());
+        let failed = (1..=shapes.len()).find(|&n| {
+            n > stm_ir::MAX_CELLS
+                || (!shapes[..n]
+                    .iter()
+                    .any(|s| matches!(s.kind, Kind::Root(p) if p >= n))
+                    && Store::shared(defs.clone(), &shapes[..n]).is_none())
+        });
         let span = failed.map_or(braces.span.close(), |n| declarations[n - 1].name.span());
         if let Some(n) = failed.filter(|&n| n <= stm_ir::MAX_CELLS)
             && let Kind::RingQueue(t, count) | Kind::RingDeque(t, count) = shapes[n - 1].kind
@@ -322,7 +380,7 @@ pub(super) fn module(
         }
         let id = name(input)?;
         unique(&id)?;
-        let function = control::Function::parse(input, &defs)?;
+        let function = control::Function::parse(input, &store, &fields, export)?;
         if export {
             public.push((id, function));
         } else {
