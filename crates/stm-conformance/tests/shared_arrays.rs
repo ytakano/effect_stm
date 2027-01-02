@@ -190,3 +190,5 @@ mod construction {
 
 #[path = "shared_arrays/local.rs"]
 mod local;
+#[path = "shared_arrays/growth.rs"]
+mod growth;
