@@ -97,9 +97,10 @@ fn scenario<B: Backend<Store<1> = Store>>(store: &Store, immediate: bool, mask: 
 
 pub(super) fn run() -> bool {
     static mut STORAGE: MaybeUninit<Store> = MaybeUninit::uninit();
+    let slot = &raw mut STORAGE;
     // SAFETY: Startup calls this once, before publishing the pointer. All
     // subsequent accesses are shared and use the backend's atomic operations.
-    let store: &'static Store = unsafe { (&mut *(&raw mut STORAGE)).write(GlobalLock::init([0])) };
+    let store: &'static Store = unsafe { (*slot).write(GlobalLock::init([0])) };
     ACTIVE.store(core::ptr::from_ref(store).cast_mut(), SeqCst);
     let ok = scenario::<GlobalLock>(store, true, false)
         && scenario::<Controlled<GlobalLock, DeferPreemption<Boot>>>(store, false, false)

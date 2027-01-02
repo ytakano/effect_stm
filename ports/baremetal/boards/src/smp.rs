@@ -38,9 +38,10 @@ extern "C" fn secondary_main() {
 pub(super) fn run() -> bool {
     type B = Controlled<Tl, Mask>;
     static mut STORAGE: MaybeUninit<Store> = MaybeUninit::uninit();
+    let slot = &raw mut STORAGE;
     // SAFETY: Only the primary initializes the store before starting the
     // secondary. All subsequent references are shared for the entire run.
-    let store: &'static Store = unsafe { (&mut *(&raw mut STORAGE)).write(B::init([60, 40])) };
+    let store: &'static Store = unsafe { (*slot).write(B::init([60, 40])) };
     SHARED.store(from_ref(store).cast_mut(), SeqCst);
     let mut cx = B::scratch::<2, 2>();
     let mut stale = B::begin(store, &mut cx).unwrap();

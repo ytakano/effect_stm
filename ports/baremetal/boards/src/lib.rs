@@ -71,6 +71,12 @@ fn verify<B: Backend>() -> bool {
     let policy = Policy::max_attempts(1)
         .unwrap()
         .with_instruction_budget(pool::put::K.max(pool::take::K));
+    let capped = pool::put::bind(&db, 1, false)
+        .unwrap()
+        .run_metered(&mut cx, policy.with_instruction_budget(1));
+    if capped.result != Err(Failure::Stm(Fault::Budget)) || capped.attempts != 1 {
+        return false;
+    }
     let cancelled = pool::put::bind(&db, 1, true).unwrap().run(&mut cx, policy);
     if cancelled.result != Err(Failure::Stm(Fault::Aborted(2))) {
         return false;
@@ -132,9 +138,29 @@ select!("dcotl", Do, Dcotl, Dcotl32);
 select!("2plsf", Pl, TwoPlsf, TwoPlsf32);
 select!("multiverse", Mv, Multiverse, Multiverse32);
 
-// SAFETY: Startup calls this unique symbol once on the primary CPU.
+select!("probes", PlFast, TwoPlsfNoWait, TwoPlsfNoWait32);
+
+#[cfg(feature = "probes")]
+fn guarded() -> bool {
+    use effect_stm::Controlled;
+    use probes::Mask;
+    verify::<PlFast>()
+        && verify::<Controlled<Ss, Mask>>()
+        && verify::<Controlled<GlobalLock, Mask>>()
+        && verify::<Controlled<Tl, Mask>>()
+        && verify::<Controlled<Nr, Mask>>()
+        && verify::<Controlled<Dc, Mask>>()
+        && verify::<Controlled<Do, Mask>>()
+        && verify::<Controlled<PlFast, Mask>>()
+        && verify::<Controlled<Mv, Mask>>()
+        && !probes::masked()
+}
+
+/// # Safety
+/// Startup invokes this exactly once on the privileged primary CPU, after
+/// initializing RAM, stacks and, for probes, the interrupt vectors.
 #[unsafe(no_mangle)]
-pub extern "C" fn run_trials() -> u32 {
+unsafe extern "C" fn run_trials() -> u32 {
     let mut flags = 0;
     macro_rules! check {
         ($feature:literal, $bit:literal, $test:expr) => {
@@ -154,11 +180,12 @@ pub extern "C" fn run_trials() -> u32 {
     check!("multiverse", 7, verify::<Mv>());
     #[cfg(feature = "probes")]
     {
-        flags |= probes::run() << 8;
+        flags |= u32::from(guarded()) << 13;
         #[cfg(feature = "boundaries")]
         {
             flags |= u32::from(boundaries::run()) << 12;
         }
+        flags |= probes::run() << 8;
     }
     flags
 }
