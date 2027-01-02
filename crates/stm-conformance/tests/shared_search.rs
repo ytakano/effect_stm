@@ -222,8 +222,8 @@ thread_local! {
     static PAUSE: Cell<Option<(SyncSender<()>, Receiver<()>)>> = const { Cell::new(None) };
 }
 
-struct PauseAtSecondEdge;
-impl Observer for PauseAtSecondEdge {
+struct PauseAtSlotTwo;
+impl Observer for PauseAtSlotTwo {
     fn step(step: Step) {
         if let Step::Candidate(2, _) = step
             && let Some((ready, resume)) = PAUSE.take()
@@ -263,8 +263,8 @@ fn changing_a_shared_edge_during_search_invalidates_the_attempt() {
         let state = db.into_values();
         assert_eq!((state.edges, state.splits), ([8, 4, 2, 1], 1));
     }
-    race::<<SsStm as FixedFixture>::Instrumented<PauseAtSecondEdge>>();
-    race::<<Tl2 as FixedFixture>::Instrumented<PauseAtSecondEdge>>();
+    race::<<SsStm as FixedFixture>::Instrumented<PauseAtSlotTwo>>();
+    race::<<Tl2 as FixedFixture>::Instrumented<PauseAtSlotTwo>>();
 }
 
 #[test]
@@ -391,4 +391,64 @@ fn growth_restarts_with_clean_local_state_and_commits_only_once() {
     let state = db.into_values().unwrap();
     assert_eq!(state.count, 65);
     assert!(state.events().eq(0..65));
+}
+
+stm::stm_module! {
+    pub mod array_retry {
+        pub shared { ring: Deque<[u32; 2], 1> }
+        pub transaction seed() -> u32 {
+            ring.push_back([1, 2]);
+            ring.len()
+        }
+        pub transaction replace() -> u32 {
+            ring.pop_back();
+            ring.push_back([3, 4]);
+            ring.len()
+        }
+        pub transaction update(input: [u32; 2]) -> [u32; 2] {
+            local { saved: [u32; 2] }
+            if saved.get(0) != 0 { abort(7); }
+            saved.copy_from(input);
+            let previous = ring.pop_front();
+            ring.push_back(saved);
+            previous
+        }
+    }
+}
+
+#[test]
+fn conflict_reuses_array_input_and_resets_scratch_before_retry() {
+    fn race<B: FixedFixture>() {
+        use array_retry::*;
+        let db = Stm::<B>::new().unwrap();
+        let mut writer = Context::<B>::new();
+        assert_eq!(
+            seed::bind(&db).unwrap().run(&mut writer, policy()).result,
+            Ok(1)
+        );
+        thread::scope(|scope| {
+            let db = &db;
+            let (ready, paused) = sync_channel(1);
+            let (resume, wait) = sync_channel(1);
+            let reader = scope.spawn(move || {
+                // Slot two holds the first word of the one-element ring.
+                PAUSE.set(Some((ready, wait)));
+                update::bind(db, [42, 99])
+                    .unwrap()
+                    .run_metered(&mut Context::<B>::new(), policy())
+            });
+            paused.recv_timeout(Duration::from_secs(10)).unwrap();
+            let peer = replace::bind(db).unwrap().run(&mut writer, policy());
+            resume.send(()).unwrap();
+            assert_eq!(peer.result, Ok(1));
+            let report = reader.join().unwrap();
+            assert_eq!(
+                (report.result, report.attempts, report.conflicts),
+                (Ok([3, 4]), 2, 1)
+            );
+        });
+        assert!(db.into_values().ring().eq([[42, 99]]));
+    }
+    race::<<SsStm as FixedFixture>::Instrumented<PauseAtSlotTwo>>();
+    race::<<Tl2 as FixedFixture>::Instrumented<PauseAtSlotTwo>>();
 }

@@ -184,3 +184,44 @@ fn log_exhaustion_does_not_leave_partial_arrays() {
     );
     assert!(db.into_values().d().eq([[item; 24]]));
 }
+
+stm::stm_module! {
+    pub mod max_block {
+        pub shared { queue: Queue<[f64; 2048], 1> }
+        pub transaction round_trip(input: [f64; 2048]) -> [f64; 2048] {
+            local { data: [f64; 2048] = [0.0f64; 2048] }
+            data.copy_from(input);
+            queue.push_back(data);
+            queue.pop_front()
+        }
+    }
+}
+
+#[test]
+fn maximum_block_preserves_float_bits_in_generated_code() {
+    // The unoptimized call and default log arrays can coexist in several frames.
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            use max_block::*;
+            let db = Stm::<Tl2>::new().unwrap();
+            let mut cx = Context::<Tl2>::new();
+            let mut data = core::array::from_fn(|i| i as f64);
+            data[0] = -0.0;
+            data[2047] = f64::from_bits(0x7ff8_0000_0000_1234);
+            let call = round_trip::bind(&db, data).unwrap();
+            let output = call
+                .run_metered(&mut cx, policy(round_trip::K))
+                .result
+                .unwrap();
+            assert!(
+                data.iter()
+                    .zip(output)
+                    .all(|(x, y)| x.to_bits() == y.to_bits())
+            );
+            assert_eq!(db.into_values().queue().len(), 0);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
