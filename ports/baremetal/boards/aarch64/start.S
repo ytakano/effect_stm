@@ -17,6 +17,9 @@ _start:
     stp xzr, xzr, [x0], #16
     b .Lclear
 .Lready:
+#ifdef PROBES
+    bl .Lsetup_irq
+#endif
     bl run_trials
     b .Lreport
 .Lfailed:
@@ -53,6 +56,170 @@ _start:
     msr sctlr_el1, x0
     isb
     ret
+    .ltorg
+
+#ifdef PROBES
+.equ GICD, 0x08000000
+.equ GICC, 0x08010000
+.equ TIMER, 27                     // Virtual timer PPI.
+.equ PERIOD, 3125                  // 50 us at QEMU virt's 62.5 MHz.
+
+.Lsetup_irq:
+    adr x0, .Lvectors
+    msr vbar_el1, x0
+    msr cntv_ctl_el0, xzr
+    isb
+    mov x0, #GICD
+    mov w1, #0x80
+    strb w1, [x0, #0x400]          // SGI 0 and timer interrupt priorities.
+    strb w1, [x0, #(0x400 + TIMER)]
+    mov w1, #(1 << TIMER)
+    str w1, [x0, #0x100]           // ISENABLER0 (SGIs always enabled).
+    mov w1, #1
+    str w1, [x0]                   // Distributor CTLR.
+    mov x0, #GICC
+    mov w2, #0xff
+    str w2, [x0, #4]               // PMR
+    str w1, [x0]                   // CPU interface CTLR.
+    dsb sy
+    msr daifclr, #2
+    isb
+    ret
+
+.global irq_mask, irq_restore, irq_masked
+irq_mask:
+    mrs x0, daif
+    msr daifset, #2
+    isb
+    ubfx w0, w0, #7, #1
+    ret
+irq_restore:
+    cbnz w0, 1f
+    msr daifclr, #2
+    isb
+    ret
+1:  msr daifset, #2
+    isb
+    ret
+irq_masked:
+    mrs x0, daif
+    ubfx w0, w0, #7, #1
+    ret
+
+.global trigger_irq
+trigger_irq:
+    mov x0, #GICD
+    mov w1, #(2 << 24)             // SGIR TargetListFilter = self, SGI 0.
+    dsb ishst
+    str w1, [x0, #0xf00]
+    dsb sy
+    isb
+    ret
+
+.global ticks_start, ticks_stop
+ticks_start:
+    mov w0, #PERIOD
+    msr cntv_tval_el0, x0
+    mov w0, #1
+    msr cntv_ctl_el0, x0
+    isb
+    ret
+ticks_stop:
+    msr cntv_ctl_el0, xzr
+    isb
+    ret
+
+.balign 2048
+.Lvectors:
+    .rept 5
+        b .Lfailed
+        .balign 128
+    .endr
+    b .Lirq                        // Current EL with SP_EL1, IRQ.
+    .balign 128
+    .rept 10
+        b .Lfailed
+        .balign 128
+    .endr
+
+// An IRQ can interrupt arbitrary Rust instructions, including NEON code.
+// Keep the entire interrupted context on the interrupted task's stack.
+.macro context op
+    \op x0, x1, [sp, #0]
+    \op x2, x3, [sp, #16]
+    \op x4, x5, [sp, #32]
+    \op x6, x7, [sp, #48]
+    \op x8, x9, [sp, #64]
+    \op x10, x11, [sp, #80]
+    \op x12, x13, [sp, #96]
+    \op x14, x15, [sp, #112]
+    \op x16, x17, [sp, #128]
+    \op x18, x19, [sp, #144]
+    \op x20, x21, [sp, #160]
+    \op x22, x23, [sp, #176]
+    \op x24, x25, [sp, #192]
+    \op x26, x27, [sp, #208]
+    \op x28, x29, [sp, #224]
+    \op q0, q1, [sp, #288]
+    \op q2, q3, [sp, #320]
+    \op q4, q5, [sp, #352]
+    \op q6, q7, [sp, #384]
+    \op q8, q9, [sp, #416]
+    \op q10, q11, [sp, #448]
+    \op q12, q13, [sp, #480]
+    \op q14, q15, [sp, #512]
+    \op q16, q17, [sp, #544]
+    \op q18, q19, [sp, #576]
+    \op q20, q21, [sp, #608]
+    \op q22, q23, [sp, #640]
+    \op q24, q25, [sp, #672]
+    \op q26, q27, [sp, #704]
+    \op q28, q29, [sp, #736]
+    \op q30, q31, [sp, #768]
+.endm
+
+.Lirq:
+    sub sp, sp, #800
+    context stp
+    mrs x0, elr_el1
+    mrs x1, spsr_el1
+    mrs x2, fpcr
+    mrs x3, fpsr
+    stp x30, x0, [sp, #240]
+    stp x1, x2, [sp, #256]
+    str x3, [sp, #272]
+    mov x20, #GICC
+    ldr w19, [x20, #0x0c]          // IAR
+    and w1, w19, #1023
+    cmp w1, #1023                  // Spurious, no EOI.
+    b.eq .Lresume
+    cbz w1, .Lrequest
+    cmp w1, #TIMER
+    b.ne .Lfailed
+    mrs x1, cntv_ctl_el0
+    tbz x1, #0, .Leoi              // Already stopped by the interrupted task.
+    msr cntv_ctl_el0, xzr
+    isb
+    bl on_tick                     // x0 still contains the interrupted PC.
+    bl ticks_start
+    b .Leoi
+.Lrequest:
+    bl on_request
+.Leoi:
+    dsb sy
+    str w19, [x20, #0x10]          // EOIR, including the SGI source CPU.
+.Lresume:
+    ldp x30, x0, [sp, #240]
+    ldp x1, x2, [sp, #256]
+    ldr x3, [sp, #272]
+    msr elr_el1, x0
+    msr spsr_el1, x1
+    msr fpcr, x2
+    msr fpsr, x3
+    context ldp
+    add sp, sp, #800
+    eret
+#endif
 
 .section .rodata.blocks,"a"
 .balign 4096
