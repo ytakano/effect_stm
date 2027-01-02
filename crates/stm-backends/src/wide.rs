@@ -9,6 +9,9 @@
 #[cfg(any(feature = "dctl-bounded", feature = "dcotl-bounded"))]
 #[path = "dctl.rs"]
 mod dctl;
+#[cfg(all(feature = "ss-stm", feature = "version64"))]
+#[path = "growing.rs"]
+mod growing;
 #[cfg(feature = "multiverse-bounded")]
 #[path = "multiverse.rs"]
 mod multiverse;
@@ -30,7 +33,7 @@ mod tl2_grouped;
 #[cfg(feature = "2plsf-bounded")]
 #[path = "two_plsf.rs"]
 mod two_plsf;
-#[cfg(feature = "version-groups")]
+#[cfg(all(feature = "ss-stm", feature = "version64"))]
 #[path = "version_groups.rs"]
 mod version_groups;
 #[cfg(test)]
@@ -45,6 +48,8 @@ pub mod aliases {
     pub use super::dctl::{Dcotl as DcotlWide, DcotlWithCounters as DcotlWideWithCounters};
     #[cfg(feature = "dctl-bounded")]
     pub use super::dctl::{Dctl as DctlWide, DctlWithCounters as DctlWideWithCounters};
+    #[cfg(all(feature = "ss-stm", feature = "version64"))]
+    pub use super::growing::{Growing, GrowingWithCounters, IndividualVersions};
     #[cfg(feature = "multiverse-bounded")]
     pub use super::multiverse::{
         Multiverse as MultiverseWide, MultiverseWithCounters as MultiverseWideWithCounters,

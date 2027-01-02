@@ -32,6 +32,12 @@ pub trait Layout<C> {
     fn get<'a>(&'a self, fixed: &'a [C], slot: usize)
     -> Result<impl Deref<Target = C> + 'a, Fault>;
 
+    // Growing logs have no static bound for an array of destination pins.
+    #[cfg(all(feature = "ss-stm", feature = "version64"))]
+    fn with_segments<T>(&self, _f: impl FnOnce(&[&[C]], usize) -> T) -> Option<T> {
+        None
+    }
+
     /// Pin a nonempty log in unchanged order, including reader releases.
     fn destinations<'a, const W: usize, E: Slot>(
         &'a self,
@@ -109,6 +115,11 @@ impl<C, P: Deref<Target = C>, const W: usize> Destinations<C> for [Option<P>; W]
 impl<C, G: SegmentGuard<C>> Layout<C> for Segments<G> {
     #[cfg(any(feature = "2plsf-bounded", feature = "ss-stm", feature = "tl2-bounded"))]
     const SEGMENTED: bool = true;
+
+    #[cfg(all(feature = "ss-stm", feature = "version64"))]
+    fn with_segments<T>(&self, f: impl FnOnce(&[&[C]], usize) -> T) -> Option<T> {
+        self.0.with_segments(f)
+    }
 
     #[inline]
     fn get<'a>(
