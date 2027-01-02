@@ -1,0 +1,20 @@
+# EffectSTM ドキュメント
+
+| 目的 | 入口 |
+|---|---|
+| ライブラリを開発する | [開発ガイド](developer/README.md)で対象クレート、守るべき性質、変更別の検査を選ぶ |
+| 適合性や並行履歴を調べる | [試験と反例の再生](../crates/stm-conformance/README.md)、[履歴の縮小](../crates/stm-conformance/trim_history.md) |
+| 別の環境で動かす | [ベアメタル](../ports/baremetal/README.md)、[ボード別の設定](../ports/baremetal/boards/README.md)、[Awkernel](../ports/awkernel/README.md) |
+
+## API リファレンス
+
+リポジトリ直下で次のコマンドを実行し、生成された [effect-stm の公開 API](../crates/effect-stm/README.md)
+に対応する `target/doc/effect_stm/index.html` をブラウザで開く。
+利用する機能に応じて、たとえばホストの待機機能を含めるには `--features std` を加える。
+
+```sh
+cargo +stable doc --locked --no-deps -p effect-stm
+```
+
+マクロが個々の宣言から生成する型やメソッドは利用クレート側に現れる。
+取引名や引数はそのクレートの `stm_module!` 宣言で確認する。
