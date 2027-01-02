@@ -11,6 +11,7 @@ import time
 
 ROOT = Path(__file__).resolve().parent
 OUT = ROOT / "target"
+BACKENDS = ["ss-stm", "global", "tl2", "norec", "dctl", "dcotl", "2plsf", "multiverse"]
 BOARDS = {
     "m55": ("thumbv8m.main-none-eabi", "arm", "mps3-an547", "cortex-m55", 0x20078000),
     "x86_64": ("x86_64-unknown-none", "x86_64", "pc", "qemu64", 0x800000),
@@ -119,11 +120,18 @@ def check(board, image, expected):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--board", choices=BOARDS)
+    parser.add_argument("--width", type=int, choices=(32, 64))
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--backend", choices=BACKENDS)
+    group.add_argument("--single", action="store_true", help="boot every backend separately")
     args = parser.parse_args()
     for board in [args.board] if args.board else BOARDS:
-        width = 32 if board == "m55" else 64
-        image = build(board, width, ["ss-stm"])
-        check(board, image, 1)
+        width = args.width or (32 if board == "m55" else 64)
+        features = [args.backend] if args.backend else BACKENDS
+        for selected in ([[b] for b in features] if args.single else [features]):
+            image = build(board, width, selected)
+            expected = sum(1 << BACKENDS.index(b) for b in selected)
+            check(board, image, expected)
 
 
 if __name__ == "__main__":

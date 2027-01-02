@@ -15,7 +15,14 @@ crate-type = ["staticlib"]
 version32 = ["stm-baremetal/version32"]
 version64 = ["stm-baremetal/version64"]
 ss-stm = ["stm-baremetal/ss-stm"]
+global = ["stm-baremetal/global-try"]
+tl2 = ["stm-baremetal/tl2-bounded"]
+norec = ["stm-baremetal/norec-bounded"]
+dctl = ["effect-stm/dctl"]
+dcotl = ["effect-stm/dcotl"]
+2plsf = ["effect-stm/2plsf"]
+multiverse = ["effect-stm/multiverse"]
 
 [dependencies]
 stm-baremetal = { path = "..", default-features = false }
-effect-stm = { path = "../../../crates/effect-stm", default-features = false }
+effect-stm = { path = "../../../crates/effect-stm", default-features = false, features = ["free-list"] }
