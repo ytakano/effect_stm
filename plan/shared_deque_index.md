@@ -1,6 +1,7 @@
 # 共有 Deque の添字アクセスと部分更新（#47）
 
-[Issue #47](https://github.com/ytakano/effect_stm/issues/47) の設計案。実装・測定は未着手。
+[Issue #47](https://github.com/ytakano/effect_stm/issues/47) の実装仕様。DI1〜DI4 の[検証記録](../docs/shared_deque_index_validation.md)と
+[実行可能な利用例](../docs/shared.md#deque-の一部だけを読み書きする)を参照。
 [配列値の仕様（#46）](shared_container_arrays.md)と[共有状態の自動配置](shared.md)を前提とする。
 
 **添字を使う拡張 Deque だけに、世代付きノード ID のリングを固定部に追加する。**
@@ -10,7 +11,7 @@
 
 ## 1. DSL と意味
 
-次は KappaWeave 向けの提案構文。サイト ID を再利用せず、ブロックを末尾にだけ追加する。
+次は KappaWeave 向けの記述例。サイト ID を再利用せず、ブロックを末尾にだけ追加する。
 `connect` は結合先の上書きの例で、既存の結合の解除や自己結合の禁止はアプリケーション側で決める。
 
 ```rust

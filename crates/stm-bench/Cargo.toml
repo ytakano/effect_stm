@@ -68,3 +68,7 @@ stm-spi.workspace = true
 [[example]]
 name = "default_groups"
 required-features = ["default-groups"]
+
+[[example]]
+name = "deque_index"
+required-features = ["growable-groups"]

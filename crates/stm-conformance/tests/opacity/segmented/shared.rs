@@ -310,3 +310,121 @@ mod indexed {
         }
     }
 }
+
+mod positions {
+    use super::*;
+    use crate::{Gate, history::Event};
+    use stm::containers::Failure;
+    use stm_host::{GrowthPolicy, Host, Manager, Spare, TrimOutcome, run_with_growth};
+
+    stm::stm_module! {
+        pub mod shape {
+            pub shared { #[growable(initial=2)] d:Deque<[u32;65],2> }
+            pub transaction append(n:u32)->u32 { d.push_back([n;65]); d.len() }
+            pub transaction set()->u32 { write(d[0][64],99); 1 }
+            pub transaction remove()->u32 { d.pop_front(); d.len() }
+            pub transaction recycle()->u32 { d.pop_front(); d.push_back([30;65]); d.len() }
+        }
+    }
+
+    #[test]
+    fn stale_index_cannot_publish_after_rotation_or_retirement() {
+        use shape::*;
+        use stm_backends::model::{SsStm, Step};
+        type B = Observed<SsStm<crate::observe::Recorder>>;
+        let p = Policy::max_attempts(1)
+            .unwrap()
+            .with_instruction_budget(u32::MAX);
+        for retire in [false, true] {
+            let builder = Stm::<B>::hosted(Host);
+            let budget = builder.maximum_bytes().unwrap();
+            let db = builder.budget(budget).new().unwrap();
+            let mut setup = Context::<B>::new();
+            for n in 1..=2 {
+                assert_eq!(
+                    instrument::request(false, || append::bind(&db, n).unwrap().run(&mut setup, p))
+                        .result,
+                    Ok(n)
+                );
+            }
+            std::thread::scope(|scope| {
+                let (gate, port) = Gate::new();
+                let worker = scope.spawn(|| {
+                    port.run(|| {
+                        let mut cx = Context::<B>::new();
+                        instrument::request(false, || set::bind(&db).unwrap().run(&mut cx, p))
+                    })
+                });
+                // Pause after ID resolution, before the blind write to the original first node.
+                loop {
+                    let e = gate.next();
+                    assert!(!e.terminal(), "{e:?}");
+                    if let Event::Write(slot, 99) = e {
+                        // The first node starts with its state and four block words.
+                        assert_eq!(slot, FIXED_CELLS + 1 + 4 + 64);
+                        break;
+                    }
+                }
+                if retire {
+                    for left in [1, 0] {
+                        assert_eq!(
+                            instrument::request(false, || remove::bind(&db)
+                                .unwrap()
+                                .run(&mut setup, p))
+                            .result,
+                            Ok(left)
+                        );
+                    }
+                    let mut trim = db.management().trim_manager::<64, 64>(p, 1).unwrap();
+                    assert!(matches!(
+                        db.management().try_trim(&mut trim, Spare::None).result,
+                        Ok(TrimOutcome::Retired { id: 0, .. })
+                    ));
+                    assert_eq!(
+                        db.management().try_reclaim(),
+                        Err(stm_host::GrowthError::InProgress)
+                    );
+                } else {
+                    assert_eq!(
+                        instrument::request(false, || recycle::bind(&db)
+                            .unwrap()
+                            .run(&mut setup, p))
+                        .result,
+                        Ok(2)
+                    );
+                }
+                let trace = gate.batch(usize::MAX);
+                assert!(trace.last().unwrap().terminal());
+                assert!(trace.iter().any(|event| matches!(event, Event::Atomic(_))));
+                assert!(!trace.contains(&Event::Atomic(Step::Store(99))));
+                let r = worker.join().unwrap();
+                assert_eq!((r.attempts, r.conflicts), (1, 1));
+                assert!(matches!(r.result, Err(Failure::RetryLimit { .. })));
+            });
+            if retire {
+                assert!(matches!(
+                    db.management().try_reclaim(),
+                    Ok(Some(TrimOutcome::Removed { id: 0, .. }))
+                ));
+                let mut manager = Manager::new(p).unwrap();
+                let run = run_with_growth(
+                    append::bind(&db, 40).unwrap(),
+                    &mut setup,
+                    p,
+                    &mut manager,
+                    GrowthPolicy {
+                        max_additions: 1,
+                        max_resubmissions: 1,
+                    },
+                );
+                assert_eq!(
+                    (run.user.result, run.additions, run.resubmissions),
+                    (Ok(1), 1, 1)
+                );
+                assert!(db.into_values().unwrap().d().eq([[40; 65]]));
+            } else {
+                assert!(db.into_values().unwrap().d().eq([[2; 65], [30; 65]]));
+            }
+        }
+    }
+}
