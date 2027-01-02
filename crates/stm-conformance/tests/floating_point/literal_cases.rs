@@ -1,12 +1,20 @@
 emit! {
     [pub struct Pair { x: f32, y: f64 }]
-    fn carry(x: f32, y: f64) -> Pair {
+    // The two DSLs use different declarations for mutable locals.
+    [fn carry(x: f32, y: f64) -> Pair {
         let mut value = x;
         for i in 0..2 {
             value = -value;
         }
         Pair { y, x: value }
-    }
+    }]
+    [fn carry(x: f32, y: f64) -> Pair {
+        local { value: f32 = x }
+        for i in 0..2 {
+            value = -value;
+        }
+        Pair { y, x: value }
+    }]
     fn choose(i: u32) -> Pair {
         if i == 0 { return Pair { x: 1f32, y: 0.5f64 }; }
         if i == 1 { return Pair { x: 2e-3f32, y: 1_0e-1_f64 }; }

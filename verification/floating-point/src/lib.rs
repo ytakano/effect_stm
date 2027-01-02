@@ -20,9 +20,12 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
 }
 
 macro_rules! emit {
+    ([$($defs:tt)*] [$($direct:tt)*] [$($shared:tt)*] $($body:tt)*) => {
+        stm::stm_module! { pub mod direct { $($defs)* $($direct)* $($body)* } }
+        stm::stm_module! { pub mod shared { $($defs)* pub shared { dummy: u32 = 0 } $($shared)* $($body)* } }
+    };
     ([$($defs:tt)*] $($body:tt)*) => {
-        stm::stm_module! { pub mod direct { $($defs)* $($body)* } }
-        stm::stm_module! { pub mod shared { $($defs)* pub shared { dummy: u32 = 0 } $($body)* } }
+        emit! { [$($defs)*] [] [] $($body)* }
     };
 }
 
