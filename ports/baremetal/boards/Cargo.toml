@@ -12,6 +12,7 @@ license = "MIT"
 crate-type = ["staticlib"]
 
 [features]
+probes = ["global", "ss-stm", "tl2", "norec", "dctl", "dcotl", "2plsf", "multiverse"]
 version32 = ["stm-baremetal/version32"]
 version64 = ["stm-baremetal/version64"]
 ss-stm = ["stm-baremetal/ss-stm"]

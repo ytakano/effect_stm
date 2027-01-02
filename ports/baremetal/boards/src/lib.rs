@@ -1,5 +1,7 @@
 //! QEMU board image. Architecture-specific startup and exception entry live in start.S.
 #![no_std]
+#[cfg(feature = "probes")]
+mod probes;
 
 use effect_stm::{Backend, Fault, Policy, backends::*, containers::Failure};
 #[cfg(any(feature = "dctl", feature = "dcotl"))]
@@ -139,5 +141,9 @@ pub extern "C" fn run_trials() -> u32 {
     check!("dcotl", 5, verify::<Do>() && limit::<Do>());
     check!("2plsf", 6, verify::<Pl>());
     check!("multiverse", 7, verify::<Mv>());
+    #[cfg(feature = "probes")]
+    {
+        flags |= probes::run() << 8;
+    }
     flags
 }

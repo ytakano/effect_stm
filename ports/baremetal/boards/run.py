@@ -49,6 +49,8 @@ def build(board, width, features):
     obj = path / "start.o"
     image = path / "board.elf"
     lib = OUT / target / "release" / "libstm_board.a"
+    if "probes" in features:
+        cc.append("-DPROBES")
     run(*cc, "-c", ROOT / board / "start.S", "-o", obj)
     run("ld.lld", "-T", ROOT / board / "link.ld", "--gc-sections", obj, lib,
         "-o", image, f"-Map={path / 'link.map'}")
@@ -95,9 +97,38 @@ class Monitor:
         return words
 
 
-def check(board, image, expected):
+def samples(qmp, image):
+    locations = {}
+    ranges = {"body": [], "commit": []}
+    for line in (image.parent / "symbols.txt").read_text().splitlines():
+        fields = line.split(maxsplit=3)
+        if len(fields) != 4:
+            continue
+        address, size, _, symbol = fields
+        start = int(address, 16)
+        if symbol in ("PROBE_INFO", "TICK_PCS"):
+            locations[symbol] = start
+        if "stm_spi::Attempt>::" in symbol:
+            for suffix, region in [("read", "body"), ("write", "body"), ("commit", "commit")]:
+                if f"Attempt>::{suffix}" in symbol:
+                    ranges[region].append(range(start, start + int(size, 16)))
+    count, stack = qmp.words(locations["PROBE_INFO"], 2)
+    if not 0 < count <= 512 or stack == 0:
+        raise RuntimeError(f"invalid sample count or stack watermark: {count}, {stack}")
+    pcs = qmp.words(locations["TICK_PCS"], count)
+    hits = {name: sum(any(pc in r for r in regions) for pc in pcs)
+            for name, regions in ranges.items()}
+    report = dict(samples=count, hits=hits, boot_stack_bytes=stack, pcs=pcs)
+    (image.parent / "samples.json").write_text(json.dumps(report, indent=2) + "\n")
+    print(f"timer samples={count} hits={hits} boot stack={stack} B")
+    if not all(hits.values()):
+        raise RuntimeError("missing interrupted read/write or commit PC")
+
+
+def check(board, image, expected, probes=False):
     _, arch, machine, cpu, address = BOARDS[board]
-    cmd = [f"qemu-system-{arch}", "-machine", machine, "-cpu", cpu, "-smp", "1",
+    cmd = [f"qemu-system-{arch}", "-machine", machine, "-cpu", cpu, "-smp",
+           "2" if probes and arch != "arm" else "1",
            "-display", "none", "-serial", "null", "-monitor", "none",
            "-qmp", "stdio", "-no-reboot", "-kernel", image]
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as proc:
@@ -110,6 +141,8 @@ def check(board, image, expected):
                 time.sleep(0.025)
             if done != 0xCAFEF00D or flags != expected:
                 raise RuntimeError(f"{image}: flags={flags:#x} expected={expected:#x} status={done:#x}")
+            if probes:
+                samples(qmp, image)
             print(f"PASS {board} {image.parent.name} flags={flags:#x}", flush=True)
             qmp.command("quit")
             proc.wait(timeout=3)
@@ -124,9 +157,14 @@ def main():
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--backend", choices=BACKENDS)
     group.add_argument("--single", action="store_true", help="boot every backend separately")
+    group.add_argument("--probes", action="store_true", help="interrupt and scheduling tests")
     args = parser.parse_args()
     for board in [args.board] if args.board else BOARDS:
         width = args.width or (32 if board == "m55" else 64)
+        if args.probes:
+            image = build(board, width, ["probes"])
+            check(board, image, 0x3ff, True)
+            continue
         features = [args.backend] if args.backend else BACKENDS
         for selected in ([[b] for b in features] if args.single else [features]):
             image = build(board, width, selected)
