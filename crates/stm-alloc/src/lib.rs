@@ -12,6 +12,7 @@ compile_error!("stm-alloc requires 64-bit atomic operations for the segment tabl
 use alloc::vec::Vec;
 mod containers;
 mod hosted;
+pub mod logs;
 mod pool;
 #[cfg(feature = "pool-diagnostic")]
 mod pool_diagnostic;
@@ -112,6 +113,11 @@ impl Snapshot {
     }
 }
 
+/// Upper bound for backends that pin the entire published prefix.
+/// A 64-bit target uses up to 256 KiB for the two temporary arrays.
+/// Fixed log backends do not use this table and have no such limit.
+pub const MAX_PINNED_SEGMENTS: usize = 8192;
+
 struct View<'a, C> {
     segments: &'a [Descriptor<C>],
     width: usize,
@@ -127,6 +133,38 @@ impl<C> SegmentGuard<C> for View<'_, C> {
     fn cell(&self, offset: usize) -> Option<Self::Cell<'_>> {
         let cells = self.segments.get(offset / self.width)?.cells.borrow();
         AtomicRef::filter_map(cells, |v| v.as_ref()?.get(offset % self.width))
+    }
+
+    // Resolve all external dereferences before the first value is stored.
+    // Keep the frame small for partially populated stores.
+    #[inline(never)]
+    fn with_segments<T>(&self, publish: impl FnOnce(&[&[C]], usize) -> T) -> Option<T> {
+        match self.segments.len() {
+            0 => Some(publish(&[], self.width)),
+            1..=4 => self.pin::<4, T>(publish),
+            5..=32 => self.pin::<32, T>(publish),
+            33..=128 => self.pin::<128, T>(publish),
+            129..=512 => self.pin::<512, T>(publish),
+            513..=2048 => self.pin::<2048, T>(publish),
+            2049..=MAX_PINNED_SEGMENTS => self.pin::<MAX_PINNED_SEGMENTS, T>(publish),
+            _ => None,
+        }
+    }
+}
+
+impl<C> View<'_, C> {
+    #[inline(never)]
+    fn pin<const MAX: usize, T>(&self, publish: impl FnOnce(&[&[C]], usize) -> T) -> Option<T> {
+        let n = self.segments.len();
+        let mut pins = [const { None }; MAX];
+        for (pin, segment) in pins.get_mut(..n)?.iter_mut().zip(self.segments) {
+            *pin = Some(segment.cells.borrow());
+        }
+        let mut refs: [&[C]; MAX] = [&[]; MAX];
+        for (slot, pin) in refs.iter_mut().zip(&pins[..n]) {
+            *slot = pin.as_deref()?.as_deref()?;
+        }
+        Some(publish(&refs[..n], self.width))
     }
 }
 
@@ -147,6 +185,10 @@ impl<C> SegmentGuard<C> for Guard<'_, C> {
 
     fn cell(&self, offset: usize) -> Option<Self::Cell<'_>> {
         self.view.cell(offset)
+    }
+
+    fn with_segments<T>(&self, publish: impl FnOnce(&[&[C]], usize) -> T) -> Option<T> {
+        self.view.with_segments(publish)
     }
 }
 
@@ -227,6 +269,7 @@ impl<B: SegmentedBackend, const N: usize, const S: usize> Store<B, N, S> {
     pub fn try_new(fixed: [u32; N], width: usize, initial: &[&[u32]]) -> Result<Self, InitError> {
         if width == 0
             || S == 0
+            || (B::NEEDS_PINNED_SEGMENTS && S > MAX_PINNED_SEGMENTS)
             || core::alloc::Layout::array::<B::Cell>(width).is_err()
             || initial.len() > u32::MAX as usize
             || initial.len() > S
@@ -337,6 +380,51 @@ mod tests {
     use super::*;
     use stm_backends::GlobalLock;
     use stm_spi::Backend;
+
+    #[test]
+    fn pinned_slices_cover_only_published_segments() {
+        for n in [0, 1, 4, 5, 32, 33] {
+            let data = [&[1, 2][..]; 33];
+            let db = Store::<GlobalLock, 1, 33>::try_new([0], 2, &data[..n]).unwrap();
+            let guard = db.table.acquire(false).unwrap();
+            assert_eq!(
+                guard.with_segments(|pages, width| {
+                    assert_eq!((pages.len(), width), (n, 2));
+                    for (i, page) in pages.iter().enumerate() {
+                        for (j, cell) in page.iter().enumerate() {
+                            assert!(core::ptr::eq(cell, &*guard.cell(i * width + j).unwrap()));
+                        }
+                    }
+                    n
+                }),
+                Some(n)
+            );
+            drop(guard);
+            assert!(db.table.acquire(true).is_ok());
+        }
+    }
+
+    #[test]
+    fn publication_stack_follows_the_live_prefix_and_is_bounded_at_setup() {
+        use stm_backends::Growing;
+        type Dynamic = Growing<crate::logs::Blocks>;
+        let initial = [&[1][..]; 33];
+        let db = Store::<GlobalLock, 1, 131072>::try_new([0], 1, &initial).unwrap();
+        let guard: Guard<'_, _> = db.table.acquire(false).unwrap();
+        assert_eq!(guard.with_segments(|s, _| s.len()), Some(33));
+        assert!(matches!(
+            Store::<Dynamic, 1, { MAX_PINNED_SEGMENTS + 1 }>::try_new([0], 1, &[]),
+            Err(InitError::InvalidShape)
+        ));
+        let db = Store::<Dynamic, 1, MAX_PINNED_SEGMENTS>::try_new([0], 1, &initial).unwrap();
+        assert_eq!(
+            db.table
+                .acquire(false)
+                .unwrap()
+                .with_segments(|s, _| s.len()),
+            Some(33)
+        );
+    }
 
     #[test]
     fn a_poisoned_table_stops_both_entry_paths() {

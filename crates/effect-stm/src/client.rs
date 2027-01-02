@@ -27,6 +27,7 @@ pub enum SetupError {
     Initial(Failure),
     Init(InitError),
     BudgetOverflow,
+    Logs(crate::spi::LogGrowthError),
     Manager(Error),
     #[cfg(feature = "std")]
     Wait(crate::WaitInitError),
@@ -41,6 +42,7 @@ impl fmt::Display for SetupError {
         match self {
             Self::Initial(e) => write!(f, "invalid initial state: {e}"),
             Self::Init(e) => write!(f, "could not initialize segmented storage: {e:?}"),
+            Self::Logs(error) => error.fmt(f),
             Self::BudgetOverflow => f.write_str("store byte budget overflow"),
             Self::Manager(e) => write!(f, "could not initialize the growth manager: {e}"),
             #[cfg(feature = "std")]
@@ -63,6 +65,7 @@ impl core::error::Error for SetupError {}
 pub enum ExecutionError<F = Infallible> {
     /// Input validation or direct transaction failure.
     Transaction(Failure),
+    Logs(crate::spi::LogSide, crate::spi::LogGrowthError),
     /// The issuer exhausted the growth resubmission budget.
     GrowthLimit,
     /// Management failed after the user attempt had been rolled back.
@@ -82,6 +85,7 @@ pub enum ExecutionError<F = Infallible> {
 impl<F: fmt::Debug> fmt::Display for ExecutionError<F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Logs(side, error) => write!(f, "{side:?} log: {error}"),
             Self::Transaction(e) => e.fmt(f),
             Self::GrowthLimit => f.write_str("growth resubmission limit reached"),
             Self::Growth(e) => write!(f, "growth failed: {e:?}"),

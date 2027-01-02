@@ -51,6 +51,11 @@ impl Store for &Db {
         Some(0)
     }
 
+    fn can_execute(cx: &Self::Context, op: Op) -> bool {
+        assert_eq!(cx.last(), Some(&(Op::Retry, policy(7))));
+        !matches!(op, Op::Retry | Op::CloseOnRetry)
+    }
+
     fn run(&self, cx: &mut Self::Context, op: Op, policy: Policy) -> Report<u32> {
         cx.push((op, policy));
         let (result, conflicts) = match op {
@@ -113,6 +118,80 @@ fn builder(db: &Db) -> RuntimeBuilder<&Db> {
         .delegation(MultiKeyDelegation)
         .max_delegates(2)
         .max_attempts(8)
+}
+
+#[test]
+fn handback_keeps_the_member_role_and_retries_only_on_the_issuer() {
+    let db = Db(4);
+    let runtime = builder(&db).build().unwrap();
+    let mut leader = runtime.worker().unwrap();
+    let mut member = runtime.worker().unwrap();
+    for worker in [&mut leader, &mut member] {
+        for _ in 0..32 {
+            assert_eq!(worker.run(Call(&db, Op::Exhaust)), Err(LIMIT));
+        }
+    }
+    for (op, expected, attempts) in [
+        (Op::Retry, Ok(43), 2),
+        (Op::CloseOnRetry, Err(Error::WouldBlock), 1),
+    ] {
+        leader.context_mut().clear();
+        member.context_mut().clear();
+        std::thread::scope(|scope| {
+            let job = scope.spawn(|| {
+                handoff::hold_for_member();
+                leader.run_report(Call(&db, Op::Retry)).unwrap()
+            });
+            handoff::wait_for(&runtime.group.lanes[0].0, 1);
+            let (reply, role) = member.run_report(Call(&db, op)).unwrap();
+            assert!(matches!(role, Role::Member(_)));
+            assert_eq!(
+                (reply.result, reply.attempts, reply.conflicts),
+                (expected, attempts, 1)
+            );
+            let (own, role) = job.join().unwrap();
+            assert!(matches!(role, Role::Leader(_)));
+            assert_eq!((own.result, own.attempts, own.conflicts), (Ok(43), 2, 1));
+        });
+        assert!(!leader.last_not_started());
+        assert!(member.last_not_started());
+        assert_eq!(
+            leader.context,
+            [(Op::Retry, policy(1)), (Op::Retry, policy(7))]
+        );
+        assert_eq!(member.context, [(op, policy(1)), (op, policy(7))]);
+        assert_eq!(member.run(Call(&db, Op::Read)), Ok(10));
+        assert!(!member.last_not_started());
+    }
+}
+
+#[test]
+fn capacity_filter_preserves_history_and_the_direct_attempt_budget() {
+    let db = Db(4);
+    let runtime = builder(&db).build().unwrap();
+    let mut worker = runtime.worker().unwrap();
+    let packet = Call(&db, Op::Exhaust).prepare(&&db).unwrap();
+    for _ in 0..32 {
+        assert!(!worker.delegation_enabled());
+        let (report, role) = worker.issue_prepared(packet, false);
+        assert_eq!((report.result, role), (Err(LIMIT), Role::Solo));
+    }
+    assert!(worker.delegation_enabled());
+    worker.context_mut().clear();
+    let packet = Call(&db, Op::Retry).prepare(&&db).unwrap();
+    for (allow, expected) in [(false, (1, 0)), (true, (2, 1))] {
+        let (report, role) = worker.issue_prepared(packet, allow);
+        assert_eq!((report.result, role), (Ok(42), Role::Solo));
+        assert_eq!((report.attempts, report.conflicts), expected);
+    }
+    assert_eq!(
+        *worker.context_mut(),
+        [
+            (Op::Retry, policy(8)),
+            (Op::Retry, policy(1)),
+            (Op::Retry, policy(7))
+        ]
+    );
 }
 
 #[test]

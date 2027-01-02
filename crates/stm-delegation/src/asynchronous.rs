@@ -7,7 +7,7 @@ use crate::{
 use core::{fmt, future::poll_fn, task::Poll};
 use stm::{
     Notify, Policy, WaitError, WaitInitError, WaitPolicy, WaitReport, WaitStats,
-    dispatch::{AsyncCall, AsyncStore, AsyncWaitStore, GrowableError, Prepared},
+    dispatch::{AsyncCall, AsyncStore, AsyncWaitStore, Domain, GrowableError, Prepared},
     retry::{Access, Request, RetryWait},
     segmented::{AsyncGrowthStore, GrowthPolicy},
     spi::WakerPort,
@@ -197,6 +197,7 @@ impl<S: AsyncStore, P: WakerPort<Q>, const Q: usize, D: Delegation> AsyncRuntime
             engine: &self.engine,
             id,
             registered: id.is_some(),
+            last_not_started: false,
             context,
             selector: AdaptiveParticipation.selector(),
         })
@@ -216,6 +217,7 @@ pub struct AsyncWorker<
     engine: &'a Engine<S, D, P, Q>,
     id: Option<usize>,
     registered: bool,
+    last_not_started: bool,
     context: S::Context,
     selector: Selector,
 }
@@ -281,18 +283,60 @@ impl<'a, S: AsyncStore, P: WakerPort<Q>, const Q: usize, D: Delegation>
         &mut self,
         packet: Prepared<S::Request>,
     ) -> Result<Request<RunReport<C::Output, S::Failure>>, AsyncError> {
+        let request = self.issue_prepared(packet, true).await?;
+        let (report, role) = request.report;
+        Ok(Request {
+            report: (report.map(C::decode), role),
+            retry: request.retry,
+        })
+    }
+
+    /// Bind owned packets once for all submissions on this domain.
+    #[doc(hidden)]
+    pub fn domain(&self) -> &'a Domain<S> {
+        self.engine.domain()
+    }
+
+    /// Stop before any further submission after a peer unwinds.
+    #[doc(hidden)]
+    pub fn poisoned(&self) -> bool {
+        self.engine.failed()
+    }
+
+    /// Access the issuer's scratch between submissions.
+    #[doc(hidden)]
+    pub fn context_mut(&mut self) -> &mut S::Context {
+        &mut self.context
+    }
+
+    /// Whether the last submission was handed back before any peer attempt.
+    #[doc(hidden)]
+    pub fn last_not_started(&self) -> bool {
+        self.last_not_started
+    }
+
+    /// Submit a packet prepared for this domain. A capacity restriction can
+    /// disable delegation without bypassing the issuer's participation history.
+    #[doc(hidden)]
+    pub async fn issue_prepared(
+        &mut self,
+        packet: Prepared<S::Request>,
+        allow_delegation: bool,
+    ) -> Result<Request<RunReport<S::Reply, S::Failure>>, AsyncError> {
+        self.last_not_started = false;
         // A dropped member left its old ID with the in-flight request.
         if self.registered && self.id.is_none() {
             self.id = self.engine.register().map_err(|_| AsyncError::Poisoned)?;
         }
-        let participate = self.delegation_enabled();
-        let (request, role) = self
+        let participate = allow_delegation && self.delegation_enabled();
+        let (request, role, not_started) = self
             .engine
             .issue(&mut self.id, &mut self.context, packet, participate)
             .await?;
+        self.last_not_started = not_started;
         self.selector.observe(&request.report, role);
         Ok(Request {
-            report: (request.report.map(C::decode), role),
+            report: (request.report, role),
             retry: request.retry,
         })
     }

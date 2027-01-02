@@ -33,8 +33,12 @@ fn wait_until(ready: impl Fn() -> bool) {
     }
 }
 
-fn wait_for(lane: &AtomicU64, expected: usize) {
+pub(super) fn wait_for(lane: &AtomicU64, expected: usize) {
     wait_until(|| BatchLayout::Bits8.batch(lane.load(SeqCst)).count() >= expected);
+}
+
+pub(super) fn hold_for_member() {
+    HOLD.set(Some(Hold::Member));
 }
 
 pub(crate) fn after_election(lane: &AtomicU64) {

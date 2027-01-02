@@ -558,6 +558,10 @@ pub trait Managed: Storage {
 }
 impl<B: Backend, const R: usize, const W: usize> Context<B, R, W> {
     #[doc(hidden)]
+    pub fn scratch_ref(&self) -> &B::Scratch<R, W> {
+        &self.0
+    }
+    #[doc(hidden)]
     pub fn scratch(&mut self) -> &mut B::Scratch<R, W> {
         &mut self.0
     }

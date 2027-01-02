@@ -81,6 +81,28 @@ extern crate std;
 pub mod client;
 
 pub use stm::*;
+
+#[cfg(all(feature = "alloc", feature = "ss-stm", feature = "version64"))]
+pub mod logs;
+#[cfg(all(feature = "alloc", feature = "ss-stm", feature = "version64"))]
+pub use logs::{
+    GrowingGroupedSsStm, GrowingSsStm, LogDelegation, LogGrowthError, LogLimits, LogReport,
+    LogSide, LogStats, LogUsage,
+};
+
+#[cfg(all(feature = "alloc", feature = "ss-stm", feature = "version64"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __with_growing_logs {
+    ($($item:item)*) => {$($item)*};
+}
+#[cfg(not(all(feature = "alloc", feature = "ss-stm", feature = "version64")))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __with_growing_logs {
+    ($($item:tt)*) => {};
+}
+
 #[cfg(feature = "alloc")]
 pub use stm_alloc as alloc;
 #[cfg(feature = "delegation")]

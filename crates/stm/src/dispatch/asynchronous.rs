@@ -52,6 +52,12 @@ pub trait AsyncStore: Sync + Sized {
     fn key_count(&self) -> usize;
     fn context(&self) -> Self::Context;
     fn conflict_slot(cx: &Self::Context) -> Option<usize>;
+    /// Check the leader's scratch before starting a peer's first attempt.
+    /// Refusal returns execution to the issuer, which checks admission
+    /// again through `request`. Never start an attempt during this check.
+    fn can_execute(_cx: &Self::Context, _request: Self::Request) -> bool {
+        true
+    }
     /// Check domain identity and admission before the first attempt.
     /// Only explicit condition waits on a waiting store carry dependencies.
     fn request(

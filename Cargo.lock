@@ -359,6 +359,7 @@ name = "stm-bench"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "effect-stm",
  "nix",
  "quote",
  "rustix",

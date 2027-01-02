@@ -46,6 +46,7 @@ fn main() -> Result<(), Failure> {
 | 初期値を実行時に渡す | [`with_initial` と `Initial`](../../docs/shared.md#送金と実行時初期化) |
 | 試行回数や命令予算を制限する | [`db.worker_with(policy)`](../../docs/shared.md#試行上限の変更と実行結果の確認) |
 | 試行回数や競合理由を調べる | [`bind` と `run` の返すレポート](../../docs/shared.md#試行上限の変更と実行結果の確認) |
+| ワーカーごとに読取・書込ログを拡張する | [`builder().log_growth::<R, W>(limits)`](../../docs/ss_growing_logs.md) |
 | コンテナを動的に拡げる | [`#[growable]` と `new()`](../../docs/shared.md#ホストでの拡張と回復) |
 | 条件の成立を待つ | [`builder().waiters(n).build()` と `worker.wait()` または `worker.wait_async()`](../../docs/retry.md) |
 | 競合時に要求を委譲する | [`builder().delegation(n).build()`](../../docs/async_delegation.md) |

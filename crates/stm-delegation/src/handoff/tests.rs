@@ -32,6 +32,9 @@ struct Script {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Input {
+    Direct,
+    Handback,
+    Closed,
     Leader,
     Update,
     Condition,
@@ -55,9 +58,30 @@ impl AsyncStore for Script {
         None
     }
 
+    fn can_execute(cx: &u32, request: Input) -> bool {
+        assert_eq!(*cx, 2);
+        !matches!(request, Input::Handback | Input::Closed)
+    }
+
     fn request(domain: &Domain<Self>, cx: &mut u32, request: Input, policy: Policy) -> Reply<Self> {
         let script = domain.store();
         *cx += 1;
+        if request == Input::Direct {
+            assert_eq!(
+                policy,
+                Policy::max_attempts(3).unwrap().with_instruction_budget(71)
+            );
+            return Request {
+                report: Report {
+                    result: Err(Error::RetryLimit {
+                        last: ConflictReason::Begin,
+                    }),
+                    attempts: 3,
+                    conflicts: 3,
+                },
+                retry: None,
+            };
+        }
         let first = *cx == 1;
         let limit = if first { 1 } else { 2 };
         assert_eq!(
@@ -75,13 +99,20 @@ impl AsyncStore for Script {
             script.resume.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
             Ok(42)
         } else {
-            assert_eq!(*cx, 3, "the leader must use its own scratch");
+            if matches!(request, Input::Handback | Input::Closed) {
+                assert_eq!(*cx, 2, "only the issuer can resume this call");
+                if request == Input::Closed {
+                    return stm::dispatch::rejected(Error::WouldBlock);
+                }
+            } else {
+                assert_eq!(*cx, 3, "the leader must use its own scratch");
+            }
             script.executed.fetch_add(1, SeqCst);
             match request {
                 Input::Condition => Err(Error::WouldBlock),
-                Input::Update => Ok(99),
+                Input::Update | Input::Handback => Ok(99),
                 Input::Panic => panic!("test unwind during delegation"),
-                Input::Leader => unreachable!(),
+                Input::Leader | Input::Direct | Input::Closed => unreachable!(),
             }
         };
         Request {
@@ -166,6 +197,7 @@ enum Timing {
     Replace,
     DropBefore,
     DropAfter,
+    PoisonAfter,
 }
 
 fn handoff(input: Input, timing: Timing) {
@@ -191,10 +223,12 @@ fn handoff(input: Input, timing: Timing) {
     let mut scratch = 0;
     thread::scope(|scope| {
         let job = scope.spawn(|| {
+            #[cfg(feature = "wait-timing")]
+            AsyncTimings::begin();
             let mut cx = 0;
             let packet = Prepared::new(Input::Leader, 1, &[0]);
             let future = engine.issue(&mut leader, &mut cx, packet, true);
-            let Poll::Ready(Ok((own, Role::Leader(turns)))) =
+            let Poll::Ready(Ok((own, Role::Leader(turns), false))) =
                 poll(core::pin::pin!(future), &Arc::default())
             else {
                 panic!("the leader must complete in one poll")
@@ -202,6 +236,11 @@ fn handoff(input: Input, timing: Timing) {
             assert_eq!(own.report.result, Ok(42));
             assert_eq!((own.report.attempts, own.report.conflicts), (3, 2));
             assert!(turns.batches().next().unwrap().ids().eq([0, 1]));
+            #[cfg(feature = "wait-timing")]
+            {
+                let t = AsyncTimings::finish().unwrap();
+                assert_eq!((t.leaders, t.replies, t.reply_wait_ns), (1, 0, 0));
+            }
         });
         open.recv_timeout(TIMEOUT).unwrap();
         // The member can only reach the leader via its secondary key.
@@ -235,15 +274,28 @@ fn handoff(input: Input, timing: Timing) {
                 drop(future);
                 return;
             }
+            if timing == Timing::PoisonAfter {
+                engine.failed.store(true, SeqCst);
+            }
             poll(future.as_mut(), &latest)
         };
-        if input == Input::Panic {
+        if input == Input::Panic || timing == Timing::PoisonAfter {
             assert!(matches!(result, Poll::Ready(Err(AsyncError::Poisoned))));
         } else {
-            let Poll::Ready(Ok((reply, Role::Member(prefix)))) = result else {
+            let Poll::Ready(Ok((reply, Role::Member(prefix), not_started))) = result else {
                 panic!("missing reply")
             };
             assert!(prefix.ids().eq([0, 1]));
+            assert_eq!(
+                not_started,
+                matches!(input, Input::Handback | Input::Closed)
+            );
+            if input == Input::Closed {
+                assert_eq!((reply.report.attempts, reply.report.conflicts), (1, 1));
+                assert_eq!(reply.report.result, Err(Error::WouldBlock));
+                assert_eq!(reply.retry, None);
+                return;
+            }
             assert_eq!((reply.report.attempts, reply.report.conflicts), (3, 2));
             if input == Input::Condition {
                 assert_eq!(reply.report.result, Err(Error::WouldBlock));
@@ -254,12 +306,15 @@ fn handoff(input: Input, timing: Timing) {
             }
         }
     });
-    assert_eq!(scratch, 1);
-    assert_eq!(engine.store().executed.load(SeqCst), 1);
+    let returned = matches!(input, Input::Handback | Input::Closed);
+    let resumed = returned && matches!(timing, Timing::Early | Timing::Replace);
+    assert_eq!(scratch, 1 + u32::from(resumed));
+    let executed = !returned || (resumed && input != Input::Closed);
+    assert_eq!(engine.store().executed.load(SeqCst), u64::from(executed));
     assert!(engine.replies.port().target.lock().unwrap().is_none());
     assert_eq!(engine.replies.block(0).allocated.load(SeqCst), 0);
-    if input == Input::Panic {
-        assert!(engine.store().poisoned.load(SeqCst));
+    if engine.failed() {
+        assert_eq!(engine.store().poisoned.load(SeqCst), input == Input::Panic);
         assert_eq!(engine.register(), Err(WorkerError::Poisoned));
     } else {
         assert_eq!(engine.lanes[0].0.load(SeqCst), 0);
@@ -276,8 +331,74 @@ fn handoff(input: Input, timing: Timing) {
 }
 
 #[test]
+fn prepared_packet_can_opt_out_without_losing_issuer_history() {
+    let store = Script {
+        elected: channel().0,
+        resume: Mutex::new(channel().1),
+        executed: AtomicU64::new(0),
+        poisoned: AtomicBool::new(false),
+    };
+    let port = Port {
+        storage: WaitStorage::new(),
+        target: Mutex::new(None),
+        early: None,
+        wake_sent: channel().0,
+        wait_for_wake: Mutex::new(channel().1),
+    };
+    let runtime = crate::AsyncRuntime::builder(store)
+        .max_delegates(2)
+        .max_attempts(3)
+        .instruction_budget(71)
+        .reply_port(port)
+        .build()
+        .unwrap();
+    let mut worker = runtime.worker().unwrap();
+    assert!(core::ptr::eq(worker.domain().store(), runtime.store()));
+    let packet = Prepared::new(Input::Direct, 1, &[0]);
+    for i in 0..33 {
+        assert_eq!(worker.delegation_enabled(), i == 32);
+        let future = worker.issue_prepared(packet, false);
+        let Poll::Ready(Ok(request)) = poll(core::pin::pin!(future), &Arc::default()) else {
+            panic!("a direct packet must complete in one poll")
+        };
+        let (report, role) = request.report;
+        assert_eq!(
+            (report.attempts, report.conflicts, role),
+            (3, 3, Role::Solo)
+        );
+    }
+    assert_eq!(*worker.context_mut(), 33);
+}
+
+#[test]
+fn only_live_members_resume_after_a_handback_and_recheck_admission() {
+    for timing in [
+        Timing::Early,
+        Timing::Replace,
+        Timing::DropBefore,
+        Timing::DropAfter,
+        Timing::PoisonAfter,
+    ] {
+        handoff(Input::Handback, timing);
+    }
+    handoff(Input::Closed, Timing::Replace);
+}
+
+#[test]
 fn reply_before_waker_is_consumed_in_the_first_poll() {
     handoff(Input::Update, Timing::Early);
+}
+
+#[cfg(feature = "wait-timing")]
+#[test]
+fn timing_counts_only_consumed_replies_on_this_thread() {
+    AsyncTimings::begin();
+    handoff(Input::Update, Timing::Early);
+    handoff(Input::Handback, Timing::Replace);
+    handoff(Input::Update, Timing::DropAfter);
+    let t = AsyncTimings::finish().unwrap();
+    assert_eq!((t.replies, t.leaders, t.leader_ns), (2, 0, 0));
+    assert!(AsyncTimings::finish().is_none());
 }
 
 #[test]
@@ -369,14 +490,14 @@ fn bounded_detach_and_reuse_histories() {
             }
         };
         let reply = |value| {
-            Message::Reply(Request {
+            Message::Reply(Delivery::Completed(Request {
                 report: Report {
                     result: Ok(value),
                     attempts: 2,
                     conflicts: 1,
                 },
                 retry: None,
-            })
+            }))
         };
         let mut old = Some(register());
         slot.put(Message::Pending(Input::Update));
@@ -406,7 +527,10 @@ fn bounded_detach_and_reuse_histories() {
         assert!(slot.take_request() == Input::Condition);
         slot.put(reply(42));
         assert!(!engine.finish_side(1));
-        assert_eq!(slot.take_reply().report.result, Ok(42));
+        let Delivery::Completed(reply) = slot.take_reply() else {
+            panic!("missing reply")
+        };
+        assert_eq!(reply.report.result, Ok(42));
         next.as_mut().unwrap().consumed = true;
         drop(next);
         engine.release(1);

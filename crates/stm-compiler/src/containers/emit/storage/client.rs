@@ -165,6 +165,50 @@ pub(super) fn emit(
             #rt::AttemptLog + #rt::BranchWrites
     };
     let mut variants = TokenStream::new();
+    let mut logs = TokenStream::new();
+    let log_budget = grow.then(|| {
+        quote! {
+            pub fn memory_budget(mut self, bytes: __p::u64) -> Self {
+                self.base.budget = #rt::__core::option::Option::Some(bytes);
+                self
+            }
+        }
+    });
+    let log_select = grouped.map(|backend| quote! {
+        #rt::__with_version_groups! {
+            impl<const __W: __p::bool, const __D: __p::bool, __B, const R: __p::usize, const W: __p::usize> __LogOptions<__W, __D, __B, R, W> {
+                pub fn version_groups(self) -> __LogOptions<__W, __D, <#backend as #rt::logs::Select>::Dynamic, R, W> {
+                    __LogOptions { base: self.base.version_groups().__dynamic(), limits: self.limits, mode: self.mode }
+                }
+            }
+        }
+    });
+    let log_services = std.then(|| {
+        quote! {
+            pub fn delegation(self, n: __p::usize) -> __LogOptions<__W, true, __B, R, W> {
+                __LogOptions { base: self.base.delegation(n), limits: self.limits, mode: self.mode }
+            }
+            pub fn waiters(self, n: __p::usize) -> __LogOptions<true, __D, __B, R, W> {
+                __LogOptions { base: self.base.waiters(n), limits: self.limits, mode: self.mode }
+            }
+        }
+    });
+    let max_k = m
+        .transactions
+        .iter()
+        .map(|tx| tx.bounds.ticks)
+        .max()
+        .unwrap_or(0);
+    let fixed_worker = (!grow).then(|| quote! {
+        impl<B: #rt::client::WorkerBackend + #rt::spi::GrowingBackend> Stm<B> {
+            pub fn worker_with_log_growth<const R: __p::usize, const W: __p::usize>(&self, limits: #rt::LogLimits)
+                -> __r<__dispatch::LogWorker<'_, Self, R, W>, __client::SetupError>
+                where for<'t> <__Storage<B> as __c::Storage>::Tx<'t, R, W>: #rt::AttemptLog + #rt::BranchWrites
+            {
+                #rt::logs::Worker::direct(self, limits).map(__dispatch::LogWorker)
+            }
+        }
+    });
     for (wait, delegate) in [(false, false), (true, false), (false, true), (true, true)] {
         if !std && (wait || delegate) {
             continue;
@@ -175,7 +219,8 @@ pub(super) fn emit(
             delegate,
         };
         let db = variant.database();
-        let attach = wait.then(|| {
+        let attach = |settings: TokenStream| {
+            wait.then(|| {
             // Match WaitRegistry::try_with_cells. Segmented stores broadcast.
             let buckets = if grow {
                 quote!(0)
@@ -183,23 +228,18 @@ pub(super) fn emit(
                 quote!(#rt::__core::cmp::min(FIXED_CELLS, #rt::retry::MAX_BUCKETS).next_power_of_two())
             };
             quote! {
-                let db = db.try_with_waiters(__HostWait::with_reader_budget(self.waiters, #buckets)?)?;
+                let db = db.try_with_waiters(__HostWait::with_reader_budget(#settings.waiters, #buckets)?)?;
             }
-        });
+        })
+        };
         let (output, finish) = if delegate {
             let owner = variant.owner();
-            let max_k = m
-                .transactions
-                .iter()
-                .map(|tx| tx.bounds.ticks)
-                .max()
-                .unwrap_or(0);
             (
                 quote!(#owner<__B>),
                 quote!(#owner(__client::delegate::runtime(db, self.delegates, #max_k)?)),
             )
         } else {
-            (db, quote!(db))
+            (db.clone(), quote!(db))
         };
         let (required, initial) = if complete {
             (
@@ -209,6 +249,27 @@ pub(super) fn emit(
         } else {
             (Some(quote!(initial: Initial,)), quote!(initial))
         };
+        let delegates = if delegate {
+            quote!(#rt::__core::option::Option::Some(self.base.delegates))
+        } else {
+            quote!(#rt::__core::option::Option::None)
+        };
+        let log_attach = attach(quote!(self.base));
+        let attach = attach(quote!(self));
+        logs.extend(quote! {
+            impl<__B: __client::WorkerBackend + #rt::spi::GrowingBackend, const R: __p::usize, const W: __p::usize> __LogOptions<#wait, #delegate, __B, R, W>
+                where for<'t> <__Storage<__B> as __c::Storage>::Tx<'t, R, W>: #rt::AttemptLog + #rt::BranchWrites
+            {
+                pub fn build #generic(self, #required #table) -> __r<__dispatch::LogOwner<#db, R, W>, __client::SetupError> {
+                    self.with_initial(#initial, #pass)
+                }
+                pub fn with_initial #generic(self, initial: Initial, #table) -> __r<__dispatch::LogOwner<#db, R, W>, __client::SetupError> {
+                    let db = self.base.__create(initial, #pass)?;
+                    #log_attach
+                    #rt::logs::Owner::new(db, self.limits, self.mode, #delegates, #max_k).map(__dispatch::LogOwner)
+                }
+            }
+        });
         variants.extend(quote! {
             impl<__B: __client::WorkerBackend> __Options<#wait, #delegate, __B> #bounds {
                 pub fn build #generic (self, #required #table)
@@ -258,6 +319,36 @@ pub(super) fn emit(
             }
         }
         #variants
+        #rt::__with_growing_logs! {
+            #fixed_worker
+            #[must_use]
+            pub struct __LogOptions<const __W: __p::bool, const __D: __p::bool, __B, const R: __p::usize, const W: __p::usize> {
+                base: __Options<__W, __D, __B>,
+                limits: #rt::LogLimits,
+                mode: #rt::LogDelegation,
+            }
+            impl<const __W: __p::bool, const __D: __p::bool, __B: #rt::logs::Select> __Options<__W, __D, __B> {
+                fn __dynamic(self) -> __Options<__W, __D, __B::Dynamic> {
+                    __Options { #marker #copy_budget #copy_capacities }
+                }
+                pub fn log_growth<const R: __p::usize, const W: __p::usize>(self, limits: #rt::LogLimits) -> __LogOptions<__W, __D, __B::Dynamic, R, W> {
+                    __LogOptions { base: self.__dynamic(), limits, mode: #rt::LogDelegation::CommonCapacity }
+                }
+            }
+            impl<const __W: __p::bool, const __D: __p::bool, __B: __client::WorkerBackend, const R: __p::usize, const W: __p::usize> __LogOptions<__W, __D, __B, R, W> {
+                pub fn without_version_groups(self) -> __LogOptions<__W, __D, #rt::GrowingSsStm, R, W> {
+                    __LogOptions { base: self.base.without_version_groups().__dynamic(), limits: self.limits, mode: self.mode }
+                }
+                pub fn log_delegation(mut self, mode: #rt::LogDelegation) -> Self {
+                    self.mode = mode;
+                    self
+                }
+                #log_budget
+                #log_services
+            }
+            #log_select
+            #logs
+        }
     }
 }
 
