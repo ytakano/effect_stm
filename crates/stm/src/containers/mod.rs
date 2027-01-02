@@ -9,6 +9,7 @@ mod codec;
 pub use codec::{Codec, FixedStr, SymbolId, Symbols};
 mod linear;
 mod local;
+mod node_pool;
 mod recovery;
 mod tree;
 pub use linear::{Deque, List, Ring};
@@ -16,6 +17,8 @@ pub use linear::{Deque, List, Ring};
 pub use local::{
     LocalArray, LocalBitSet, LocalQueue, LocalVec, TypedLocalArray, TypedLocalQueue, TypedLocalVec,
 };
+#[doc(hidden)]
+pub use node_pool::NodePool;
 pub use recovery::{Image, Sequence, entries, sequence};
 pub use tree::Tree;
 
@@ -26,6 +29,8 @@ pub enum Failure {
     Limit,
     Missing,
     PoolExhausted,
+    /// A shared root or a live node still points to the node being freed.
+    StillReferenced,
     Invalid,
     Poisoned,
     Stm(Fault),
