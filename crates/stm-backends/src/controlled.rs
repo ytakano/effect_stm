@@ -113,6 +113,7 @@ impl<C: LocalControl, B: Controllable<C> + Rebase> Rebase for Controlled<B, C> {
     feature = "dctl-bounded",
     feature = "dcotl-bounded",
     feature = "global-try",
+    feature = "2plsf-bounded",
     feature = "multiverse-bounded"
 ))]
 mod region {
@@ -159,6 +160,7 @@ mod region {
     feature = "dctl-bounded",
     feature = "dcotl-bounded",
     feature = "global-try",
+    feature = "2plsf-bounded",
     feature = "multiverse-bounded"
 ))]
 pub use region::{Held, Region};
@@ -172,6 +174,7 @@ pub use region::{Held, Region};
         feature = "dctl-bounded",
         feature = "dcotl-bounded",
         feature = "global-try",
+        feature = "2plsf-bounded",
         feature = "multiverse-bounded"
     )
 ))]

@@ -4,6 +4,7 @@
 //! leave. Priority affects waiting only, never authority to access a value.
 
 use super::version::{self, AtomicVersion, Version};
+use crate::controlled::{Controllable, Held, Region};
 use crate::layout::{Destinations, Layout, Segments};
 use crate::{
     atomic::{self, Native, Observer},
@@ -26,7 +27,13 @@ pub type TwoPlsf = Bounded<Native, ()>;
 /// revalidation is needed. Fetch-or and fetch-and are not CAS operations.
 pub type TwoPlsfWithCounters = Bounded<Native, Counts>;
 
-pub struct Bounded<H, D>(PhantomData<(H, D)>);
+/// Fixed-store variant that aborts on the first conflicting claim.
+/// It never issues a priority or polls a peer. Admission is unchanged.
+/// Only this variant supports local execution control.
+pub type TwoPlsfNoWait = Bounded<Native, (), false>;
+pub type TwoPlsfNoWaitWithCounters = Bounded<Native, Counts, false>;
+
+pub struct Bounded<H, D, const WAIT: bool = true>(PhantomData<(H, D)>);
 
 // Both lock fields lie within the endpoints checked for private placement.
 #[repr(C)]
@@ -43,7 +50,7 @@ pub struct Store<const N: usize> {
     announced: [AtomicVersion; SLOTS],
 }
 
-impl TwoPlsf {
+impl<const WAIT: bool> Bounded<Native, (), WAIT> {
     /// Byte offsets of the value and writer word bracketing the reader mask.
     pub fn cell_offsets<const N: usize>(slot: usize) -> Option<(usize, Option<usize>)> {
         (slot < N).then(|| {
@@ -61,7 +68,7 @@ pub struct Scratch<const R: usize, const W: usize, D> {
     counts: D,
 }
 
-struct Worker<'a, const N: usize, H> {
+struct Worker<'a, const N: usize, H, const WAIT: bool> {
     store: &'a Store<N>,
     bit: u32,
     priority: Version,
@@ -76,22 +83,30 @@ pub struct Tx<
     H: Observer,
     D,
     L: Layout<Cell> = (),
+    G: Region = (),
+    const WAIT: bool = true,
 > {
+    control: G,
     layout: L,
-    worker: Worker<'a, N, H>,
+    worker: Worker<'a, N, H, WAIT>,
     scratch: &'a mut Scratch<R, W, D>,
     acquired: usize,
 }
 
-impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
-    const ID: &'static str = backend_id!("2plsf-bounded", Version, D::ENABLED);
+impl<H: Observer, D: Diagnostics, const WAIT: bool> Backend for Bounded<H, D, WAIT> {
+    const ID: &'static str = if WAIT {
+        backend_id!("2plsf-bounded", Version, D::ENABLED)
+    } else {
+        backend_id!("2plsf-no-wait", Version, D::ENABLED)
+    };
     type Store<const N: usize> = Store<N>;
     type Scratch<const R: usize, const W: usize> = Scratch<R, W, D>;
-    type Tx<'a, const N: usize, const R: usize, const W: usize> = Tx<'a, N, R, W, H, D>;
+    type Tx<'a, const N: usize, const R: usize, const W: usize> =
+        Tx<'a, N, R, W, H, D, (), (), WAIT>;
 
     fn init<const N: usize>(initial: [u32; N]) -> Store<N> {
         Store {
-            cells: initial.map(Self::init_cell),
+            cells: initial.map(TwoPlsf::init_cell),
             active: AtomicU32::new(0),
             clock: AtomicVersion::new(1),
             announced: [const { AtomicVersion::new(0) }; SLOTS],
@@ -99,7 +114,7 @@ impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
     }
 
     fn into_values<const N: usize>(store: Store<N>) -> [u32; N] {
-        store.cells.map(Self::into_value)
+        store.cells.map(TwoPlsf::into_value)
     }
 
     fn scratch<const R: usize, const W: usize>() -> Scratch<R, W, D> {
@@ -123,6 +138,20 @@ impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
     }
 }
 
+impl<C: stm_spi::LocalControl, H: Observer, D: Diagnostics> Controllable<C>
+    for Bounded<H, D, false>
+{
+    type ControlledTx<'a, const N: usize, const R: usize, const W: usize> =
+        Tx<'a, N, R, W, H, D, (), Held<C>, false>;
+
+    fn begin_controlled<'a, const N: usize, const R: usize, const W: usize>(
+        store: &'a Self::Store<N>,
+        scratch: &'a mut Self::Scratch<R, W>,
+    ) -> Result<Self::ControlledTx<'a, N, R, W>, Fault> {
+        Tx::begin(store, scratch, ())
+    }
+}
+
 impl<
     'a,
     const N: usize,
@@ -131,7 +160,9 @@ impl<
     H: Observer,
     D: Diagnostics,
     L: Layout<Cell>,
-> Tx<'a, N, R, W, H, D, L>
+    G: Region,
+    const WAIT: bool,
+> Tx<'a, N, R, W, H, D, L, G, WAIT>
 {
     fn begin(
         store: &'a Store<N>,
@@ -147,6 +178,7 @@ impl<
             scratch.counts.cas();
             if atomic::cas::<H>(&store.active, used, used | bit).is_ok() {
                 return Ok(Tx {
+                    control: G::default(),
                     layout,
                     worker: Worker {
                         store,
@@ -194,8 +226,10 @@ impl<H: Observer, D: Diagnostics> SegmentedBackend for Bounded<H, D> {
 }
 
 #[cfg(feature = "test-hooks")]
-impl<H: Observer, D: Diagnostics> crate::model::FixedFixture for Bounded<H, D> {
-    type Instrumented<T: Observer> = Bounded<T, D>;
+impl<H: Observer, D: Diagnostics, const WAIT: bool> crate::model::FixedFixture
+    for Bounded<H, D, WAIT>
+{
+    type Instrumented<T: Observer> = Bounded<T, D, WAIT>;
 
     fn near_boundary<const N: usize>(initial: [u32; N]) -> Store<N> {
         let store = Self::init(initial);
@@ -244,7 +278,7 @@ pub fn two_plsf_locked_prefix<const N: usize>(initial: [u32; N]) -> Store<N> {
     store
 }
 
-impl<H: Observer, D: Diagnostics> Rebase for Bounded<H, D> {
+impl<H: Observer, D: Diagnostics, const WAIT: bool> Rebase for Bounded<H, D, WAIT> {
     fn rebase<const N: usize>(store: &mut Store<N>) -> Result<(), RebaseError> {
         if atomic::load::<Native>(&store.active) != 0 {
             return Err(RebaseError::Registered);
@@ -254,7 +288,7 @@ impl<H: Observer, D: Diagnostics> Rebase for Bounded<H, D> {
                 return Err(RebaseError::Registered);
             }
         }
-        Self::check_segment(&store.cells, false)?;
+        TwoPlsf::check_segment(&store.cells, false)?;
         // An old priority cannot be compared with a reused one.
         version::reset(&store.clock, 1);
         Ok(())
@@ -281,7 +315,7 @@ impl<H: Observer, D: Diagnostics> SegmentedRebase for Bounded<H, D> {
     fn reset_segment(_: &mut [Cell]) {}
 }
 
-impl<const N: usize, H: Observer> Worker<'_, N, H> {
+impl<const N: usize, H: Observer, const WAIT: bool> Worker<'_, N, H, WAIT> {
     fn announcement(&self, bit: u32) -> &AtomicVersion {
         &self.store.announced[bit.trailing_zeros() as usize]
     }
@@ -336,16 +370,22 @@ impl<const N: usize, H: Observer> Worker<'_, N, H> {
 
     // This worker alone changes its bit. Looking it up separately keeps
     // the fetch-or result unused while preserving concurrent arrivals.
-    fn arrive(&self, cell: &Cell) -> bool {
+    fn arrive(&self, cell: &Cell, control: &mut impl Region) -> bool {
         if atomic::load::<H>(&cell.readers) & self.bit != 0 {
             return false;
         }
+        control.enter();
         atomic::set_bit::<H>(&cell.readers, self.bit);
         true
     }
 
-    fn read_lock(&mut self, cell: &Cell, counts: &mut impl Diagnostics) -> Result<bool, Fault> {
-        if !self.arrive(cell) {
+    fn read_lock(
+        &mut self,
+        cell: &Cell,
+        counts: &mut impl Diagnostics,
+        control: &mut impl Region,
+    ) -> Result<bool, Fault> {
+        if !self.arrive(cell, control) {
             // Repeated read. A newly announced writer must wait for us.
             return Ok(false);
         }
@@ -356,7 +396,7 @@ impl<const N: usize, H: Observer> Worker<'_, N, H> {
             if writer == 0 {
                 return Ok(true);
             }
-            if poll == POLLS {
+            if !WAIT || poll == POLLS {
                 break;
             }
             if let Err(error) = self.rank(reason, counts) {
@@ -383,6 +423,7 @@ impl<const N: usize, H: Observer> Worker<'_, N, H> {
                 counts.cas();
                 match atomic::cas::<H>(&cell.writer, 0, self.bit) {
                     Ok(_) => owned = true,
+                    Err(_) if !WAIT => return result,
                     Err(writer) => peers = writer,
                 }
             }
@@ -391,7 +432,7 @@ impl<const N: usize, H: Observer> Worker<'_, N, H> {
                 result = Ok(());
                 break;
             }
-            if poll == POLLS {
+            if !WAIT || poll == POLLS {
                 break;
             }
             if let Err(error) = self.rank(reason, counts) {
@@ -401,7 +442,7 @@ impl<const N: usize, H: Observer> Worker<'_, N, H> {
             if poll == 0 {
                 // A waiting writer is also visible in the reader mask.
                 // An upgrade keeps its original read right throughout.
-                waiting = self.arrive(cell);
+                waiting = self.arrive(cell, &mut ());
             }
             if self.older_peer(cell, peers, true, counts) {
                 break;
@@ -418,8 +459,16 @@ impl<const N: usize, H: Observer> Worker<'_, N, H> {
     }
 }
 
-impl<const N: usize, const R: usize, const W: usize, H: Observer, D, L: Layout<Cell>>
-    Tx<'_, N, R, W, H, D, L>
+impl<
+    const N: usize,
+    const R: usize,
+    const W: usize,
+    H: Observer,
+    D,
+    L: Layout<Cell>,
+    G: Region,
+    const WAIT: bool,
+> Tx<'_, N, R, W, H, D, L, G, WAIT>
 {
     fn release(&mut self) {
         let worker = &mut self.worker;
@@ -446,7 +495,7 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D, L: Layout<C
 
     fn leave(&mut self) {
         let worker = &mut self.worker;
-        if worker.priority != 0 {
+        if WAIT && worker.priority != 0 {
             version::store::<H>(worker.announcement(worker.bit), 0);
         }
         // All provisional claims have already been removed locally.
@@ -462,7 +511,12 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D, L: Layout<C
     {
         let Scratch { log, counts } = &mut *self.scratch;
         let store = self.worker.store;
-        for (slot, _) in log.sorted_write_metadata() {
+        let writing = !log.writes().is_empty();
+        let writes = log.sorted_write_metadata();
+        if writing {
+            self.control.enter();
+        }
+        for (slot, _) in writes {
             if L::SEGMENTED {
                 let cell = self.layout.get(&store.cells, slot)?;
                 self.worker.write_lock(&cell, counts)?;
@@ -503,8 +557,16 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D, L: Layout<C
     }
 }
 
-impl<const N: usize, const R: usize, const W: usize, H: Observer, D, L: Layout<Cell>> Drop
-    for Tx<'_, N, R, W, H, D, L>
+impl<
+    const N: usize,
+    const R: usize,
+    const W: usize,
+    H: Observer,
+    D,
+    L: Layout<Cell>,
+    G: Region,
+    const WAIT: bool,
+> Drop for Tx<'_, N, R, W, H, D, L, G, WAIT>
 {
     fn drop(&mut self) {
         self.release();
@@ -512,12 +574,20 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D, L: Layout<C
 }
 
 impl_log_access!(
-    Tx<'_, N, R, W, H, D, L>,
-    H: Observer, D: Diagnostics, L: Layout<Cell>
+    Tx<'_, N, R, W, H, D, L, G, WAIT>,
+    G: Region, const WAIT: bool, H: Observer, D: Diagnostics, L: Layout<Cell>
 );
 
-impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics, L: Layout<Cell>>
-    Attempt for Tx<'_, N, R, W, H, D, L>
+impl<
+    const N: usize,
+    const R: usize,
+    const W: usize,
+    H: Observer,
+    D: Diagnostics,
+    L: Layout<Cell>,
+    G: Region,
+    const WAIT: bool,
+> Attempt for Tx<'_, N, R, W, H, D, L, G, WAIT>
 {
     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
         let cell = self.layout.get(&self.worker.store.cells, slot)?;
@@ -525,7 +595,7 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
         match log.read_with_scan(slot, || counts.scan())? {
             Read::Pending(value) => Ok(value),
             Read::Shared(observation) => {
-                let fresh = self.worker.read_lock(&cell, counts)?;
+                let fresh = self.worker.read_lock(&cell, counts, &mut self.control)?;
                 let value = atomic::candidate::<H>(slot, &cell.value);
                 let result = observation.record(value, ());
                 if fresh && result.is_err() {

@@ -68,7 +68,9 @@ pub mod aliases {
     pub use super::tl2_grouped::{GroupedTl2, GroupedTl2WithCounters};
     #[cfg(feature = "2plsf-bounded")]
     pub use super::two_plsf::{
-        TwoPlsf as TwoPlsfWide, TwoPlsfWithCounters as TwoPlsfWideWithCounters,
+        TwoPlsf as TwoPlsfWide, TwoPlsfNoWait as TwoPlsfNoWaitWide,
+        TwoPlsfNoWaitWithCounters as TwoPlsfNoWaitWideWithCounters,
+        TwoPlsfWithCounters as TwoPlsfWideWithCounters,
     };
 }
 
@@ -80,6 +82,8 @@ pub mod model {
     pub type DcotlWide<H> = super::dctl::Bounded<H, (), true>;
     #[cfg(feature = "2plsf-bounded")]
     pub type TwoPlsfWide<H> = super::two_plsf::Bounded<H, ()>;
+    #[cfg(feature = "2plsf-bounded")]
+    pub type TwoPlsfNoWaitWide<H> = super::two_plsf::Bounded<H, (), false>;
     #[cfg(feature = "multiverse-bounded")]
     pub type MultiverseWide<H> = super::multiverse::Bounded<H, ()>;
     #[cfg(feature = "ss-stm")]

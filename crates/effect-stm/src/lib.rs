@@ -282,6 +282,7 @@ pub mod prelude {
     standard!("dctl", Dctl, Dctl32);
     standard!("dcotl", Dcotl, Dcotl32);
     standard!("2plsf", TwoPlsf, TwoPlsf32);
+    standard!("2plsf", TwoPlsfNoWait, TwoPlsfNoWait32);
     standard!("multiverse", Multiverse, Multiverse32);
 }
 
@@ -325,6 +326,8 @@ pub mod backends {
     backend!("2plsf",
         TwoPlsf, TwoPlsfWide, TwoPlsf32;
         TwoPlsfWithCounters, TwoPlsfWideWithCounters, TwoPlsf32WithCounters;
+        TwoPlsfNoWait, TwoPlsfNoWaitWide, TwoPlsfNoWait32;
+        TwoPlsfNoWaitWithCounters, TwoPlsfNoWaitWideWithCounters, TwoPlsfNoWait32WithCounters;
     );
     backend!("multiverse",
         Multiverse, MultiverseWide, Multiverse32;

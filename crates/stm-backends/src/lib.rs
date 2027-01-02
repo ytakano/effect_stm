@@ -258,7 +258,11 @@ pub use ss_stm::{
 #[cfg(all(feature = "version32", feature = "tl2-bounded"))]
 pub use tl2::{Tl2 as Tl232, Tl2WithCounters as Tl232WithCounters};
 #[cfg(all(feature = "version32", feature = "2plsf-bounded"))]
-pub use two_plsf::{TwoPlsf as TwoPlsf32, TwoPlsfWithCounters as TwoPlsf32WithCounters};
+pub use two_plsf::{
+    TwoPlsf as TwoPlsf32, TwoPlsfNoWait as TwoPlsfNoWait32,
+    TwoPlsfNoWaitWithCounters as TwoPlsfNoWait32WithCounters,
+    TwoPlsfWithCounters as TwoPlsf32WithCounters,
+};
 
 /// Instrumented backend types for deterministic host tests only.
 #[cfg(all(
