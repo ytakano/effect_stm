@@ -25,6 +25,8 @@ mod batch;
 mod explore;
 #[path = "opacity/floating.rs"]
 mod floating;
+#[path = "opacity/growing.rs"]
+mod growing;
 #[path = "opacity/history.rs"]
 mod history;
 #[path = "opacity/long.rs"]

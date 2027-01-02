@@ -537,3 +537,6 @@ mod grouped_pool {
         }
     }
 }
+
+#[path = "shared_model/growing.rs"]
+mod growing;
