@@ -901,9 +901,10 @@ WM3b の[固定9負荷の検証条件](linux_evaluation.md)を参照。[WM2](#�
 
 ## 8. no_stdとAwkernelへの移植
 
-[ベアメタルの実行制御案（#12・#13）](baremetal_execution_control.md)では、Cortex-M55・x86_64・AArch64 で
-プリエンプション抑制とローカル IRQ マスクを選べるようにする。M55 の64ビット atomic 補完は別の追加案とし、
-以下の現行の版幅要件を維持する。Awkernel 本体への統合はこの設計案の対象外とする。
+[ベアメタルの実行制御（#12・#13）](baremetal_execution_control.md)では、Cortex-M55・x86_64・AArch64 で
+プリエンプション抑制とローカル IRQ マスクを選択できる。[QEMU の起動例](../ports/baremetal/boards/README.md)では
+M55 の単一コア・特権実行時に限り64ビット atomic の補完も明示的に選べる。
+区画や動的拡張の版幅要件は維持する。Awkernel 本体への統合はこの変更の対象外とする。
 
 `ports/baremetal` と `ports/awkernel` は `effect-stm` に依存し、固定容量の SS-STM を既定にする。
 従来の3方式も単独選択できる。

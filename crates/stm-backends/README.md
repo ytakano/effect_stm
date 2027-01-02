@@ -789,12 +789,21 @@ Multiverse と 2PLSF の小上限は試験専用の `Observer::COUNTER_LIMIT` �
 cargo +stable test --locked -p stm-backends --no-default-features --features multiverse-bounded
 ```
 
+## 固定長ストアの実行制御
+
+[方式ごとの取得・復元位置と費用](../../plan/baremetal_execution_control.md)に従い、
+`Controlled<B, C>` は固定長ストアの試行にだけガードを保持する。制御の有無で方式 ID は変わらない。
+2PLSF の制御付き経路は `TwoPlsfNoWait`（32ビットは `TwoPlsfNoWait32`）を選ぶ。
+通常の `TwoPlsf` から順位の発行と追加ポーリングを除いた別方式で、ID は `2plsf-no-wait` 系になる。
+通常型と同じく参加枠の取得には最大4回の CAS を使う。競合時の処理と上限を比較するときは両者を分ける。
+
 ## 版幅を型で選ぶ
 
 既定の `version64` では上表の型を使う。版幅の feature を両方省略しても64ビットになる。
 `Tl2Wide`、`SsStmWide` など従来の `Wide` 名は `Tl2`、`SsStm` などの別名。
 診断型にも `Tl2WithCounters` と `Tl2WideWithCounters` のように両方の名前がある。
 これらの型には64ビット atomic が必要で、非対応のターゲットではコンパイル時に拒否する。
+[M55 の補完](../../ports/baremetal/boards/README.md)は最終バイナリ側の単一コア・特権動作の保証が必要である。
 Global Lock は版管理語がなく、単独では64ビット atomic を必要としない。
 
 `version32` を追加すると、`SsStm32`、`SsStmBase32`、`Tl232`、`Norec32`、

@@ -14,6 +14,19 @@
 各関数は構築と束縛に成功すると `Trial` を返します。`cancelled.result` で明示中止、
 `repeated.result` で送金成功時の残高900、`balances` で最終残高 `[900, 600]` を確認できます。
 
+## 実行制御と起動試験
+
+[Cortex-M55・x86_64・AArch64 の起動手順と結果](boards/README.md)に、独立した QEMU 試験をまとめています。
+[共通制御](src/control.rs)を使う場合は、ボードが `CpuLocal`、IRQ をマスクする場合は
+さらに `IrqPort` を実装します。`effect_stm::Controlled<B, C>` の `C` に
+`DeferPreemption<P>`、`MaskLocalIrq<P>`、`DeferAndMask<P>` を指定します。
+通常の `B` は無制御です。[利用例](boards/src/tasks.rs)ではタスクを起動 CPU に固定しています。
+
+ポートは CPU ごとに `LocalState` を1個持ち、深さの変更は同一 CPU のフォアグラウンドに限定します。
+ISR は `request()` で通知します。ディスパッチャは例外復帰時と抑制解除後に `take_ready()` を再検査し、
+外側の禁止状態も尊重します。複数通知は合流します。深さが `u32::MAX` に達すると
+その制御は解除されないため、ネストをこの上限未満に制限してください。
+
 ## 独立ビルド
 
 リポジトリのルートで実行します。ホスト試験と、各ターゲット用のライブラリ生成を分けています。
